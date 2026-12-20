@@ -108,6 +108,13 @@ const MENU_NEW_FILE: &str = "New File";
 /// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
 const PREVIEW_PADDING_Y: f32 = 40.0;
 
+/// Syntax-highlighting language of the source editors (issue #9; design
+/// doc §5.4): the Markdown grammar of gpui-component's highlighter, colored
+/// through the app theme's highlight names. One language for every editor
+/// surface (Raw Markdown and the Split Edit editor half) because the
+/// editing state — and with it the buffer — is shared.
+const EDITOR_LANGUAGE: &str = "markdown";
+
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
 // The constants and decision logic live in `close_flow` so their unit
@@ -177,8 +184,12 @@ impl SlateApp {
 
         // The editing engine outlives mode switches: the same entity backs
         // the Split Edit and Raw Markdown surfaces, so buffer content and
-        // undo history survive switching.
-        let editor_state = cx.new(|cx| EditorState::new(window, cx));
+        // undo history survive switching. It is a code-editor state (the
+        // theme's monospace face, design doc §5.4/§6) with the Markdown
+        // language set, so both source surfaces are syntax-highlighted
+        // (issue #9).
+        let editor_state =
+            cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
         // `Editor` mutates `EditorState` as its own entity, so the shell view
         // is not re-rendered automatically while typing. Subscribe to the
         // state's change events and notify, which keeps the document bar's
