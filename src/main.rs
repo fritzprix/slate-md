@@ -17,7 +17,8 @@
 mod app;
 mod close_flow;
 mod doc;
-mod preview;
+mod markdown;
+mod markdown_render;
 mod scroll_sync;
 mod view_mode;
 mod workspace;

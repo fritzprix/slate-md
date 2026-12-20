@@ -43,7 +43,8 @@ use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
-use crate::preview::{placeholder_blocks, PreviewBlock};
+use crate::markdown::{self, Block};
+use crate::markdown_render;
 use crate::scroll_sync;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
@@ -98,36 +99,14 @@ const ROW_PAD_LEFT: f32 = 6.0;
 /// The folder right-click menu's single entry (decision #11, option C).
 const MENU_NEW_FILE: &str = "New File";
 
-// ----- Split Edit preview typography (issue #8; design doc §5.3,
-// decision #4 option A — mockup `preview-typography-option-a.html`,
-// light theme; the dark palette ships with the rendering engine,
-// issue #2) -----
-/// Serif body face. The mockup lists `Georgia, "Times New Roman",
-/// serif`; gpui resolves a single family, so the platform substitutes
-/// a serif face when Georgia is absent.
-const PREVIEW_FONT: &str = "Georgia";
-/// Body size (mockup `.col`: 16px).
-const PREVIEW_BODY_PX: f32 = 16.0;
-/// Airy leading (mockup `.col`: line-height 1.85).
-const PREVIEW_LINE_HEIGHT: f32 = 1.85;
-/// 68ch measure cap (mockup `.col`: `width: 68ch`) — 68 × the ~8px "0"
-/// advance of a 16px Georgia body. Applied as `max_w` over a full-width
-/// column so the measure caps cleanly in narrow panes instead of
-/// overflowing (review finding G3).
-const PREVIEW_MEASURE_PX: f32 = 544.0;
-/// Body ink (mockup `.col`: `#1f2937`).
-const PREVIEW_INK: u32 = 0x1f2937;
+// ----- Split Edit preview surface (issue #8; design doc §5.3,
+// decision #4 option A) -----------------------------------------------
+// The preview *typography* (serif body, 68ch measure cap, heading scale
+// — mockup `preview-typography-option-a.html`) lives in `markdown_render`
+// now that the issue #2 live renderer owns the column and ships the dark
+// palette; only the rendered surface's vertical padding stays here.
 /// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
 const PREVIEW_PADDING_Y: f32 = 40.0;
-/// Heading scale (mockup `.col h1` / `.col h2`: 30px / 22px at 1.3
-/// leading, bold, with the mockup's margins).
-const PREVIEW_H1_PX: f32 = 30.0;
-const PREVIEW_H1_MB_PX: f32 = 18.0;
-const PREVIEW_H2_PX: f32 = 22.0;
-const PREVIEW_H2_MT_PX: f32 = 34.0;
-const PREVIEW_H2_MB_PX: f32 = 12.0;
-/// Paragraph bottom margin (mockup `.col p`: 20px).
-const PREVIEW_P_MB_PX: f32 = 20.0;
 
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
@@ -183,6 +162,12 @@ pub struct SlateApp {
     pending_close: Option<PendingClose>,
     /// Open folder context menu (issue #7), if any.
     folder_menu: Option<FolderMenu>,
+    /// Parse cache for the rendered preview (issue #2): the buffer text
+    /// the cached blocks were parsed from, plus the parsed block tree.
+    /// Live updates ride the existing `InputEvent` subscription — the
+    /// preview re-parses whenever the text changes (frame-aligned; a
+    /// separate debounce timer is not needed at editor scale).
+    parse_cache: Option<(String, Vec<Block>)>,
 }
 
 impl SlateApp {
@@ -226,6 +211,7 @@ impl SlateApp {
             document: None,
             pending_close: None,
             folder_menu: None,
+            parse_cache: None,
         }
     }
 
@@ -860,7 +846,7 @@ impl SlateApp {
 
     /// Right column (80%): the minimal document bar (decision #3,
     /// option B) above the mode pane.
-    fn document_column(&self, dirty: bool, cx: &App) -> AnyElement {
+    fn document_column(&self, dirty: bool, preview: Option<AnyElement>) -> AnyElement {
         div()
             .id("document-column")
             .size_full()
@@ -868,7 +854,7 @@ impl SlateApp {
             .flex_col()
             .bg(rgb(SURFACE))
             .child(self.doc_bar(dirty))
-            .child(div().id("doc-body").flex_1().child(self.document_body(cx)))
+            .child(div().id("doc-body").flex_1().child(self.document_body(preview)))
             .into_any_element()
     }
 
@@ -923,11 +909,10 @@ impl SlateApp {
             .into_any_element()
     }
 
-    /// The mode pane. The Full Rendered placeholder stays until the
-    /// rendering engine lands with issue #2; the Split Edit pane (issue
-    /// #8) carries the confirmed preview typography and the proportional
-    /// scroll sync, with typographic placeholder content.
-    fn document_body(&self, cx: &App) -> AnyElement {
+    /// The mode pane. Issue #2 replaces the Split Edit preview half and
+    /// the Full Rendered pane with the live rendered preview; Raw
+    /// Markdown keeps the full-width editor.
+    fn document_body(&self, preview: Option<AnyElement>) -> AnyElement {
         if self.document.is_none() {
             // Modes "become active with a document" (§5.1): the quiet
             // empty state shows until a file is open, whatever the mode.
@@ -948,7 +933,7 @@ impl SlateApp {
                         .border_color(rgb(HAIRLINE))
                         .child(Editor::new(&self.editor_state)),
                 )
-                .child(self.preview_pane(cx))
+                .child(preview.expect("preview built for SplitEdit"))
                 .into_any_element(),
             ViewMode::RawMarkdown => div()
                 .id("doc-pane-raw")
@@ -958,38 +943,21 @@ impl SlateApp {
             ViewMode::FullRendered => div()
                 .id("doc-pane-rendered")
                 .size_full()
-                .child(Self::pane_placeholder(
-                    "Full Rendered",
-                    "Rendering arrives with issue #2",
-                ))
+                .child(preview.expect("preview built for FullRendered"))
                 .into_any_element(),
         }
     }
 
-    fn pane_placeholder(title: &'static str, hint: &'static str) -> AnyElement {
-        div()
-            .id(format!("pane-placeholder-{title}"))
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .text_color(rgb(MUTED))
-            .child(div().text_sm().child(title))
-            .child(div().text_sm().child(hint))
-            .into_any_element()
-    }
-
-    // ----- Split Edit pane (issue #8) -------------------------------------
+    // ----- Split Edit preview pane (issues #2 + #8) -----------------------
 
     /// The right half of the 1:1 Split Edit split (design doc §5.3):
-    /// the preview surface with the confirmed typography — serif body at
-    /// a 68ch measure, airy 1.85 leading, large heading scale (decision
-    /// #4, mockup `preview-typography-option-a.html`). The live re-parse
-    /// pipeline is issue #2 (blocked), so the content is the typographic
-    /// placeholder from [`crate::preview`], which keeps the pane
-    /// scrollable and the sync meaningful until the real renderer lands.
+    /// the live rendered preview (issue #2) hosted in the scroll-synced
+    /// surface from issue #8. The buffer is parsed through
+    /// [`markdown::parse`] (cached by buffer text — see
+    /// [`Self::preview_blocks`]) and rendered as the measure-capped,
+    /// mockup-option-A typography column ([`markdown_render::column`]);
+    /// re-parsing rides the existing `InputEvent` → notify
+    /// subscription, so the preview stays frame-aligned with the buffer.
     ///
     /// Scroll sync (decision #10, proportional): the pane tracks
     /// [`Self::preview_scroll`] and listens for scroll events; user
@@ -997,21 +965,19 @@ impl SlateApp {
     /// editor (see [`Self::sync_editor_from_preview`]), and editor-side
     /// scrolls arrive via the `cx.observe` subscription installed in
     /// [`Self::new`] (see [`Self::sync_preview_from_editor`]).
-    fn preview_pane(&self, cx: &App) -> AnyElement {
+    fn preview_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.preview_blocks(cx);
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let palette = markdown_render::Palette::for_theme(dark);
         let weak = self.entity.downgrade();
-        let blocks = placeholder_blocks(&self.editor_text(cx));
-        let children: Vec<AnyElement> = blocks
-            .iter()
-            .enumerate()
-            .map(|(ix, block)| Self::preview_block(block, ix))
-            .collect();
+        let column = markdown_render::column(&blocks, &palette, cx);
         div()
             .id("preview-pane")
             .flex_1()
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
-            .bg(rgb(SURFACE))
+            .bg(rgb(palette.bg))
             .on_scroll(move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
                 // Convert the delta exactly like the pane's internal
                 // scroll listener does (lines × window line height), so
@@ -1031,55 +997,40 @@ impl SlateApp {
                     .pt(px(PREVIEW_PADDING_Y))
                     .pb(px(PREVIEW_PADDING_Y))
                     .px_4()
-                    .child(
-                        div()
-                            .id("preview-column")
-                            // 68ch measure as a cap, not a fixed width:
-                            // the column fills the pane and never exceeds
-                            // 544px, so narrow split halves (512px at the
-                            // default 1280×800 window) cannot clip it.
-                            .w_full()
-                            .max_w(px(PREVIEW_MEASURE_PX))
-                            .mx_auto()
-                            .font_family(PREVIEW_FONT)
-                            .text_size(px(PREVIEW_BODY_PX))
-                            .line_height(relative(PREVIEW_LINE_HEIGHT))
-                            .text_color(rgb(PREVIEW_INK))
-                            .children(children),
-                    ),
+                    .child(column),
             )
             .into_any_element()
     }
 
-    /// One placeholder block with the mockup's typography: `h1` 30px /
-    /// 1.3 leading / 18px below, `h2` 22px / 1.3 / 34px above + 12px
-    /// below, body paragraphs 20px below (mockup `.col h1/h2/p`).
-    fn preview_block(block: &PreviewBlock, ix: usize) -> AnyElement {
-        let base = || {
-            div()
-                .id(format!("preview-block-{ix}"))
-                .w_full()
-                .line_height(relative(1.3))
-                .font_weight(FontWeight::BOLD)
-        };
-        match block {
-            PreviewBlock::Heading1(text) => base()
-                .text_size(px(PREVIEW_H1_PX))
-                .mb(px(PREVIEW_H1_MB_PX))
-                .child(text.clone())
-                .into_any_element(),
-            PreviewBlock::Heading2(text) => base()
-                .text_size(px(PREVIEW_H2_PX))
-                .mt(px(PREVIEW_H2_MT_PX))
-                .mb(px(PREVIEW_H2_MB_PX))
-                .child(text.clone())
-                .into_any_element(),
-            PreviewBlock::Paragraph(text) => div()
-                .id(format!("preview-block-{ix}"))
-                .w_full()
-                .mb(px(PREVIEW_P_MB_PX))
-                .child(text.clone())
-                .into_any_element(),
+    /// The Full Rendered pane: the same live rendered preview as Split
+    /// Edit's right half, in the standalone scrolling pane
+    /// ([`markdown_render::preview`]). No scroll sync: the editor is not
+    /// on screen in this mode, so there is nothing to mirror against.
+    fn full_rendered_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.preview_blocks(cx);
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let palette = markdown_render::Palette::for_theme(dark);
+        markdown_render::preview(&blocks, &palette, cx).into_any_element()
+    }
+
+    /// The buffer's parsed block tree, cached by buffer text (issue #2):
+    /// the document re-parses only when the text changed; otherwise the
+    /// cached tree is reused (cloned for the renderer). Parsing rides
+    /// the render loop — frame-aligned, so no separate debounce timer
+    /// is needed at editor scale.
+    fn preview_blocks(&mut self, cx: &mut Context<Self>) -> Vec<Block> {
+        let text = self.editor_text(cx);
+        let cached = self.parse_cache.take();
+        match cached {
+            Some((cached_text, blocks)) if cached_text == text => {
+                self.parse_cache = Some((cached_text, blocks.clone()));
+                blocks
+            }
+            _ => {
+                let blocks = markdown::parse(&text);
+                self.parse_cache = Some((text, blocks.clone()));
+                blocks
+            }
         }
     }
 
@@ -1182,8 +1133,14 @@ impl SlateApp {
     }
 
     /// The main 1:4 split (issue #1; §5.1 "fixed by #1"): explorer 20%
-    /// by default, draggable within a usable range.
-    fn main_split(&self, window: &mut Window, dirty: bool, cx: &App) -> AnyElement {
+    /// by default, draggable within a usable range. `preview` carries the
+    /// issue #2 rendered preview for the modes that show it.
+    fn main_split(
+        &self,
+        window: &mut Window,
+        dirty: bool,
+        preview: Option<AnyElement>,
+    ) -> AnyElement {
         let total_width = window.bounds().size.width;
         let wanted = total_width * EXPLORER_FRACTION;
         let explorer_width = if wanted < px(MIN_EXPLORER) {
@@ -1202,7 +1159,7 @@ impl SlateApp {
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
                     .child(self.explorer_pane(window, dirty)),
             )
-            .child(resizable_panel().child(self.document_column(dirty, cx)))
+            .child(resizable_panel().child(self.document_column(dirty, preview)))
             .into_any_element()
     }
 
@@ -1368,7 +1325,17 @@ impl Render for SlateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.is_dirty(cx);
         let mode_bar = self.mode_bar();
-        let split = self.main_split(window, dirty, cx);
+        // The rendered preview (issue #2) is built once per frame for the
+        // modes that show it; other modes pass `None` and stay
+        // allocation-free. Split Edit hosts the live column inside the
+        // scroll-synced surface (issue #8); Full Rendered uses the
+        // standalone scrolling pane.
+        let preview = match self.mode {
+            ViewMode::SplitEdit => Some(self.preview_pane(cx)),
+            ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),
+            ViewMode::RawMarkdown => None,
+        };
+        let split = self.main_split(window, dirty, preview);
         // The folder context menu (issue #7) renders above the shell; the
         // unsaved-changes dialog renders last so it paints above
         // everything and is never blocked by the menu's click catcher.
