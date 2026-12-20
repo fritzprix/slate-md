@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use gpui::*;
 use gpui::prelude::*;
-use gpui_component::input::{Editor, EditorState};
+use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::{self, Document};
@@ -67,6 +67,12 @@ impl SlateApp {
         // the Split Edit and Raw Markdown surfaces, so buffer content and
         // undo history survive switching.
         let editor_state = cx.new(|cx| EditorState::new(window, cx));
+        // `Editor` mutates `EditorState` as its own entity, so the shell view
+        // is not re-rendered automatically while typing. Subscribe to the
+        // state's change events and notify, which keeps the status bar's
+        // dirty indicator live as the buffer changes.
+        cx.subscribe(&editor_state, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let resize_state = cx.new(|_| ResizableState::default());
 
         Self {
