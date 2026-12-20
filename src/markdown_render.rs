@@ -16,8 +16,13 @@
 //! - Code font: the theme's resolved `mono_font_family` (guaranteed
 //!   installed by `gpui_component::init`).
 //! - Inline runs are laid out as flex-wrap "chips" (gpui has no rich
-//!   text runs inside a single element); soft/hard breaks are full-width
-//!   zero-height spacers that force the wrap.
+//!   text runs inside a single element); a soft break is a space chip so
+//!   paragraphs reflow within the measure (CommonMark), a hard break is
+//!   a full-width zero-height spacer that forces the wrap.
+//! - Fenced code blocks are syntax-highlighted with `syntect` (issue #2
+//!   acceptance: a highlighter crate in `Cargo.toml`): the info
+//!   string's first token selects a bundled syntax, colored runs render
+//!   as monospace chips, and unknown languages fall back to plain text.
 //! - Raw HTML renders as dimmed monospace source text; images render as
 //!   a `[image: alt]` chip (no image pipeline is in #2's scope).
 
@@ -27,6 +32,9 @@ use std::sync::OnceLock;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::Theme;
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{Color, FontStyle, Style, ThemeSet};
+use syntect::parsing::SyntaxSet;
 
 use crate::markdown::{Align, Block, Inline, ListItem};
 
@@ -37,6 +45,9 @@ use crate::markdown::{Align, Block, Inline, ListItem};
 /// convention.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    /// `true` when this palette serves a dark theme; selects the
+    /// syntax-highlight theme for fenced code blocks.
+    pub dark: bool,
     /// Preview pane background.
     pub bg: u32,
     /// Primary body text.
@@ -64,6 +75,7 @@ impl Palette {
     /// Light palette: mockup `preview-typography-option-a.html` + §6.
     pub fn light() -> Self {
         Self {
+            dark: false,
             bg: 0xffffff,
             ink: 0x1f2937,
             ink_dim: 0x6b7280,
@@ -83,6 +95,7 @@ impl Palette {
     /// code blocks.
     pub fn dark() -> Self {
         Self {
+            dark: true,
             bg: 0x1a1c22,
             ink: 0xe5e7eb,
             ink_dim: 0x9ca3af,
@@ -227,6 +240,167 @@ fn family_is_installed(cx: &App, family: &str) -> bool {
     installed.0 != missing.0
 }
 
+// ----- fenced-code syntax highlighting (issue #2) -----
+
+/// Bundled Sublime syntax definitions, parsed once per process (the
+/// default dump covers the common languages; rebuilding it per frame
+/// would be far too slow).
+fn syntax_set() -> &'static SyntaxSet {
+    static SS: OnceLock<SyntaxSet> = OnceLock::new();
+    SS.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+/// Bundled highlight themes (`ThemeSet::load_defaults`), once per
+/// process; the base16-ocean pair matches the light/dark palettes.
+fn theme_set() -> &'static ThemeSet {
+    static TS: OnceLock<ThemeSet> = OnceLock::new();
+    TS.get_or_init(ThemeSet::load_defaults)
+}
+
+/// One highlighted run of a code block. `text` is verbatim source —
+/// the runs concatenate back to the block's text, with line breaks as
+/// their own `"\n"` runs so callers can rebuild per-line rows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Hex color for the monospace chips (via [`gpui::rgb`]).
+    pub color: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub text: String,
+}
+
+/// Map one syntect style to a hex color.
+///
+/// Pieces the theme does not actually style — i.e. exactly the theme's
+/// default style — fall back to `plain`, which keeps unstyled text
+/// readable on the dark paper background (syntect's default is pure
+/// black, invisible on `Palette::dark().pre_bg`). A transparent
+/// foreground also falls back, for themes without opaque colors.
+fn run_color(style: &Style, plain: u32, default: &Style) -> u32 {
+    if style == default || style.foreground.a == 0 {
+        return plain;
+    }
+    let c = style.foreground;
+    ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32
+}
+
+/// Highlight a fenced code block into monospace runs. `info` is the
+/// fence's info string; its first whitespace-separated token selects
+/// the syntax via `find_syntax_by_token` (name or file extension,
+/// case-insensitive — `rust`, `Rust`, and `rs` all resolve). A missing
+/// or unknown language yields a single plain run, so ordinary content
+/// is never miscolored.
+pub fn highlighted_runs(
+    text: &str,
+    info: Option<&str>,
+    plain: u32,
+    dark: bool,
+) -> Vec<Run> {
+    let ss = syntax_set();
+    let syntax = info
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|token| ss.find_syntax_by_token(token));
+    let theme_name = if dark {
+        "base16-ocean.dark"
+    } else {
+        "base16-ocean.light"
+    };
+    let themes = theme_set();
+    let Some(theme) = themes
+        .themes
+        .get(theme_name)
+        .or_else(|| themes.themes.values().next())
+    else {
+        return vec![Run {
+            color: plain,
+            bold: false,
+            italic: false,
+            text: text.to_string(),
+        }];
+    };
+    let Some(syntax) = syntax else {
+        return vec![Run {
+            color: plain,
+            bold: false,
+            italic: false,
+            text: text.to_string(),
+        }];
+    };
+    // The theme's own default style marks "not styled by any rule".
+    let default = Style {
+        foreground: theme
+            .settings
+            .foreground
+            .unwrap_or(Color::BLACK),
+        background: theme
+            .settings
+            .background
+            .unwrap_or(Color::WHITE),
+        font_style: FontStyle::empty(),
+    };
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            runs.push(Run {
+                color: plain,
+                bold: false,
+                italic: false,
+                text: "\n".to_string(),
+            });
+        }
+        match highlighter.highlight_line(line, ss) {
+            Ok(ranges) => {
+                for (style, piece) in ranges {
+                    runs.push(Run {
+                        color: run_color(&style, plain, &default),
+                        bold: style.font_style.bits() & FontStyle::BOLD.bits() != 0,
+                        italic: style.font_style.bits() & FontStyle::ITALIC.bits() != 0,
+                        text: (*piece).to_string(),
+                    });
+                }
+            }
+            // A syntax that fails mid-line degrades to plain text for
+            // that line; the block still renders.
+            Err(_) => runs.push(Run {
+                color: plain,
+                bold: false,
+                italic: false,
+                text: line.to_string(),
+            }),
+        }
+    }
+    runs
+}
+
+/// The highlighted runs as per-line rows of non-shrinking monospace
+/// chips inside the code block's scrollable surface: `flex_shrink_0` +
+/// nowrap keeps long lines overflowing to the horizontal scrollbar
+/// instead of being squeezed.
+fn code_surface(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
+    let runs = highlighted_runs(text, info, ctx.pal.code_ink, ctx.pal.dark);
+    let mut surface = div().flex().flex_col();
+    let mut row = div().flex().flex_row();
+    for run in runs {
+        if run.text == "\n" {
+            surface = surface.child(row);
+            row = div().flex().flex_row();
+            continue;
+        }
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(rgb(run.color))
+                .when(run.bold, |d| d.font_weight(FontWeight::BOLD))
+                .when(run.italic, |d| d.italic())
+                .child(run.text)
+                .into_any_element(),
+        );
+    }
+    surface.child(row).into_any_element()
+}
+
 // ----- blocks -----
 
 /// One block-level element.
@@ -237,7 +411,7 @@ fn block_element(block: &Block, ctx: &Ctx) -> AnyElement {
             inline_runs(children, ctx, true).mb(px(mb)).into_any_element()
         }
         Block::Heading { level, children, .. } => heading(*level, children, ctx),
-        Block::CodeBlock { text, .. } => code_block(text, ctx),
+        Block::CodeBlock { info, text, .. } => code_block(info.as_deref(), text, ctx),
         Block::BlockQuote { children, .. } => blockquote(children, ctx),
         Block::List { .. } => list_element(block, ctx),
         Block::Table { .. } => table_element(block, ctx),
@@ -291,8 +465,10 @@ fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement {
 
 /// Fenced/indented code block: warm paper surface with a hairline border
 /// (1px border via the background-padding trick), horizontally
-/// scrollable, no syntax highlighting in #2's scope.
-fn code_block(text: &str, ctx: &Ctx) -> AnyElement {
+/// scrollable, and syntax-highlighted through [`highlighted_runs`]
+/// (issue #2 acceptance). `info` is the fence's info string; indented
+/// blocks carry `None` and render plain.
+fn code_block(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
     let mb = if ctx.tight { 12.0 } else { PARA_MB };
     let scroll_id = format!("md-code-{}", CODE_ID_SEQ.fetch_add(1, Ordering::Relaxed));
     div()
@@ -314,8 +490,7 @@ fn code_block(text: &str, ctx: &Ctx) -> AnyElement {
                         .text_size(px(MONO_SIZE))
                         .line_height(px(MONO_LH))
                         .text_color(rgb(ctx.pal.code_ink))
-                        .whitespace_nowrap()
-                        .child(text.to_string())
+                        .child(code_surface(info, text, ctx))
                         .into_any_element(),
                 )
                 .into_any_element(),
@@ -530,8 +705,12 @@ fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
             .rounded(px(4.0))
             .child(text.clone())
             .into_any_element(),
-        // Full-width zero-height spacers force the flex row to wrap.
-        Inline::SoftBreak | Inline::HardBreak => div().w_full().into_any_element(),
+        // CommonMark: a soft break reflows as a space — the chip keeps
+        // its width so neighbouring words never collide, and the flex
+        // row can still wrap there. Only a hard break forces the line,
+        // via the full-width zero-height spacer.
+        Inline::SoftBreak => div().flex_shrink_0().child(" ").into_any_element(),
+        Inline::HardBreak => div().w_full().into_any_element(),
         Inline::Emphasis(children) => {
             inline_container(children, ctx).italic().into_any_element()
         }
@@ -575,4 +754,57 @@ fn inline_container(children: &[Inline], ctx: &Ctx) -> Div {
         container = container.child(inline_element(inline, ctx));
     }
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{highlighted_runs, Run};
+
+    fn texts(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn missing_info_renders_plain() {
+        let runs = highlighted_runs("# heading\n", None, 0x111111, false);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].color, 0x111111);
+        assert_eq!(runs[0].text, "# heading\n");
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_plain() {
+        let runs = highlighted_runs("whatever()", Some("nosuchlang-zzz"), 0x222222, true);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].color, 0x222222);
+        assert_eq!(runs[0].text, "whatever()");
+    }
+
+    #[test]
+    fn known_language_highlighted_case_insensitively() {
+        // Name, capitalized name, and file extension all resolve.
+        for token in ["rust", "Rust", "rs"] {
+            let runs =
+                highlighted_runs("fn main() {\n    let x = 1;\n}\n", Some(token), 0x000000, false);
+            assert!(runs.len() > 1, "token {token}: expected multiple runs");
+            assert!(
+                runs.iter().any(|r| r.color != 0x000000),
+                "token {token}: expected a theme color"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_reconstruct_the_source_exactly() {
+        let text = "fn main() {}\nlet y = 2;\n";
+        let runs = highlighted_runs(text, Some("rust"), 0x000000, false);
+        assert_eq!(texts(&runs), text);
+    }
+
+    #[test]
+    fn info_string_uses_only_its_first_token() {
+        // "rust doubled" still highlights as Rust (first token wins).
+        let runs = highlighted_runs("fn main() {}", Some("rust doubled"), 0x000000, false);
+        assert!(runs.len() > 1);
+    }
 }

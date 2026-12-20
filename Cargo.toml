@@ -22,3 +22,13 @@ gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 # line provides the balanced Start/End event stream and per-event byte
 # ranges (`into_offset_iter`) the block model maps onto.
 pulldown-cmark = "0.13"
+
+# Issue #2: syntax highlighting for fenced code blocks. The pure-Rust
+# `regex-fancy` backend + bundled syntax/theme dumps keep the build
+# toolchain-free (syntect's `default` feature pulls in onig, which
+# needs cmake and a C compiler).
+syntect = { version = "5.3", default-features = false, features = [
+    "default-syntaxes",
+    "default-themes",
+    "regex-fancy",
+] }
