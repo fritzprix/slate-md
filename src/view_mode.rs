@@ -1,7 +1,9 @@
 //! View modes for the document pane and the rules for switching between
-//! them (issue #1: Split Edit, Raw Markdown, Full Rendered).
+//! them (issues #1 and #6: Split Edit, Raw Markdown, Full Rendered).
 //!
-//! Pure logic: no GPUI dependency, fully unit-testable.
+//! Pure logic: no GPUI dependency, fully unit-testable. Each mode carries
+//! the label shown in the mode bar and its keycap hint — decision #1
+//! (option C): keycaps live inside the mode buttons, `⌘1`/`⌘2`/`⌘3`.
 
 /// The three document pane modes of the app shell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,12 +25,25 @@ impl ViewMode {
         ViewMode::FullRendered,
     ];
 
-    /// Human-readable label used in the mode bar.
+    /// Human-readable label used in the mode bar (mockup copy:
+    /// "Split Edit", "Raw Markdown", "Full Rendered").
     pub fn label(self) -> &'static str {
         match self {
             ViewMode::SplitEdit => "Split Edit",
             ViewMode::RawMarkdown => "Raw Markdown",
             ViewMode::FullRendered => "Full Rendered",
+        }
+    }
+
+    /// Keycap hint shown inside the mode button (decision #1, option C).
+    /// The `⌘` glyph is the platform-neutral notation used by the design
+    /// mockups; the actual bindings cover `cmd-` (macOS) and `ctrl-`
+    /// (Windows/Linux) — see `main.rs`.
+    pub fn keycap(self) -> &'static str {
+        match self {
+            ViewMode::SplitEdit => "⌘1",
+            ViewMode::RawMarkdown => "⌘2",
+            ViewMode::FullRendered => "⌘3",
         }
     }
 
@@ -41,17 +56,23 @@ impl ViewMode {
             .expect("every ViewMode must appear in ALL")
     }
 
+    // Order-cycling API: exercised by the tests below and kept for the
+    // pane issues (#8–#10); the shell wires only the ⌘1..3 direct
+    // switches, so these are unused in the binary build.
     /// The mode at position `i`, wrapping around.
+    #[allow(dead_code)]
     pub fn at_index(i: usize) -> ViewMode {
         ViewMode::ALL[i % ViewMode::ALL.len()]
     }
 
     /// The next mode, wrapping around.
+    #[allow(dead_code)]
     pub fn next(self) -> ViewMode {
         ViewMode::at_index(self.index() + 1)
     }
 
     /// The previous mode, wrapping around.
+    #[allow(dead_code)]
     pub fn prev(self) -> ViewMode {
         ViewMode::at_index((self.index() + ViewMode::ALL.len() - 1) % ViewMode::ALL.len())
     }
@@ -65,6 +86,20 @@ mod tests {
     fn labels_are_distinct_and_stable() {
         let labels: Vec<&str> = ViewMode::ALL.iter().map(|m| m.label()).collect();
         assert_eq!(labels, ["Split Edit", "Raw Markdown", "Full Rendered"]);
+    }
+
+    #[test]
+    fn keycaps_are_distinct_and_match_mockup_copy() {
+        let keycaps: Vec<&str> = ViewMode::ALL.iter().map(|m| m.keycap()).collect();
+        assert_eq!(keycaps, ["⌘1", "⌘2", "⌘3"]);
+    }
+
+    #[test]
+    fn mode_bar_order_matches_keycap_order() {
+        // The mode bar renders modes in ALL order; keycaps ascend 1..3.
+        for (i, mode) in ViewMode::ALL.iter().enumerate() {
+            assert_eq!(mode.keycap(), format!("⌘{}", i + 1));
+        }
     }
 
     #[test]
@@ -93,20 +128,8 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_each_mode_selects_exactly_that_mode() {
-        // Simulates the mode bar buttons: each selects exactly its target.
-        for target in ViewMode::ALL {
-            let current = target;
-            assert_eq!(current, target);
-            // And the other modes are not selected.
-            assert_ne!(current, ViewMode::at_index((target.index() + 1) % 3));
-            assert_ne!(current, ViewMode::at_index((target.index() + 2) % 3));
-        }
-    }
-
-    #[test]
-    fn every_mode_is_reachable_by_index_shortcuts() {
-        // Ctrl/Cmd+1..3 map to indices 0..2 and cover all modes.
+    fn every_mode_is_reachable_by_keycap_shortcuts() {
+        // ⌘1..3 (indices 0..2) cover all three modes, one keycap each.
         let reachable: Vec<ViewMode> = (0..3).map(ViewMode::at_index).collect();
         for mode in ViewMode::ALL {
             assert!(reachable.contains(&mode));

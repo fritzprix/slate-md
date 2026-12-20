@@ -1,5 +1,7 @@
 //! Workspace folder handling: which files belong in the Markdown explorer
-//! tree (issue #1: list `.md` and `.markdown` files).
+//! (issues #1 and #6: list `.md` and `.markdown` files; the explorer's
+//! full tree chrome — folders, chevrons, per-row dirty dots — is issue
+//! #7, this module only needs the flat file list the shell renders).
 //!
 //! Pure logic: no GPUI dependency, fully unit-testable.
 

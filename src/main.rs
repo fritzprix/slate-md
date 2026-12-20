@@ -1,18 +1,23 @@
 //! slate-md — a lightweight native Markdown editor.
 //!
-//! Issue #1: the GPUI application shell — a two-column landscape layout with
-//! a 1:4 default width ratio (Markdown file explorer on the left, document
-//! pane on the right) and three view modes: Split Edit (1:1), Raw Markdown,
-//! and Full Rendered. Full Markdown rendering arrives with issue #2; the
-//! preview surfaces are placeholders here.
+//! Issue #6: the design-aligned app shell (design doc §5.1, v0.5) — a
+//! native window with the two-column 1:4 layout (file explorer : document
+//! pane), the centered segmented mode-switcher bar with keycaps inside
+//! each button (decision #1, option C), the minimal document top bar
+//! (filename + dirty dot, decision #3, option B), the single-pane
+//! document model (decision #8, option A) with the per-file
+//! unsaved-changes confirmation dialog (decision #12, option A), and the
+//! quiet empty states in both panes (decision #9, option B).
 
 mod app;
+mod close_flow;
 mod doc;
 mod view_mode;
 mod workspace;
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size};
+use gpui_component::{Theme, ThemeMode};
 use gpui_platform::application;
 
 use app::SlateApp;
@@ -28,6 +33,11 @@ fn main() {
         // Initialize the gpui-component design system (themes, input
         // engine, menus, ...). Required before any component is rendered.
         gpui_component::init(cx);
+        // Decision #7 (option B): light is the default theme; the design
+        // mockups and §6 visual guidelines are light-first. The manual
+        // toggle lives outside the mode bar (menu/keybinding) and is out
+        // of scope for the shell issue.
+        Theme::change(ThemeMode::Light, None, cx);
 
         cx.bind_keys([
             // File operations (Ctrl/Cmd).
@@ -37,14 +47,16 @@ fn main() {
             KeyBinding::new("cmd-n", NewFile, None),
             KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("cmd-s", SaveFile, None),
-            // View-mode switching (Ctrl/Cmd + 1..3).
+            // View-mode switching (Ctrl/Cmd + 1..3). The keycaps inside
+            // the mode buttons show the ⌘ notation from the mockups
+            // (decision #1, option C); both platform modifiers work.
             KeyBinding::new("ctrl-1", ModeSplit, None),
             KeyBinding::new("cmd-1", ModeSplit, None),
             KeyBinding::new("ctrl-2", ModeRaw, None),
             KeyBinding::new("cmd-2", ModeRaw, None),
             KeyBinding::new("ctrl-3", ModeRendered, None),
             KeyBinding::new("cmd-3", ModeRendered, None),
-            // Quit.
+            // Quit (⌘Q). A dirty document confirms first (decision #12).
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ]);
@@ -57,7 +69,21 @@ fn main() {
                 show: true,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| SlateApp::new(window, cx)),
+            |window, cx| {
+                let app = cx.new(|cx| SlateApp::new(window, cx));
+                // Native title-bar close (✕): interrupt the close while a
+                // document is dirty and ask via the dialog; the dialog's
+                // Save / Don't Save finishes the quit. (⌘Q goes through
+                // the same confirmation via the QuitApp action.)
+                let weak = app.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    let Some(app) = weak.upgrade() else {
+                        return true;
+                    };
+                    app.update(cx, |app, cx| app.on_native_close_request(cx))
+                });
+                app
+            },
         )
         .detach_and_log_err(cx);
 
