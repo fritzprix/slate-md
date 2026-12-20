@@ -49,6 +49,9 @@ pub enum Inline {
     Text(String),
     /// An inline code span (backticks); newlines inside are preserved.
     Code(String),
+    /// An inline `$ … $` math span (issue #5); the content is the raw
+    /// LaTeX between the delimiters.
+    Math(String),
     /// A soft line break inside a paragraph (renders as a space or wrap).
     SoftBreak,
     /// A hard line break (two trailing spaces or a backslash).
@@ -147,6 +150,9 @@ pub enum Block {
     Rule { range: Range<usize> },
     /// A raw HTML block, kept verbatim (v1 renders it as dimmed source).
     HtmlBlock { text: String, range: Range<usize> },
+    /// A `$$ … $$` display-math paragraph (issue #5); `text` is the raw
+    /// LaTeX inside the delimiters.
+    MathBlock { text: String, range: Range<usize> },
 }
 
 /// One rendered table row.
@@ -171,7 +177,8 @@ impl Block {
             | Block::List { range, .. }
             | Block::Table { range, .. }
             | Block::Rule { range }
-            | Block::HtmlBlock { range, .. } => range,
+            | Block::HtmlBlock { range, .. }
+            | Block::MathBlock { range, .. } => range,
         }
     }
 }
@@ -182,7 +189,9 @@ pub fn plain_text(inlines: &[Inline]) -> String {
     let mut out = String::new();
     for inline in inlines {
         match inline {
-            Inline::Text(text) | Inline::Code(text) => out.push_str(text),
+            Inline::Text(text) | Inline::Code(text) | Inline::Math(text) => {
+                out.push_str(text)
+            }
             Inline::SoftBreak | Inline::HardBreak => out.push('\n'),
             Inline::Emphasis(children)
             | Inline::Strong(children)
@@ -195,6 +204,93 @@ pub fn plain_text(inlines: &[Inline]) -> String {
         }
     }
     out
+}
+
+/// Issue #5: the inner text of `flat` when it is exactly one
+/// `$$ … $$` display-math span, else `None`. The delimiters must hug
+/// the trimmed text (no surrounding words), the content must be
+/// non-empty, and it must not contain a nested `$$`.
+fn display_math_inner(flat: &str) -> Option<&str> {
+    let trimmed = flat.trim();
+    let inner = trimmed.strip_prefix("$$")?.strip_suffix("$$")?;
+    if inner.trim().is_empty() || inner.contains("$$") {
+        return None;
+    }
+    Some(inner.trim())
+}
+
+/// Issue #5: push a raw text chunk, splitting out `$ … $` inline math
+/// spans. Plain runs merge with a preceding text run (the flex-chip
+/// rule); a math span always ends the previous text run.
+fn push_text_with_math(chunk: &str, out: &mut Vec<Inline>) {
+    let mut from = 0;
+    while let Some((open, close)) = find_math_span(chunk, from) {
+        push_text_merge(&chunk[from..open], out);
+        out.push(Inline::Math(chunk[open + 1..close].to_string()));
+        from = close + 1;
+    }
+    push_text_merge(&chunk[from..], out);
+}
+
+fn push_text_merge(text: &str, out: &mut Vec<Inline>) {
+    if text.is_empty() {
+        return;
+    }
+    match out.last_mut() {
+        Some(Inline::Text(last)) => last.push_str(text),
+        _ => out.push(Inline::Text(text.to_string())),
+    }
+}
+
+/// Issue #5: locate the next `$ … $` inline math span at or after
+/// `from`, as byte indices of the two `$` characters. A span opens
+/// with `$` followed by a non-space, non-`$` character and closes at
+/// the *first* later `$` that is preceded by a non-space and not
+/// followed by a digit or `$` — the guard that keeps `$5 and $10`
+/// prose literal. `$` pairs never nest: if the first closing
+/// candidate fails the guard, this opening is invalid and the scan
+/// resumes at the next byte.
+fn find_math_span(chunk: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = chunk.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        // Opening guard: the next character must exist and not be
+        // space or `$` (the latter keeps `$$` display delimiters
+        // literal for the paragraph-level check).
+        let Some(next) = bytes.get(i + 1).copied() else {
+            i += 1;
+            continue;
+        };
+        if next.is_ascii_whitespace() || next == b'$' {
+            i += 1;
+            continue;
+        }
+        // Closing scan: the first `$` after the opening decides.
+        let mut j = i + 2;
+        let mut found = None;
+        while j < bytes.len() {
+            if bytes[j] == b'$' {
+                let prev = bytes[j - 1];
+                let after_ok = !bytes
+                    .get(j + 1)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'$');
+                if !prev.is_ascii_whitespace() && prev != b'$' && after_ok {
+                    found = Some((i, j));
+                }
+                break;
+            }
+            j += 1;
+        }
+        if let Some(span) = found {
+            return Some(span);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Parses Markdown source into the block model (issue #2).
@@ -241,10 +337,23 @@ fn parse_blocks(
                 let mut children = Vec::new();
                 parse_inlines(evts, pos, Some(TagEnd::Paragraph), &mut children);
                 let end = consume_end(evts, pos, &TagEnd::Paragraph);
-                out.push(Block::Paragraph {
-                    children,
-                    range: start..end,
-                });
+                // Issue #5: a paragraph whose whole text is one
+                // `$$ … $$` span is display math, not prose. The inline
+                // splitter below deliberately leaves `$$` literal (an
+                // opening `$` may not be followed by `$`), so the
+                // delimiters are still visible in the flattened text.
+                let flat = plain_text(&children);
+                if let Some(math) = display_math_inner(&flat) {
+                    out.push(Block::MathBlock {
+                        text: math.to_string(),
+                        range: start..end,
+                    });
+                } else {
+                    out.push(Block::Paragraph {
+                        children,
+                        range: start..end,
+                    });
+                }
             }
             Event::Start(Tag::Heading { level, .. }) => {
                 let start = evts[*pos].1.start;
@@ -532,12 +641,11 @@ fn parse_inlines(
         }
         match &evts[*pos].0 {
             Event::Text(chunk) => {
-                // Merge adjacent text runs so each flex chip holds one
-                // contiguous span (boundary whitespace stays intact).
-                match out.last_mut() {
-                    Some(Inline::Text(last)) => last.push_str(chunk),
-                    _ => out.push(Inline::Text(chunk.to_string())),
-                }
+                // Issue #5: split `$ … $` math spans out of the chunk;
+                // the remaining plain runs still merge so each flex
+                // chip holds one contiguous span (boundary whitespace
+                // stays intact).
+                push_text_with_math(chunk, out);
                 *pos += 1;
             }
             Event::Code(chunk) => {
@@ -1008,5 +1116,126 @@ mod tests {
         };
         // RawHtml contributes its source verbatim to the flattened text.
         assert_eq!(plain_text(children), "a b c d e g i<br>");
+    }
+
+    // ----- issue #5: math spans -----
+
+    fn paragraph_inlines(src: &str) -> Vec<Inline> {
+        let blocks = parse(src);
+        let Block::Paragraph { children, .. } = &blocks[0] else {
+            panic!("expected a paragraph, got {blocks:?}")
+        };
+        children.clone()
+    }
+
+    #[test]
+    fn dollar_amounts_stay_literal() {
+        let inlines = paragraph_inlines("It costs $5 and $10 total.\n");
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::Math(_))));
+        // The paragraph-terminating newline is not part of the runs.
+        assert_eq!(plain_text(&inlines), "It costs $5 and $10 total.");
+    }
+
+    #[test]
+    fn inline_math_span_is_split_out() {
+        let inlines = paragraph_inlines(r"Euler: $e^{i\pi}+1=0$ ok");
+        assert_eq!(
+            inlines,
+            vec![
+                Inline::Text("Euler: ".into()),
+                Inline::Math(r"e^{i\pi}+1=0".into()),
+                Inline::Text(" ok".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn multiple_inline_spans_in_one_paragraph() {
+        let inlines = paragraph_inlines("$a$ and $b$\n");
+        assert_eq!(
+            inlines,
+            vec![
+                Inline::Math("a".into()),
+                Inline::Text(" and ".into()),
+                Inline::Math("b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_math_guards_keep_prose_literal() {
+        // Opening `$` followed by space.
+        assert!(!paragraph_inlines("$ x$ and more\n")
+            .iter()
+            .any(|i| matches!(i, Inline::Math(_))));
+        // Closing `$` followed by a digit (currency).
+        assert!(!paragraph_inlines("cost $5$5 total\n")
+            .iter()
+            .any(|i| matches!(i, Inline::Math(_))));
+        // Unclosed span.
+        assert!(!paragraph_inlines("a $b c\n")
+            .iter()
+            .any(|i| matches!(i, Inline::Math(_))));
+        // `$$` display delimiters stay literal inside prose.
+        assert!(!paragraph_inlines("see $$x$$ above\n")
+            .iter()
+            .any(|i| matches!(i, Inline::Math(_))));
+    }
+
+    #[test]
+    fn code_spans_are_never_math() {
+        let inlines = paragraph_inlines("`$x$` code\n");
+        assert!(!inlines.iter().any(|i| matches!(i, Inline::Math(_))));
+        assert!(inlines
+            .iter()
+            .any(|i| matches!(i, Inline::Code(c) if c == "$x$")));
+    }
+
+    #[test]
+    fn display_math_paragraph() {
+        let blocks = parse("$$\nx^2 + \\frac{1}{2}\n$$\n");
+        assert_eq!(blocks.len(), 1);
+        let Block::MathBlock { text, range } = &blocks[0] else {
+            panic!("expected a math block")
+        };
+        assert_eq!(text, r"x^2 + \frac{1}{2}");
+        assert_eq!(range.start, 0);
+        assert!(range.end <= 24);
+    }
+
+    #[test]
+    fn display_math_single_line() {
+        let blocks = parse("$$x^2$$\n");
+        let Block::MathBlock { text, .. } = &blocks[0] else {
+            panic!("expected a math block")
+        };
+        assert_eq!(text, "x^2");
+    }
+
+    #[test]
+    fn display_delimiters_with_words_stay_paragraph() {
+        let blocks = parse("See $$x$$ above.\n");
+        assert!(matches!(blocks[0], Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn math_in_headings_and_table_cells() {
+        let blocks = parse("# Euler $e^{i\\pi}$\n");
+        let Block::Heading { children, .. } = &blocks[0] else {
+            panic!("expected a heading")
+        };
+        assert!(children
+            .iter()
+            .any(|c| matches!(c, Inline::Math(t) if t == r"e^{i\pi}")));
+
+        let blocks = parse("| a | b |\n| --- | --- |\n| $x$ | y |\n");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("expected a table")
+        };
+        let cell = &rows[1].cells[0];
+        assert!(cell
+            .inlines
+            .iter()
+            .any(|c| matches!(c, Inline::Math(t) if t == "x")));
     }
 }

@@ -41,3 +41,25 @@ syntect = { version = "5.3", default-features = false, features = [
 # daemon pipeline. Pure Rust (no C toolchain), same constraint as the
 # syntect pin above.
 sha2 = "0.10"
+
+# Issue #5: pure-Rust LaTeX math renderer (parse → TeX-faithful layout
+# → PNG via tiny-skia) with the STIX Two Math font embedded, so math
+# renders offline with no system TeX and no C toolchain. The `png`
+# feature enables `latex_to_png`; the app unifies on PNG, like the
+# PlantUML pipeline (issue #4).
+latex-rust = { version = "3.0", features = ["png"] }
+
+# Issue #5: deterministic headless Mermaid renderer in pure Rust (the
+# Shoal layout engine + resvg rasterization), again toolchain-free.
+# Default features already enable all 35 diagram families; `parity-svg`
+# is the SVG-parity render path the flowchart family requires,
+# `bundled-fonts` keeps text metrics stable without system fonts, and
+# `png` enables `render_png`.
+merman = { version = "0.13", features = ["png", "bundled-fonts", "parity-svg"] }
+
+# Issue #5: merman's raster export paints text through an explicit
+# native font context; `bundled-fonts` retains the production Cousine
+# faces (OFL) so diagrams rasterize deterministically with no host
+# font discovery and no network. Version-pinned to merman's own
+# dependency so the two unify on one crate instance.
+merman-export = { version = "0.13", features = ["bundled-fonts"] }

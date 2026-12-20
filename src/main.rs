@@ -22,6 +22,7 @@ mod markdown_render;
 mod plantuml;
 mod rendered;
 mod scroll_sync;
+mod surfaces;
 mod view_mode;
 mod workspace;
 
