@@ -110,8 +110,10 @@ const PREVIEW_FONT: &str = "Georgia";
 const PREVIEW_BODY_PX: f32 = 16.0;
 /// Airy leading (mockup `.col`: line-height 1.85).
 const PREVIEW_LINE_HEIGHT: f32 = 1.85;
-/// 68ch measure (mockup `.col`: `width: 68ch`) — 68 × the ~8px "0"
-/// advance of a 16px Georgia body.
+/// 68ch measure cap (mockup `.col`: `width: 68ch`) — 68 × the ~8px "0"
+/// advance of a 16px Georgia body. Applied as `max_w` over a full-width
+/// column so the measure caps cleanly in narrow panes instead of
+/// overflowing (review finding G3).
 const PREVIEW_MEASURE_PX: f32 = 544.0;
 /// Body ink (mockup `.col`: `#1f2937`).
 const PREVIEW_INK: u32 = 0x1f2937;
@@ -1028,10 +1030,17 @@ impl SlateApp {
                     .items_center()
                     .pt(px(PREVIEW_PADDING_Y))
                     .pb(px(PREVIEW_PADDING_Y))
+                    .px_4()
                     .child(
                         div()
                             .id("preview-column")
-                            .w(px(PREVIEW_MEASURE_PX))
+                            // 68ch measure as a cap, not a fixed width:
+                            // the column fills the pane and never exceeds
+                            // 544px, so narrow split halves (512px at the
+                            // default 1280×800 window) cannot clip it.
+                            .w_full()
+                            .max_w(px(PREVIEW_MEASURE_PX))
+                            .mx_auto()
                             .font_family(PREVIEW_FONT)
                             .text_size(px(PREVIEW_BODY_PX))
                             .line_height(relative(PREVIEW_LINE_HEIGHT))
