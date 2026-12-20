@@ -1,0 +1,19 @@
+[package]
+name = "slate-md"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native Markdown editor built with GPUI (Mermaid, PlantUML, LaTeX)"
+license = "MIT"
+repository = "https://github.com/fritzprix/slate-md"
+rust-version = "1.85"
+
+[dependencies]
+# Pinned per issue #1: gpui 0.3.0 pairs exactly with gpui-component 1.0.0
+# (gpui-component's default `gpui-pre` feature requires gpui =0.3.0).
+gpui = "0.3.0"
+gpui-component = "1.0.0"
+
+# gpui_platform selects the native backend for the current target.
+# Feature set per the gpui.rs installation docs; Windows uses Win32 +
+# DirectWrite, macOS needs font-kit, Linux needs wayland and/or x11.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
