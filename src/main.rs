@@ -20,6 +20,7 @@ mod doc;
 mod markdown;
 mod markdown_render;
 mod plantuml;
+mod rendered;
 mod scroll_sync;
 mod view_mode;
 mod workspace;
@@ -87,11 +88,14 @@ fn main() {
                 // Save / Don't Save finishes the quit. (⌘Q goes through
                 // the same confirmation via the QuitApp action.)
                 let weak = app.downgrade();
-                window.on_window_should_close(cx, move |_window, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
                     let Some(app) = weak.upgrade() else {
                         return true;
                     };
-                    app.update(cx, |app, cx| app.on_native_close_request(cx))
+                    // Issue #10: the window is threaded through so an
+                    // open inline block edit can be committed into the
+                    // buffer before the dirty check runs.
+                    app.update(cx, |app, cx| app.on_native_close_request(window, cx))
                 });
                 app
             },
