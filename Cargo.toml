@@ -10,8 +10,12 @@ rust-version = "1.85"
 [dependencies]
 # Pinned per issue #1: gpui 0.3.0 pairs exactly with gpui-component 1.0.0
 # (gpui-component's default `gpui-pre` feature requires gpui =0.3.0).
+# The `syntect` feature enables the lightweight TextMate-based highlighter
+# for the source editors (issue #9); its TextMate scopes map onto the app
+# theme's highlight names, so colors follow the theme, not a bundled
+# syntect theme.
 gpui = "0.3.0"
-gpui-component = "1.0.0"
+gpui-component = { version = "1.0.0", features = ["syntect"] }
 
 # gpui_platform selects the native backend for the current target.
 # Feature set per the gpui.rs installation docs; Windows uses Win32 +
