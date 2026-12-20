@@ -8,6 +8,11 @@
 //! document model (decision #8, option A) with the per-file
 //! unsaved-changes confirmation dialog (decision #12, option A), and the
 //! quiet empty states in both panes (decision #9, option B).
+//!
+//! Issue #7 layers the file-explorer panel onto this shell: an expandable
+//! `.md`/`.markdown` tree with the open-file row state and both
+//! create-file entry points (header button + folder context menu; Escape
+//! dismisses the menu via `CancelMenu`).
 
 mod app;
 mod close_flow;
@@ -25,7 +30,7 @@ use app::SlateApp;
 // Keyboard-driven actions, bound below. `None` context = application-wide.
 actions!(
     slate_md,
-    [OpenFolder, NewFile, SaveFile, ModeSplit, ModeRaw, ModeRendered, QuitApp]
+    [OpenFolder, NewFile, SaveFile, ModeSplit, ModeRaw, ModeRendered, QuitApp, CancelMenu]
 );
 
 fn main() {
@@ -59,6 +64,8 @@ fn main() {
             // Quit (⌘Q). A dirty document confirms first (decision #12).
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
+            // Dismiss the folder context menu (issue #7).
+            KeyBinding::new("escape", CancelMenu, None),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
