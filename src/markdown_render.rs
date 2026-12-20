@@ -164,14 +164,36 @@ struct Ctx<'a> {
     tight: bool,
 }
 
-// ----- entry point -----
+// ----- entry points -----
 
 /// Builds the scrollable rendered-preview pane for `blocks`.
 ///
-/// The pane is a vertically scrolling surface holding a centered
-/// measure-capped column (mockup option A). Callers own the parse cache;
-/// this function is a pure function of `(blocks, palette, theme)`.
+/// The pane is a vertically scrolling surface holding the centered,
+/// measure-capped [`column`] (mockup option A). Callers own the parse
+/// cache; this function is a pure function of `(blocks, palette, theme)`.
+/// Full Rendered uses this standalone pane; Split Edit hosts [`column`]
+/// inside its own scroll-synced surface (issue #8).
 pub fn preview(blocks: &[Block], palette: &Palette, cx: &App) -> impl IntoElement {
+    let root = div()
+        .id("md-preview")
+        .size_full()
+        .overflow_y_scroll()
+        .bg(rgb(palette.bg))
+        .px(px(SIDE_PAD))
+        .py(px(V_PAD))
+        .flex()
+        .flex_col()
+        .items_center();
+    root.child(column(blocks, palette, cx))
+}
+
+/// The rendered document column: full-width up to the 68ch measure cap
+/// (mockup option A — G3: a cap, not a fixed width, so narrow panes
+/// cannot clip it) with the confirmed body typography (probed serif,
+/// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
+/// (issue #8) can host the same column inside its scroll-synced
+/// surface. Pure function of `(blocks, palette, theme)`.
+pub fn column(blocks: &[Block], palette: &Palette, cx: &App) -> AnyElement {
     // Code-block scroll containers need unique element ids within the
     // frame; a per-render counter keeps them stable across frames for an
     // unchanged document (the render order is deterministic).
@@ -183,36 +205,25 @@ pub fn preview(blocks: &[Block], palette: &Palette, cx: &App) -> impl IntoElemen
         tight: false,
     };
 
-    let mut root = div()
-        .id("md-preview")
-        .size_full()
-        .overflow_y_scroll()
-        .bg(rgb(palette.bg))
-        .text_color(rgb(palette.ink))
-        .text_size(px(BASE_SIZE))
-        .line_height(px(BASE_LH))
-        .px(px(SIDE_PAD))
-        .py(px(V_PAD))
-        .flex()
-        .flex_col()
-        .items_center();
-    // Serif body typography where the machine has a serif installed;
-    // otherwise inherit the app's UI font (never name a missing family:
-    // gpui panics on it).
-    if let Some(serif) = serif_family(cx) {
-        root = root.font_family(serif);
-    }
-
     let mut column = div()
         .id("md-column")
         .w_full()
         .max_w(px(COL_MAX))
         .flex()
-        .flex_col();
+        .flex_col()
+        .text_color(rgb(palette.ink))
+        .text_size(px(BASE_SIZE))
+        .line_height(px(BASE_LH));
+    // Serif body typography where the machine has a serif installed;
+    // otherwise inherit the app's UI font (never name a missing family:
+    // gpui panics on it).
+    if let Some(serif) = serif_family(cx) {
+        column = column.font_family(serif);
+    }
     for block in blocks {
         column = column.child(block_element(block, &ctx));
     }
-    root.child(column.into_any_element())
+    column.into_any_element()
 }
 
 /// The serif family to use for body text, resolved once per process:

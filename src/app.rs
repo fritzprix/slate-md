@@ -45,6 +45,7 @@ use gpui_component::{h_resizable, resizable_panel, ResizableState};
 use crate::doc::Document;
 use crate::markdown::{self, Block};
 use crate::markdown_render;
+use crate::scroll_sync;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -98,6 +99,15 @@ const ROW_PAD_LEFT: f32 = 6.0;
 /// The folder right-click menu's single entry (decision #11, option C).
 const MENU_NEW_FILE: &str = "New File";
 
+// ----- Split Edit preview surface (issue #8; design doc §5.3,
+// decision #4 option A) -----------------------------------------------
+// The preview *typography* (serif body, 68ch measure cap, heading scale
+// — mockup `preview-typography-option-a.html`) lives in `markdown_render`
+// now that the issue #2 live renderer owns the column and ships the dark
+// palette; only the rendered surface's vertical padding stays here.
+/// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
+const PREVIEW_PADDING_Y: f32 = 40.0;
+
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
 // The constants and decision logic live in `close_flow` so their unit
@@ -126,6 +136,13 @@ pub struct SlateApp {
     resize_state: Entity<ResizableState>,
     /// The shared editing engine behind every editor surface.
     editor_state: Entity<EditorState>,
+    /// Scroll state of the Split Edit preview half (issue #8): the
+    /// preview pane tracks this handle so the proportional sync (decision
+    /// #10) can read user scrolls from it and drive it from the editor.
+    preview_scroll: ScrollHandle,
+    /// Last known preview offset (f64 px, <= 0), used by the sync to tell
+    /// a fresh user scroll from the echo of our own programmatic write.
+    seen_preview_y: f64,
     /// Current document pane mode.
     mode: ViewMode,
     /// The opened workspace folder, if any.
@@ -169,6 +186,14 @@ impl SlateApp {
         // live as the buffer changes.
         cx.subscribe(&editor_state, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        // Issue #8: proportional scroll sync (decision #10). The editor
+        // state notifies on every wheel scroll (and on our own
+        // programmatic writes), so observing it is the editor→preview
+        // half of the sync; the preview→editor half runs from the pane's
+        // `on_scroll` listener (see `preview_pane`).
+        let preview_scroll = ScrollHandle::new();
+        cx.observe(&editor_state, |this, _editor, cx| this.sync_preview_from_editor(cx))
+            .detach();
         let resize_state = cx.new(|_| ResizableState::default());
 
         Self {
@@ -176,6 +201,8 @@ impl SlateApp {
             focus_handle,
             resize_state,
             editor_state,
+            preview_scroll,
+            seen_preview_y: 0.0,
             mode: ViewMode::SplitEdit,
             workspace_root: None,
             tree: None,
@@ -906,13 +933,7 @@ impl SlateApp {
                         .border_color(rgb(HAIRLINE))
                         .child(Editor::new(&self.editor_state)),
                 )
-                .child(
-                    div()
-                        .id("preview-half")
-                        .flex_1()
-                        .h_full()
-                        .child(preview.expect("preview built for SplitEdit")),
-                )
+                .child(preview.expect("preview built for SplitEdit"))
                 .into_any_element(),
             ViewMode::RawMarkdown => div()
                 .id("doc-pane-raw")
@@ -927,15 +948,80 @@ impl SlateApp {
         }
     }
 
-    /// The live rendered preview pane (issue #2): the buffer parsed
-    /// through [`markdown::parse`] (cached by buffer text) and rendered
-    /// with the theme palette (design §6, mockup option A). Re-parses on
-    /// every text change via the existing `InputEvent` → notify
+    // ----- Split Edit preview pane (issues #2 + #8) -----------------------
+
+    /// The right half of the 1:1 Split Edit split (design doc §5.3):
+    /// the live rendered preview (issue #2) hosted in the scroll-synced
+    /// surface from issue #8. The buffer is parsed through
+    /// [`markdown::parse`] (cached by buffer text — see
+    /// [`Self::preview_blocks`]) and rendered as the measure-capped,
+    /// mockup-option-A typography column ([`markdown_render::column`]);
+    /// re-parsing rides the existing `InputEvent` → notify
     /// subscription, so the preview stays frame-aligned with the buffer.
+    ///
+    /// Scroll sync (decision #10, proportional): the pane tracks
+    /// [`Self::preview_scroll`] and listens for scroll events; user
+    /// scrolls map through the shared 0–100% fraction axis onto the
+    /// editor (see [`Self::sync_editor_from_preview`]), and editor-side
+    /// scrolls arrive via the `cx.observe` subscription installed in
+    /// [`Self::new`] (see [`Self::sync_preview_from_editor`]).
     fn preview_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.preview_blocks(cx);
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let palette = markdown_render::Palette::for_theme(dark);
+        let weak = self.entity.downgrade();
+        let column = markdown_render::column(&blocks, &palette, cx);
+        div()
+            .id("preview-pane")
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.preview_scroll)
+            .bg(rgb(palette.bg))
+            .on_scroll(move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
+                // Convert the delta exactly like the pane's internal
+                // scroll listener does (lines × window line height), so
+                // the predicted offset matches the one the pane applies.
+                let delta_y = f64::from(event.delta.pixel_delta(window.line_height()).y);
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                app.update(app_cx, |this, cx| this.sync_editor_from_preview(delta_y, cx));
+            })
+            .child(
+                div()
+                    .id("preview-surface")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pt(px(PREVIEW_PADDING_Y))
+                    .pb(px(PREVIEW_PADDING_Y))
+                    .px_4()
+                    .child(column),
+            )
+            .into_any_element()
+    }
+
+    /// The Full Rendered pane: the same live rendered preview as Split
+    /// Edit's right half, in the standalone scrolling pane
+    /// ([`markdown_render::preview`]). No scroll sync: the editor is not
+    /// on screen in this mode, so there is nothing to mirror against.
+    fn full_rendered_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let blocks = self.preview_blocks(cx);
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let palette = markdown_render::Palette::for_theme(dark);
+        markdown_render::preview(&blocks, &palette, cx).into_any_element()
+    }
+
+    /// The buffer's parsed block tree, cached by buffer text (issue #2):
+    /// the document re-parses only when the text changed; otherwise the
+    /// cached tree is reused (cloned for the renderer). Parsing rides
+    /// the render loop — frame-aligned, so no separate debounce timer
+    /// is needed at editor scale.
+    fn preview_blocks(&mut self, cx: &mut Context<Self>) -> Vec<Block> {
         let text = self.editor_text(cx);
         let cached = self.parse_cache.take();
-        let blocks = match cached {
+        match cached {
             Some((cached_text, blocks)) if cached_text == text => {
                 self.parse_cache = Some((cached_text, blocks.clone()));
                 blocks
@@ -945,10 +1031,77 @@ impl SlateApp {
                 self.parse_cache = Some((text, blocks.clone()));
                 blocks
             }
+        }
+    }
+
+    /// Editor-side scroll metrics for the sync: the current offset
+    /// (<= 0) and the scrollable distance (content height − viewport
+    /// height). Both come from the shared editing engine, which keeps
+    /// them authoritative across mode switches.
+    fn editor_scroll_metrics(&self, cx: &mut Context<Self>) -> (f64, f64) {
+        self.editor_state.update(cx, |state, _| {
+            (
+                f64::from(state.scroll_y_f64()),
+                scroll_sync::max_scroll(
+                    state.content_height_f64(),
+                    f64::from(state.input_bounds().size.height),
+                ),
+            )
+        })
+    }
+
+    /// Sync half 1 (editor → preview): fires on every editor-state
+    /// notification — wheel scrolls, programmatic writes, and edits.
+    /// The fraction comparison in [`scroll_sync::synced_target`] makes
+    /// it a no-op unless the halves actually disagree, which is also
+    /// the echo guard against ping-ponging.
+    fn sync_preview_from_editor(&mut self, cx: &mut Context<Self>) {
+        let (editor_y, editor_max) = self.editor_scroll_metrics(cx);
+        let src_fraction = scroll_sync::scroll_fraction(editor_y, editor_max);
+        let dst_y = f64::from(self.preview_scroll.offset().y);
+        let dst_max = f64::from(self.preview_scroll.max_offset().y);
+        match scroll_sync::synced_target(src_fraction, dst_y, dst_max) {
+            Some(target) => {
+                self.preview_scroll.set_offset(point(px(0.), px(target as f32)));
+                self.seen_preview_y = target;
+                cx.notify();
+            }
+            None => self.seen_preview_y = dst_y,
+        }
+    }
+
+    /// Sync half 2 (preview → editor): fires from the preview pane's
+    /// `on_scroll` listener with the event's pixel delta. Proportional
+    /// mapping (decision #10): the preview's new offset becomes a 0–1
+    /// fraction of its scrollable distance, and the editor moves to the
+    /// same fraction of its own.
+    fn sync_editor_from_preview(&mut self, delta_y: f64, cx: &mut Context<Self>) {
+        let preview_max = f64::from(self.preview_scroll.max_offset().y);
+        let handle_y = f64::from(self.preview_scroll.offset().y);
+        // The pane's internal scroll listener applies this event's delta
+        // during the same bubble dispatch. When the handle has not moved
+        // yet, predict with the delta — that keeps the last notch of a
+        // gesture correct; otherwise adopt the handle, which also covers
+        // scrollbar drags and other external movement.
+        let new_y = if (handle_y - self.seen_preview_y).abs() <= scroll_sync::PIXEL_EPS {
+            (handle_y + delta_y).clamp(-preview_max, 0.0)
+        } else {
+            handle_y
         };
-        let dark = gpui_component::Theme::global(cx).mode.is_dark();
-        let palette = markdown_render::Palette::for_theme(dark);
-        markdown_render::preview(&blocks, &palette, cx).into_any_element()
+        self.seen_preview_y = new_y;
+
+        let src_fraction = scroll_sync::scroll_fraction(new_y, preview_max);
+        let (editor_y, editor_max) = self.editor_scroll_metrics(cx);
+        let editor_target = scroll_sync::offset_for_fraction(src_fraction, editor_max);
+        let delta = editor_target - editor_y;
+        if delta.abs() > scroll_sync::PIXEL_EPS {
+            // `scroll_by_y_f64` applies immediately (handle + f64 field)
+            // and notifies, so the mirrored editor→preview pass reads a
+            // consistent offset and its fraction guard stops the bounce.
+            let editor_state = self.editor_state.clone();
+            editor_state.update(cx, |state, cx| state.scroll_by_y_f64(delta, cx));
+        }
+        cx.notify();
     }
 
     /// Quiet document-pane empty state (`empty-state-option-b`): muted
@@ -1174,9 +1327,14 @@ impl Render for SlateApp {
         let mode_bar = self.mode_bar();
         // The rendered preview (issue #2) is built once per frame for the
         // modes that show it; other modes pass `None` and stay
-        // allocation-free.
-        let preview = matches!(self.mode, ViewMode::SplitEdit | ViewMode::FullRendered)
-            .then(|| self.preview_pane(cx));
+        // allocation-free. Split Edit hosts the live column inside the
+        // scroll-synced surface (issue #8); Full Rendered uses the
+        // standalone scrolling pane.
+        let preview = match self.mode {
+            ViewMode::SplitEdit => Some(self.preview_pane(cx)),
+            ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),
+            ViewMode::RawMarkdown => None,
+        };
         let split = self.main_split(window, dirty, preview);
         // The folder context menu (issue #7) renders above the shell; the
         // unsaved-changes dialog renders last so it paints above
