@@ -17,6 +17,8 @@
 mod app;
 mod close_flow;
 mod doc;
+mod markdown;
+mod markdown_render;
 mod view_mode;
 mod workspace;
 

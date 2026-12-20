@@ -43,6 +43,8 @@ use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
+use crate::markdown::{self, Block};
+use crate::markdown_render;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -143,6 +145,12 @@ pub struct SlateApp {
     pending_close: Option<PendingClose>,
     /// Open folder context menu (issue #7), if any.
     folder_menu: Option<FolderMenu>,
+    /// Parse cache for the rendered preview (issue #2): the buffer text
+    /// the cached blocks were parsed from, plus the parsed block tree.
+    /// Live updates ride the existing `InputEvent` subscription — the
+    /// preview re-parses whenever the text changes (frame-aligned; a
+    /// separate debounce timer is not needed at editor scale).
+    parse_cache: Option<(String, Vec<Block>)>,
 }
 
 impl SlateApp {
@@ -176,6 +184,7 @@ impl SlateApp {
             document: None,
             pending_close: None,
             folder_menu: None,
+            parse_cache: None,
         }
     }
 
@@ -810,7 +819,7 @@ impl SlateApp {
 
     /// Right column (80%): the minimal document bar (decision #3,
     /// option B) above the mode pane.
-    fn document_column(&self, dirty: bool) -> AnyElement {
+    fn document_column(&self, dirty: bool, preview: Option<AnyElement>) -> AnyElement {
         div()
             .id("document-column")
             .size_full()
@@ -818,7 +827,7 @@ impl SlateApp {
             .flex_col()
             .bg(rgb(SURFACE))
             .child(self.doc_bar(dirty))
-            .child(div().id("doc-body").flex_1().child(self.document_body()))
+            .child(div().id("doc-body").flex_1().child(self.document_body(preview)))
             .into_any_element()
     }
 
@@ -873,10 +882,10 @@ impl SlateApp {
             .into_any_element()
     }
 
-    /// The mode pane. Placeholder content is acceptable at this stage
-    /// (§5.1 scope): rendering engines arrive with issues #2–#5 and the
-    /// pane UI issues #8–#10.
-    fn document_body(&self) -> AnyElement {
+    /// The mode pane. Issue #2 replaces the Split Edit preview half and
+    /// the Full Rendered pane with the live rendered preview; Raw
+    /// Markdown keeps the full-width editor.
+    fn document_body(&self, preview: Option<AnyElement>) -> AnyElement {
         if self.document.is_none() {
             // Modes "become active with a document" (§5.1): the quiet
             // empty state shows until a file is open, whatever the mode.
@@ -902,10 +911,7 @@ impl SlateApp {
                         .id("preview-half")
                         .flex_1()
                         .h_full()
-                        .child(Self::pane_placeholder(
-                            "Preview",
-                            "Markdown rendering arrives with issue #2",
-                        )),
+                        .child(preview.expect("preview built for SplitEdit")),
                 )
                 .into_any_element(),
             ViewMode::RawMarkdown => div()
@@ -916,27 +922,33 @@ impl SlateApp {
             ViewMode::FullRendered => div()
                 .id("doc-pane-rendered")
                 .size_full()
-                .child(Self::pane_placeholder(
-                    "Full Rendered",
-                    "Rendering arrives with issue #2",
-                ))
+                .child(preview.expect("preview built for FullRendered"))
                 .into_any_element(),
         }
     }
 
-    fn pane_placeholder(title: &'static str, hint: &'static str) -> AnyElement {
-        div()
-            .id(format!("pane-placeholder-{title}"))
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .text_color(rgb(MUTED))
-            .child(div().text_sm().child(title))
-            .child(div().text_sm().child(hint))
-            .into_any_element()
+    /// The live rendered preview pane (issue #2): the buffer parsed
+    /// through [`markdown::parse`] (cached by buffer text) and rendered
+    /// with the theme palette (design §6, mockup option A). Re-parses on
+    /// every text change via the existing `InputEvent` → notify
+    /// subscription, so the preview stays frame-aligned with the buffer.
+    fn preview_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let text = self.editor_text(cx);
+        let cached = self.parse_cache.take();
+        let blocks = match cached {
+            Some((cached_text, blocks)) if cached_text == text => {
+                self.parse_cache = Some((cached_text, blocks.clone()));
+                blocks
+            }
+            _ => {
+                let blocks = markdown::parse(&text);
+                self.parse_cache = Some((text, blocks.clone()));
+                blocks
+            }
+        };
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let palette = markdown_render::Palette::for_theme(dark);
+        markdown_render::preview(&blocks, &palette, cx).into_any_element()
     }
 
     /// Quiet document-pane empty state (`empty-state-option-b`): muted
@@ -968,8 +980,14 @@ impl SlateApp {
     }
 
     /// The main 1:4 split (issue #1; §5.1 "fixed by #1"): explorer 20%
-    /// by default, draggable within a usable range.
-    fn main_split(&self, window: &mut Window, dirty: bool) -> AnyElement {
+    /// by default, draggable within a usable range. `preview` carries the
+    /// issue #2 rendered preview for the modes that show it.
+    fn main_split(
+        &self,
+        window: &mut Window,
+        dirty: bool,
+        preview: Option<AnyElement>,
+    ) -> AnyElement {
         let total_width = window.bounds().size.width;
         let wanted = total_width * EXPLORER_FRACTION;
         let explorer_width = if wanted < px(MIN_EXPLORER) {
@@ -988,7 +1006,7 @@ impl SlateApp {
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
                     .child(self.explorer_pane(window, dirty)),
             )
-            .child(resizable_panel().child(self.document_column(dirty)))
+            .child(resizable_panel().child(self.document_column(dirty, preview)))
             .into_any_element()
     }
 
@@ -1154,7 +1172,12 @@ impl Render for SlateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.is_dirty(cx);
         let mode_bar = self.mode_bar();
-        let split = self.main_split(window, dirty);
+        // The rendered preview (issue #2) is built once per frame for the
+        // modes that show it; other modes pass `None` and stay
+        // allocation-free.
+        let preview = matches!(self.mode, ViewMode::SplitEdit | ViewMode::FullRendered)
+            .then(|| self.preview_pane(cx));
+        let split = self.main_split(window, dirty, preview);
         // The folder context menu (issue #7) renders above the shell; the
         // unsaved-changes dialog renders last so it paints above
         // everything and is never blocked by the menu's click catcher.
