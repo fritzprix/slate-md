@@ -176,8 +176,9 @@ struct Ctx<'a> {
 /// measure-capped [`column`] (mockup option A). Callers own the parse
 /// cache; this function is a pure function of
 /// `(blocks, palette, diagrams, theme)`.
-/// Full Rendered uses this standalone pane; Split Edit hosts [`column`]
-/// inside its own scroll-synced surface (issue #8).
+/// Full Rendered uses this standalone pane for an empty document and
+/// the per-block edit rows otherwise (issue #10); Split Edit hosts
+/// [`column`] inside its own scroll-synced surface (issue #8).
 pub fn preview(
     blocks: &[Block],
     palette: &Palette,
@@ -197,25 +198,15 @@ pub fn preview(
     root.child(column(blocks, palette, diagrams, cx))
 }
 
-/// The rendered document column: full-width up to the 68ch measure cap
-/// (mockup option A — G3: a cap, not a fixed width, so narrow panes
-/// cannot clip it) with the confirmed body typography (probed serif,
-/// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
-/// (issue #8) can host the same column inside its scroll-synced
-/// surface. Pure function of `(blocks, palette, diagrams, theme)`.
-pub fn column(blocks: &[Block], palette: &Palette, diagrams: &Diagrams, cx: &App) -> AnyElement {
-    // Code-block scroll containers need unique element ids within the
-    // frame; a per-render counter keeps them stable across frames for an
-    // unchanged document (the render order is deterministic).
+/// Reset per-frame code-block ids. Call once before rendering a set of
+/// blocks individually (Full Rendered inline-edit rows, issue #10).
+pub fn begin_render() {
     CODE_ID_SEQ.store(0, Ordering::Relaxed);
-    let mono = Theme::global(cx).mono_font_family.clone();
-    let ctx = Ctx {
-        pal: palette,
-        mono: &mono,
-        diagrams,
-        tight: false,
-    };
+}
 
+/// Empty measure-capped column with the confirmed body typography.
+/// Full Rendered (issue #10) fills this with per-block edit rows.
+pub fn measure_column(palette: &Palette, cx: &App) -> Stateful<Div> {
     let mut column = div()
         .id("md-column")
         .w_full()
@@ -231,6 +222,52 @@ pub fn column(blocks: &[Block], palette: &Palette, diagrams: &Diagrams, cx: &App
     if let Some(serif) = serif_family(cx) {
         column = column.font_family(serif);
     }
+    column
+}
+
+/// Render one top-level block with the same typography as [`column`].
+/// Call [`begin_render`] once before a sequence of these.
+pub fn render_block(
+    block: &Block,
+    palette: &Palette,
+    diagrams: &Diagrams,
+    cx: &App,
+) -> AnyElement {
+    let mono = Theme::global(cx).mono_font_family.clone();
+    let ctx = Ctx {
+        pal: palette,
+        mono: &mono,
+        diagrams,
+        tight: false,
+    };
+    block_element(block, &ctx)
+}
+
+/// The rendered document column: full-width up to the 68ch measure cap
+/// (mockup option A — G3: a cap, not a fixed width, so narrow panes
+/// cannot clip it) with the confirmed body typography (probed serif,
+/// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
+/// (issue #8) can host the same column inside its scroll-synced
+/// surface. Pure function of `(blocks, palette, diagrams, theme)`.
+pub fn column(
+    blocks: &[Block],
+    palette: &Palette,
+    diagrams: &Diagrams,
+    cx: &App,
+) -> AnyElement {
+    // Code-block scroll containers need unique element ids within the
+    // frame; a per-render counter keeps them stable across frames for an
+    // unchanged document (the render order is deterministic).
+    begin_render();
+    let mono = Theme::global(cx).mono_font_family.clone();
+    let ctx = Ctx {
+        pal: palette,
+        mono: &mono,
+        diagrams,
+        tight: false,
+    };
+
+    let mut column = measure_column(palette, cx);
     for block in blocks {
         column = column.child(block_element(block, &ctx));
     }

@@ -46,6 +46,7 @@ use crate::doc::Document;
 use crate::markdown::{self, Block};
 use crate::markdown_render;
 use crate::plantuml;
+use crate::rendered;
 use crate::scroll_sync;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
@@ -116,6 +117,13 @@ const PREVIEW_PADDING_Y: f32 = 40.0;
 /// editing state — and with it the buffer — is shared.
 const EDITOR_LANGUAGE: &str = "markdown";
 
+/// Inline block-edit hint line (issue #10 acceptance copy, verbatim).
+/// Note the tension with the acceptance criteria: the hint says
+/// "Esc cancel", while the criteria list "Blur / Escape / Ctrl-Cmd+Enter
+/// splices source back" — Escape therefore commits the splice and
+/// leaves edit mode ("cancel" names leaving the editor).
+const BLOCK_EDIT_HINT: &str = "Esc cancel · ⌘↵ apply";
+
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
 // The constants and decision logic live in `close_flow` so their unit
@@ -151,6 +159,17 @@ pub struct SlateApp {
     /// Last known preview offset (f64 px, <= 0), used by the sync to tell
     /// a fresh user scroll from the echo of our own programmatic write.
     seen_preview_y: f64,
+    /// Dedicated editor for the Full Rendered pane's inline block
+    /// editing (issue #10): holds the raw source of the block being
+    /// edited. Separate from [`Self::editor_state`] so the main
+    /// buffer's undo history stays clean until the splice commits.
+    block_editor: Entity<EditorState>,
+    /// Index into the current top-level [`markdown::Block`] list of the
+    /// block under inline edit, if any (issue #10).
+    editing_block: Option<usize>,
+    /// Index of the block under the mouse — reveals the pencil
+    /// affordance (issue #10).
+    hovered_block: Option<usize>,
     /// Current document pane mode.
     mode: ViewMode,
     /// The opened workspace folder, if any.
@@ -210,6 +229,26 @@ impl SlateApp {
         let preview_scroll = ScrollHandle::new();
         cx.observe(&editor_state, |this, _editor, cx| this.sync_preview_from_editor(cx))
             .detach();
+        // Issue #10: the inline block editor of the Full Rendered pane.
+        // The `_in` subscription carries the `Window`, so blur and
+        // Ctrl/Cmd+Enter (`PressEnter { secondary: true }`) can splice
+        // the edited block straight back into the source buffer.
+        let block_editor =
+            cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
+        cx.subscribe_in(&block_editor, window, |this, _, ev: &InputEvent, window, cx| {
+            let commits = match ev {
+                InputEvent::Blur => true,
+                InputEvent::PressEnter {
+                    secondary: true,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if commits && this.editing_block.is_some() {
+                this.commit_block_edit(window, cx);
+            }
+        })
+        .detach();
         let resize_state = cx.new(|_| ResizableState::default());
 
         Self {
@@ -219,6 +258,9 @@ impl SlateApp {
             editor_state,
             preview_scroll,
             seen_preview_y: 0.0,
+            block_editor,
+            editing_block: None,
+            hovered_block: None,
             mode: ViewMode::SplitEdit,
             workspace_root: None,
             tree: None,
@@ -242,30 +284,36 @@ impl SlateApp {
         self.prompt_new_file(window, cx);
     }
 
-    fn on_save(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #10: ⌘S during an inline block edit saves the spliced
+        // source, so fold the open edit into the buffer first.
+        self.commit_block_edit(window, cx);
         let _ = self.save_active(cx);
     }
 
-    fn on_mode_split(&mut self, _: &ModeSplit, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_mode(ViewMode::SplitEdit, cx);
+    fn on_mode_split(&mut self, _: &ModeSplit, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(ViewMode::SplitEdit, window, cx);
     }
 
-    fn on_mode_raw(&mut self, _: &ModeRaw, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_mode(ViewMode::RawMarkdown, cx);
+    fn on_mode_raw(&mut self, _: &ModeRaw, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(ViewMode::RawMarkdown, window, cx);
     }
 
     fn on_mode_rendered(
         &mut self,
         _: &ModeRendered,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_mode(ViewMode::FullRendered, cx);
+        self.set_mode(ViewMode::FullRendered, window, cx);
     }
 
     /// ⌘Q / Ctrl+Q: confirm first when the document is dirty
     /// (decision #12); otherwise quit immediately.
-    fn on_quit(&mut self, _: &QuitApp, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_quit(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #10: fold an open inline block edit into the buffer
+        // before the dirty check so the confirmation sees it.
+        self.commit_block_edit(window, cx);
         match decide_close(CloseIntent::Quit, self.document.is_some(), self.is_dirty(cx)) {
             CloseDecision::Proceed => cx.quit(),
             CloseDecision::Confirm(_) => {
@@ -275,8 +323,12 @@ impl SlateApp {
         }
     }
 
-    /// Escape dismisses the folder context menu (issue #7, decision #11).
-    fn on_cancel_menu(&mut self, _: &CancelMenu, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Escape dismisses the folder context menu (issue #7, decision
+    /// #11) and commits an open inline block edit (issue #10: "Blur /
+    /// Escape / Ctrl-Cmd+Enter splices source back" — the hint line's
+    /// "cancel" names leaving edit mode; the splice is the result).
+    fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_block_edit(window, cx);
         self.close_folder_menu(cx);
     }
 
@@ -284,7 +336,14 @@ impl SlateApp {
     /// [`gpui::Window::on_window_should_close`]. Returning `false`
     /// interrupts the close so the dialog can ask about unsaved changes;
     /// the dialog's Save / Don't Save finishes the quit.
-    pub fn on_native_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn on_native_close_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Issue #10: fold an open inline block edit into the buffer
+        // before the dirty check.
+        self.commit_block_edit(window, cx);
         if self.document.is_none() || !self.is_dirty(cx) {
             return true;
         }
@@ -297,7 +356,12 @@ impl SlateApp {
 
     /// Mode bar buttons and ⌘1/⌘2/⌘3 keycaps switch the pane instantly
     /// (§5.1); no menu duplication in v1.
-    fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    fn set_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #10: a keybinding-driven mode switch need not blur the
+        // inline block editor first; commit any open edit so the target
+        // pane shows the spliced source.
+        self.commit_block_edit(window, cx);
+        self.hovered_block = None;
         self.mode = mode;
         cx.notify();
     }
@@ -305,6 +369,9 @@ impl SlateApp {
     /// Explorer click: a dirty document confirms before being replaced
     /// (decisions #12 + #8); a clean one just swaps in place.
     fn request_open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #10: fold an open inline block edit into the buffer
+        // before the dirty check so the confirmation sees it.
+        self.commit_block_edit(window, cx);
         match decide_close(
             CloseIntent::OpenFile(path.clone()),
             self.document.is_some(),
@@ -432,6 +499,10 @@ impl SlateApp {
     }
 
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #10: idempotent guard — an inline block edit left open
+        // (e.g. reached through the close dialog) is folded into the
+        // buffer before the document is swapped.
+        self.commit_block_edit(window, cx);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(_) => return,
@@ -511,6 +582,60 @@ impl SlateApp {
         }
     }
 
+    // ----- inline block editing (issue #10) --------------------------------
+
+    /// Pencil click on a rendered block: replace only that block with
+    /// the in-place raw editor, loaded with the block's source text and
+    /// focused (issue #10 acceptance).
+    fn start_block_edit(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.editor_text(cx);
+        let blocks = self.preview_blocks(cx);
+        let Some(block) = blocks.get(i) else {
+            return;
+        };
+        let range = rendered::content_range(&source, block.range().clone());
+        let Some(text) = source.get(range).map(str::to_string) else {
+            return;
+        };
+        // `set_value` clears the editor's undo history and emits no
+        // change event: opening the editor never dirties anything by
+        // itself — only the commit splice does.
+        self.block_editor.update(cx, |state, state_cx| {
+            state.set_value(text, window, state_cx);
+            state.focus(window, state_cx);
+        });
+        self.editing_block = Some(i);
+        self.hovered_block = None;
+        cx.notify();
+    }
+
+    /// Splice the inline-edited block back into the source at its byte
+    /// range and leave edit mode (blur / Escape / Ctrl-Cmd+Enter).
+    /// `replace_all` records the whole replacement as one atomic undo
+    /// step — the clean undo boundary of the acceptance criteria — and
+    /// every byte outside the block range (including the blank-line
+    /// separators) is preserved verbatim. Idempotent: a no-op when no
+    /// block edit is open.
+    fn commit_block_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.editing_block.take() else {
+            return;
+        };
+        self.hovered_block = None;
+        let source = self.editor_text(cx);
+        let blocks = markdown::parse(&source);
+        if let Some(block) = blocks.get(i) {
+            let edited = self.block_editor.read(cx).value().to_string();
+            let range = rendered::content_range(&source, block.range().clone());
+            let new_text = rendered::splice(&source, range, &edited);
+            if new_text != source {
+                self.editor_state.update(cx, |state, state_cx| {
+                    state.replace_all(new_text, window, state_cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
     // ----- derived state ----------------------------------------------------
 
     fn editor_text(&self, cx: &App) -> String {
@@ -579,8 +704,8 @@ impl SlateApp {
             .when(!active, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
             .child(div().child(mode.label()))
             .child(Self::keycap(mode.keycap(), active))
-            .on_click(move |_, _, cx| {
-                entity.update(cx, |this, cx| this.set_mode(mode, cx))
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |this, cx| this.set_mode(mode, window, cx))
             })
             .into_any_element()
     }
@@ -928,7 +1053,8 @@ impl SlateApp {
 
     /// The mode pane. Issue #2 replaces the Split Edit preview half and
     /// the Full Rendered pane with the live rendered preview; Raw
-    /// Markdown keeps the full-width editor.
+    /// Markdown keeps the full-width editor. Issue #10 wraps each Full
+    /// Rendered block with the hover/pencil inline-edit affordance.
     fn document_body(&self, preview: Option<AnyElement>) -> AnyElement {
         if self.document.is_none() {
             // Modes "become active with a document" (§5.1): the quiet
@@ -1028,22 +1154,46 @@ impl SlateApp {
             .into_any_element()
     }
 
-    /// The Full Rendered pane: the same live rendered preview as Split
-    /// Edit's right half, in the standalone scrolling pane
-    /// ([`markdown_render::preview`]). No scroll sync: the editor is not
+    /// The Full Rendered pane: the live rendered preview (issue #2) with
+    /// issue #10 inline block editing. Hovering a top-level block reveals
+    /// a pencil in the left margin; clicking replaces only that block
+    /// with an in-place raw editor. No scroll sync: the editor is not
     /// on screen in this mode, so there is nothing to mirror against.
     fn full_rendered_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let blocks = self.preview_blocks(cx);
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let palette = markdown_render::Palette::for_theme(dark);
-        // Issue #4: same daemon feed as the Split Edit preview.
+        // Issue #4: same daemon feed as the Split Edit preview, so
+        // diagram blocks also render and refresh in Full Rendered mode.
         self.plantuml.ensure_requests(&blocks);
         self.plantuml.poll();
         if self.plantuml.take_done() {
             cx.notify();
         }
         let diagrams = self.plantuml.snapshot();
-        markdown_render::preview(&blocks, &palette, &diagrams, cx).into_any_element()
+        if blocks.is_empty() {
+            return markdown_render::preview(&blocks, &palette, &diagrams, cx)
+                .into_any_element();
+        }
+        markdown_render::begin_render();
+        let entity = self.entity.clone();
+        let mut column = markdown_render::measure_column(&palette, cx);
+        for (i, block) in blocks.iter().enumerate() {
+            column = column
+                .child(self.rendered_block_row(i, block, &palette, &entity, &diagrams, cx));
+        }
+        div()
+            .id("md-preview")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(palette.bg))
+            .px_4()
+            .py(px(PREVIEW_PADDING_Y))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(column)
+            .into_any_element()
     }
 
     /// The buffer's parsed block tree, cached by buffer text (issue #2):
@@ -1135,6 +1285,103 @@ impl SlateApp {
             editor_state.update(cx, |state, cx| state.scroll_by_y_f64(delta, cx));
         }
         cx.notify();
+    }
+
+    // ----- Full Rendered pane (issue #10) -----------------------------------
+
+    /// One block row: hovering reveals the pencil in the left margin
+    /// (fixed-width gutter, so the block text never shifts); clicking
+    /// swaps this row for the inline raw editor (issue #10 acceptance).
+    fn rendered_block_row(
+        &self,
+        i: usize,
+        block: &Block,
+        palette: &markdown_render::Palette,
+        entity: &Entity<Self>,
+        diagrams: &plantuml::Diagrams,
+        cx: &App,
+    ) -> AnyElement {
+        if self.editing_block == Some(i) {
+            return self.inline_block_editor();
+        }
+        let hovered = self.hovered_block == Some(i);
+        let hover_entity = entity.clone();
+        let click_entity = entity.clone();
+        div()
+            .id(format!("rendered-block-{i}"))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_1()
+            .w_full()
+            .cursor_pointer()
+            .when(hovered, |this| this.bg(rgb(HOVER_WASH)))
+            .on_hover(move |hovered, _window, cx| {
+                hover_entity.update(cx, |this, cx| {
+                    // Only act on the row's own hover transitions, so an
+                    // A→B block handoff never clears B's pencil.
+                    let changed = if *hovered {
+                        this.hovered_block != Some(i)
+                    } else {
+                        this.hovered_block == Some(i)
+                    };
+                    if changed {
+                        this.hovered_block = if *hovered { Some(i) } else { None };
+                        cx.notify();
+                    }
+                });
+            })
+            .on_click(move |_, window, cx| {
+                click_entity.update(cx, |this, cx| {
+                    this.start_block_edit(i, window, cx)
+                })
+            })
+            // Left-margin pencil gutter (issue #10): fixed width so the
+            // block text never shifts when the pencil appears.
+            .child(
+                div()
+                    .id(format!("block-pencil-gutter-{i}"))
+                    .w(px(18.))
+                    .flex_shrink_0()
+                    .pt(px(2.))
+                    .when(hovered, |this| {
+                        this.child(div().text_color(rgb(MUTED)).child("✎"))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(markdown_render::render_block(block, palette, diagrams, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The inline raw editor replacing one block (issue #10): dashed
+    /// accent border, monospace source (the code-editor mode renders
+    /// monospace by default), and the acceptance hint line. Blur /
+    /// Escape / Ctrl-Cmd+Enter commit the splice back into the source.
+    fn inline_block_editor(&self) -> AnyElement {
+        div()
+            .id("inline-block-edit")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .my_2()
+            .p_2()
+            .rounded_sm()
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(ACCENT))
+            .bg(rgb(SURFACE))
+            .child(div().min_h(px(48.)).child(Editor::new(&self.block_editor)))
+            .child(
+                div()
+                    .id("inline-block-hint")
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(BLOCK_EDIT_HINT),
+            )
+            .into_any_element()
     }
 
     /// Quiet document-pane empty state (`empty-state-option-b`): muted
@@ -1362,7 +1609,7 @@ impl Render for SlateApp {
         // modes that show it; other modes pass `None` and stay
         // allocation-free. Split Edit hosts the live column inside the
         // scroll-synced surface (issue #8); Full Rendered uses the
-        // standalone scrolling pane.
+        // standalone scrolling pane with issue #10 inline block editing.
         let preview = match self.mode {
             ViewMode::SplitEdit => Some(self.preview_pane(cx)),
             ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),

@@ -159,11 +159,9 @@ pub struct TableRow {
 }
 
 impl Block {
-    /// The source byte range of this block. The issue #2 renderer does
-    /// not need it yet; it is the mapping API for follow-up issues
-    /// (scroll sync, find-in-document, outline), exercised by the unit
-    /// tests below.
-    #[allow(dead_code)]
+    /// The source byte range of this block. Issue #10 uses it to splice
+    /// an inline-edited block back into the buffer; later issues map
+    /// rendered output to the source (scroll sync, find, outline).
     pub fn range(&self) -> &Range<usize> {
         match self {
             Block::Paragraph { range, .. }
