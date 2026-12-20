@@ -1,0 +1,134 @@
+//! The open document and its dirty-state tracking (issue #1: create or save
+//! files, with a visible modified indicator).
+//!
+//! Pure logic: no GPUI dependency, fully unit-testable. The editor's live
+//! text lives in the GPUI editor state; [`Document`] owns the path and the
+//! text as last written to disk, and dirty state is derived by comparing
+//! the two.
+
+use std::path::{Path, PathBuf};
+
+/// An open Markdown file: its path plus the text it was last saved with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    /// Absolute or relative path of the file on disk.
+    pub path: PathBuf,
+    /// The file content as of the last open or save.
+    pub saved_text: String,
+}
+
+impl Document {
+    /// Open `path` with the content just read from disk. A freshly opened
+    /// document is clean: its saved text equals its current content.
+    pub fn open(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            path: path.into(),
+            saved_text: text,
+        }
+    }
+
+    /// Whether the editor's current text differs from the saved text.
+    pub fn is_dirty(&self, current_text: &str) -> bool {
+        current_text != self.saved_text
+    }
+
+    /// Record that `current_text` has been written to disk, clearing the
+    /// dirty flag.
+    pub fn mark_saved(&mut self, current_text: &str) {
+        self.saved_text = current_text.to_string();
+    }
+
+    /// Display name of the file (its final path component).
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+}
+
+/// Convenience for callers holding only a path: the relative name to show
+/// in the UI, falling back to the full path when there is no file name.
+pub fn display_name(root: Option<&Path>, path: &Path) -> String {
+    if let Some(root) = root {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return rel.to_string_lossy().into_owned();
+        }
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freshly_opened_document_is_clean() {
+        let doc = Document::open("/w/notes.md", "# hello");
+        assert!(!doc.is_dirty("# hello"));
+        assert_eq!(doc.saved_text, "# hello");
+        assert_eq!(doc.file_name(), "notes.md");
+    }
+
+    #[test]
+    fn editing_makes_the_document_dirty() {
+        let doc = Document::open("/w/notes.md", "# hello");
+        assert!(doc.is_dirty("# hello world"));
+        assert!(doc.is_dirty("")); // cleared buffer is still dirty
+        assert!(!doc.is_dirty("# hello")); // unchanged
+    }
+
+    #[test]
+    fn saving_clears_the_dirty_flag() {
+        let mut doc = Document::open("/w/notes.md", "# hello");
+        assert!(doc.is_dirty("# hello v2"));
+        doc.mark_saved("# hello v2");
+        assert!(!doc.is_dirty("# hello v2"));
+        assert_eq!(doc.saved_text, "# hello v2");
+    }
+
+    #[test]
+    fn reverting_to_the_saved_text_is_clean_again() {
+        let mut doc = Document::open("/w/notes.md", "base");
+        assert!(doc.is_dirty("edited"));
+        doc.mark_saved("edited");
+        assert!(!doc.is_dirty("edited"));
+        // User edits again, then types back to the saved text.
+        assert!(doc.is_dirty("something else"));
+        assert!(!doc.is_dirty("edited"));
+    }
+
+    #[test]
+    fn empty_document_lifecycle() {
+        let mut doc = Document::open(Path::new("/w/new.md"), "");
+        assert!(!doc.is_dirty(""));
+        assert!(doc.is_dirty("x"));
+        doc.mark_saved("x");
+        assert!(!doc.is_dirty("x"));
+        assert_eq!(doc.path, Path::new("/w/new.md"));
+    }
+
+    #[test]
+    fn file_name_falls_back_to_full_path_for_root_like_paths() {
+        let doc = Document::open("/w", "text");
+        assert_eq!(doc.file_name(), "w");
+        let root_doc = Document::open("/", "text");
+        assert!(!root_doc.file_name().is_empty());
+    }
+
+    #[test]
+    fn display_name_prefers_path_relative_to_workspace_root() {
+        let root = Path::new("/w");
+        // The relative slice keeps the separators of the input path, which
+        // differ per platform; compare in normalized form.
+        let actual = display_name(Some(root), Path::new("/w/sub/a.md"));
+        assert_eq!(actual.replace('\\', "/"), "sub/a.md");
+        // Outside the root: fall back to the file name.
+        assert_eq!(display_name(Some(root), Path::new("/other/b.md")), "b.md");
+        // No root: fall back to the file name.
+        assert_eq!(display_name(None, Path::new("/w/c.md")), "c.md");
+    }
+}
