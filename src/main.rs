@@ -17,6 +17,8 @@
 mod app;
 mod close_flow;
 mod doc;
+mod preview;
+mod scroll_sync;
 mod view_mode;
 mod workspace;
 
