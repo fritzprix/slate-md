@@ -19,6 +19,7 @@ mod close_flow;
 mod doc;
 mod markdown;
 mod markdown_render;
+mod plantuml;
 mod scroll_sync;
 mod view_mode;
 mod workspace;

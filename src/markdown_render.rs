@@ -27,7 +27,7 @@
 //!   a `[image: alt]` chip (no image pipeline is in #2's scope).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
 use gpui::*;
@@ -37,6 +37,7 @@ use syntect::highlighting::{Color, FontStyle, Style, ThemeSet};
 use syntect::parsing::SyntaxSet;
 
 use crate::markdown::{Align, Block, Inline, ListItem};
+use crate::plantuml::{DiagramView, Diagrams, is_plantuml};
 
 // ----- palette (design doc §6; mockup option A for light) -----
 
@@ -160,6 +161,9 @@ const SERIF_CANDIDATES: &[&str] = &[
 struct Ctx<'a> {
     pal: &'a Palette,
     mono: &'a SharedString,
+    /// Local PlantUML snapshot for this frame (issue #4): cached
+    /// diagram images, per-source failures, and global degradation.
+    diagrams: &'a Diagrams,
     /// `true` inside list items: tighter block spacing.
     tight: bool,
 }
@@ -170,10 +174,16 @@ struct Ctx<'a> {
 ///
 /// The pane is a vertically scrolling surface holding the centered,
 /// measure-capped [`column`] (mockup option A). Callers own the parse
-/// cache; this function is a pure function of `(blocks, palette, theme)`.
+/// cache; this function is a pure function of
+/// `(blocks, palette, diagrams, theme)`.
 /// Full Rendered uses this standalone pane; Split Edit hosts [`column`]
 /// inside its own scroll-synced surface (issue #8).
-pub fn preview(blocks: &[Block], palette: &Palette, cx: &App) -> impl IntoElement {
+pub fn preview(
+    blocks: &[Block],
+    palette: &Palette,
+    diagrams: &Diagrams,
+    cx: &App,
+) -> impl IntoElement {
     let root = div()
         .id("md-preview")
         .size_full()
@@ -184,7 +194,7 @@ pub fn preview(blocks: &[Block], palette: &Palette, cx: &App) -> impl IntoElemen
         .flex()
         .flex_col()
         .items_center();
-    root.child(column(blocks, palette, cx))
+    root.child(column(blocks, palette, diagrams, cx))
 }
 
 /// The rendered document column: full-width up to the 68ch measure cap
@@ -192,8 +202,8 @@ pub fn preview(blocks: &[Block], palette: &Palette, cx: &App) -> impl IntoElemen
 /// cannot clip it) with the confirmed body typography (probed serif,
 /// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
 /// (issue #8) can host the same column inside its scroll-synced
-/// surface. Pure function of `(blocks, palette, theme)`.
-pub fn column(blocks: &[Block], palette: &Palette, cx: &App) -> AnyElement {
+/// surface. Pure function of `(blocks, palette, diagrams, theme)`.
+pub fn column(blocks: &[Block], palette: &Palette, diagrams: &Diagrams, cx: &App) -> AnyElement {
     // Code-block scroll containers need unique element ids within the
     // frame; a per-render counter keeps them stable across frames for an
     // unchanged document (the render order is deterministic).
@@ -202,6 +212,7 @@ pub fn column(blocks: &[Block], palette: &Palette, cx: &App) -> AnyElement {
     let ctx = Ctx {
         pal: palette,
         mono: &mono,
+        diagrams,
         tight: false,
     };
 
@@ -480,10 +491,24 @@ fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement {
 /// (issue #2 acceptance). `info` is the fence's info string; indented
 /// blocks carry `None` and render plain.
 fn code_block(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
+    // Issue #4: `plantuml` fences route to the local daemon pipeline;
+    // every other language keeps the highlighted source surface.
+    if is_plantuml(info) {
+        return plantuml_block(text, ctx);
+    }
     let mb = if ctx.tight { 12.0 } else { PARA_MB };
-    let scroll_id = format!("md-code-{}", CODE_ID_SEQ.fetch_add(1, Ordering::Relaxed));
     div()
         .mb(px(mb))
+        .child(code_chrome(info, text, ctx))
+        .into_any_element()
+}
+
+/// The bordered, scrollable, highlighted source surface shared by
+/// plain code blocks and preserved `plantuml` sources. No outer
+/// margin: callers own spacing.
+fn code_chrome(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
+    let scroll_id = format!("md-code-{}", CODE_ID_SEQ.fetch_add(1, Ordering::Relaxed));
+    div()
         .bg(rgb(ctx.pal.pre_border))
         .p(px(1.0))
         .rounded(px(8.0))
@@ -509,12 +534,53 @@ fn code_block(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
         .into_any_element()
 }
 
+/// Fenced `plantuml` block (issue #4): the locally rendered PNG from
+/// the daemon's SHA-256 cache, or — while it renders or when it
+/// cannot — the preserved source with a one-line status chip. Never
+/// blocks the UI thread; never sends diagram source anywhere.
+fn plantuml_block(text: &str, ctx: &Ctx) -> AnyElement {
+    let mb = if ctx.tight { 12.0 } else { PARA_MB };
+    match ctx.diagrams.view(text) {
+        DiagramView::Image(bytes) => div()
+            .mb(px(mb))
+            .child(
+                div()
+                    .max_w(px(COL_MAX))
+                    .child(img(ImageSource::Image(Arc::new(Image::from_bytes(
+                        ImageFormat::Png,
+                        bytes.to_vec(),
+                    ))))),
+            )
+            .into_any_element(),
+        DiagramView::Pending => {
+            status_block(text, "Rendering PlantUML diagram…", ctx, mb)
+        }
+        DiagramView::Unavailable(un) => status_block(text, &un.hint(), ctx, mb),
+    }
+}
+
+/// Preserved source + dimmed status chip (rendering / degraded).
+fn status_block(text: &str, chip: &str, ctx: &Ctx, mb: f32) -> AnyElement {
+    div()
+        .mb(px(mb))
+        .child(code_chrome(None, text, ctx))
+        .child(
+            div()
+                .pt(px(4.0))
+                .text_size(px(12.5))
+                .text_color(rgb(ctx.pal.ink_dim))
+                .child(chip.to_string()),
+        )
+        .into_any_element()
+}
+
 /// Blockquote: 3px bar + indented content column (bar via a fixed-width
 /// flex child, no border API needed).
 fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
     let inner = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        diagrams: ctx.diagrams,
         tight: false,
     };
     let mut column = div()
@@ -556,6 +622,7 @@ fn list_element(list: &Block, ctx: &Ctx) -> AnyElement {
     let tight_ctx = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        diagrams: ctx.diagrams,
         tight: true,
     };
     let mut column = div().flex().flex_col();

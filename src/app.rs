@@ -45,6 +45,7 @@ use gpui_component::{h_resizable, resizable_panel, ResizableState};
 use crate::doc::Document;
 use crate::markdown::{self, Block};
 use crate::markdown_render;
+use crate::plantuml;
 use crate::scroll_sync;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
@@ -168,6 +169,10 @@ pub struct SlateApp {
     /// preview re-parses whenever the text changes (frame-aligned; a
     /// separate debounce timer is not needed at editor scale).
     parse_cache: Option<(String, Vec<Block>)>,
+    /// Local PlantUML pipeline (issue #4): the persistent
+    /// `plantuml.jar -pipe` daemon, its SHA-256 cache, and the
+    /// per-frame snapshot the rendered preview consumes.
+    plantuml: plantuml::PlantumlEngine,
 }
 
 impl SlateApp {
@@ -212,6 +217,7 @@ impl SlateApp {
             pending_close: None,
             folder_menu: None,
             parse_cache: None,
+            plantuml: plantuml::PlantumlEngine::new(),
         }
     }
 
@@ -969,8 +975,17 @@ impl SlateApp {
         let blocks = self.preview_blocks(cx);
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let palette = markdown_render::Palette::for_theme(dark);
+        // Issue #4: feed the local PlantUML daemon, fold finished
+        // renders into the cache, and wake exactly one extra frame
+        // when new images (or failures) landed.
+        self.plantuml.ensure_requests(&blocks);
+        self.plantuml.poll();
+        if self.plantuml.take_done() {
+            cx.notify();
+        }
+        let diagrams = self.plantuml.snapshot();
         let weak = self.entity.downgrade();
-        let column = markdown_render::column(&blocks, &palette, cx);
+        let column = markdown_render::column(&blocks, &palette, &diagrams, cx);
         div()
             .id("preview-pane")
             .flex_1()
@@ -1010,7 +1025,14 @@ impl SlateApp {
         let blocks = self.preview_blocks(cx);
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let palette = markdown_render::Palette::for_theme(dark);
-        markdown_render::preview(&blocks, &palette, cx).into_any_element()
+        // Issue #4: same daemon feed as the Split Edit preview.
+        self.plantuml.ensure_requests(&blocks);
+        self.plantuml.poll();
+        if self.plantuml.take_done() {
+            cx.notify();
+        }
+        let diagrams = self.plantuml.snapshot();
+        markdown_render::preview(&blocks, &palette, &diagrams, cx).into_any_element()
     }
 
     /// The buffer's parsed block tree, cached by buffer text (issue #2):

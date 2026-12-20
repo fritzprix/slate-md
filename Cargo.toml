@@ -32,3 +32,8 @@ syntect = { version = "5.3", default-features = false, features = [
     "default-themes",
     "regex-fancy",
 ] }
+
+# Issue #4: SHA-256 content-hash cache keys for the local PlantUML
+# daemon pipeline. Pure Rust (no C toolchain), same constraint as the
+# syntect pin above.
+sha2 = "0.10"
