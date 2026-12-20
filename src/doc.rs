@@ -1,5 +1,9 @@
-//! The open document and its dirty-state tracking (issue #1: create or save
-//! files, with a visible modified indicator).
+//! The open document and its dirty-state tracking (issues #1 and #6).
+//!
+//! Issue #6 chrome that rides on this module: the document top bar shows
+//! only the filename plus a dirty dot (decision #3, option B); the dot
+//! mirrors [`Document::is_dirty`], and a dirty document gates replacement
+//! or quit behind the confirmation dialog (decision #12, option A).
 //!
 //! Pure logic: no GPUI dependency, fully unit-testable. The editor's live
 //! text lives in the GPUI editor state; [`Document`] owns the path and the
@@ -39,7 +43,8 @@ impl Document {
         self.saved_text = current_text.to_string();
     }
 
-    /// Display name of the file (its final path component).
+    /// Display name of the file (its final path component); used by the
+    /// document top bar and the confirmation dialog title.
     pub fn file_name(&self) -> String {
         self.path
             .file_name()

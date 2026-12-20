@@ -34,6 +34,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Issue #6: the shell's test command is `cargo test` (no test_cmd is
+      # configured in .devloops.yml; this mirrors the CI established with
+      # the issue #1 scaffold).
       - name: cargo check
         run: cargo check
 
