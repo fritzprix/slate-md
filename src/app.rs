@@ -7,6 +7,17 @@
 //! option A), and the quiet empty states in both panes (decision #9,
 //! option B).
 //!
+//! Issue #7 extends the explorer pane into the full file-explorer panel
+//! (design doc §5.2): an expandable `.md`/`.markdown` directory tree
+//! (chevron ▾/▸ + 📁/📄 row glyphs), the loud open-file row state
+//! (tint + bold, decision #2 option B) with the amber dirty dot at the
+//! row's right edge, and both create-file entry points (persistent
+//! header [+ New File] button + folder right-click context menu,
+//! decision #11 option C; Escape dismisses the menu). Explorer file
+//! clicks route through the shell's [`Self::request_open_file`] so the
+//! unsaved-changes confirmation (decision #12) still guards a dirty
+//! buffer.
+//!
 //! Mockup alignment (`designs/slate-md/mockups/`):
 //! - `shell-mode-switcher-option-c.html` — 46px mode bar, centered
 //!   segment buttons, keycap chips, accent fill on the active mode.
@@ -14,6 +25,8 @@
 //!   8px amber dirty dot, nothing else.
 //! - `empty-state-option-b.html` — quiet empty states: muted hints, the
 //!   link-style "Open Folder…" action, "— no document —" bar.
+//! - `explorer-state-option-b.html` — explorer rows: chevrons, icons,
+//!   open-file tint, dirty dot.
 //! - `tabs-comparison.html` (Option A) — single document pane: opening a
 //!   file replaces the current one; no tab bar.
 //!
@@ -21,17 +34,18 @@
 //! amber `#f59e0b`, hairline borders `#e5e7eb`. The close/quit decision
 //! logic is pure and unit-tested in the `close_flow` module (no GPUI dependency).
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
-use crate::doc::{self, Document};
+use crate::doc::Document;
 use crate::view_mode::ViewMode;
-use crate::workspace;
-use crate::{ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
+use crate::workspace::{self, DirNode};
+use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
 
 // ----- palette (design doc §6; chosen mockups, light theme) -----
 /// Blue accent: active mode fill, links, focus (design doc §6).
@@ -61,6 +75,10 @@ const KEYCAP_FG: u32 = 0x6b7280;
 const MUTED: u32 = 0x9ca3af;
 /// Open-file row tint, light theme (design doc §6).
 const OPEN_ROW_TINT: u32 = 0xdbeafe;
+/// Open-file row tint, dark theme (issue #7 acceptance: `#1e3a5f`), in
+/// place for the manual theme toggle (decision #7) without further
+/// changes in the row renderers.
+const OPEN_ROW_TINT_DARK: u32 = 0x1e3a5f;
 /// Dialog backdrop: black at 40% (`rgba` takes 0xRRGGBBAA).
 const BACKDROP: u32 = 0x00000066;
 
@@ -69,6 +87,14 @@ const BACKDROP: u32 = 0x00000066;
 const EXPLORER_FRACTION: f32 = 0.2;
 const MIN_EXPLORER: f32 = 160.0;
 const MAX_EXPLORER: f32 = 480.0;
+
+/// Row indent: 16px per tree depth (issue #7 mockup: depth-0 folder rows
+/// sit at 6px, their files at 22px).
+const INDENT_STEP: f32 = 16.0;
+const ROW_PAD_LEFT: f32 = 6.0;
+
+/// The folder right-click menu's single entry (decision #11, option C).
+const MENU_NEW_FILE: &str = "New File";
 
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
@@ -80,6 +106,14 @@ use crate::close_flow::{
     DOC_EMPTY_SUFFIX, DIALOG_CANCEL, DIALOG_DISCARD, DIALOG_SAVE, EXPLORER_EMPTY_ACTION,
     EXPLORER_EMPTY_HINT,
 };
+
+/// A pending folder context menu (issue #7): which folder, and where to
+/// anchor it.
+#[derive(Clone)]
+struct FolderMenu {
+    dir: PathBuf,
+    at: Point<Pixels>,
+}
 
 /// The root application view.
 pub struct SlateApp {
@@ -94,14 +128,21 @@ pub struct SlateApp {
     mode: ViewMode,
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
-    /// Markdown files under [`Self::workspace_root`], sorted.
-    files: Vec<PathBuf>,
+    /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
+    /// expand/collapse, only `.md`/`.markdown` files are listed.
+    tree: Option<DirNode>,
+    /// Directories the user has expanded (the root starts expanded).
+    expanded: HashSet<PathBuf>,
+    /// Folder targeted by the header [+ New File] button; `None` = root.
+    selected_folder: Option<PathBuf>,
     /// The open document. Single-pane model (decision #8, option A):
     /// opening a file replaces it; `None` = the quiet empty state.
     document: Option<Document>,
     /// Set while the unsaved-changes dialog (decision #12) waits for a
     /// choice; `None` = no dialog.
     pending_close: Option<PendingClose>,
+    /// Open folder context menu (issue #7), if any.
+    folder_menu: Option<FolderMenu>,
 }
 
 impl SlateApp {
@@ -116,7 +157,8 @@ impl SlateApp {
         // `Editor` mutates `EditorState` as its own entity, so the shell view
         // is not re-rendered automatically while typing. Subscribe to the
         // state's change events and notify, which keeps the document bar's
-        // dirty dot live as the buffer changes.
+        // dirty dot — and the explorer's per-row dirty dot (issue #7) —
+        // live as the buffer changes.
         cx.subscribe(&editor_state, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let resize_state = cx.new(|_| ResizableState::default());
@@ -128,9 +170,12 @@ impl SlateApp {
             editor_state,
             mode: ViewMode::SplitEdit,
             workspace_root: None,
-            files: Vec::new(),
+            tree: None,
+            expanded: HashSet::new(),
+            selected_folder: None,
             document: None,
             pending_close: None,
+            folder_menu: None,
         }
     }
 
@@ -175,6 +220,11 @@ impl SlateApp {
                 cx.notify();
             }
         }
+    }
+
+    /// Escape dismisses the folder context menu (issue #7, decision #11).
+    fn on_cancel_menu(&mut self, _: &CancelMenu, _window: &mut Window, cx: &mut Context<Self>) {
+        self.close_folder_menu(cx);
     }
 
     /// Native title-bar close (✕), registered in `main.rs` via
@@ -241,18 +291,58 @@ impl SlateApp {
     }
 
     fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        self.files = workspace::scan_markdown_files(&dir);
-        self.workspace_root = Some(dir);
+        self.tree = Some(workspace::scan_tree(&dir));
+        self.workspace_root = Some(dir.clone());
+        // The root starts expanded; the selection resets to "root" so the
+        // header [+ New File] button targets it until another folder is
+        // clicked (issue #7).
+        self.expanded = HashSet::from([dir]);
+        self.selected_folder = None;
+        self.folder_menu = None;
         cx.notify();
     }
 
+    /// Click a folder row: toggle its expansion and make it the header
+    /// [+ New File] target (issue #7, decision #11).
+    fn toggle_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.selected_folder = Some(dir.clone());
+        if !self.expanded.insert(dir.clone()) {
+            self.expanded.remove(&dir);
+        }
+        cx.notify();
+    }
+
+    /// Right-click on a folder row: anchor the context menu at the cursor
+    /// (issue #7; `main.rs`-bound Escape dismisses it).
+    fn open_folder_menu(&mut self, dir: PathBuf, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.folder_menu = Some(FolderMenu { dir, at });
+        cx.notify();
+    }
+
+    fn close_folder_menu(&mut self, cx: &mut Context<Self>) {
+        if self.folder_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// ⌘N: create into the workspace root; the folder-specific entry
+    /// points share [`Self::prompt_new_file_in`] (issue #7).
     fn prompt_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The empty state points at ⌘N once a folder is open; without a
         // workspace there is no place to create the file yet.
         let Some(root) = self.workspace_root.clone() else {
             return;
         };
-        let rx = cx.prompt_for_new_path(&root, Some("untitled.md"));
+        self.prompt_new_file_in(root, window, cx);
+    }
+
+    /// Create-file entry points (issue #7, decision #11, option C): the
+    /// header button targets the selected folder (root when none), the
+    /// folder context menu targets the right-clicked folder. Both go
+    /// through the native new-file prompt defaulted to `untitled.md`.
+    fn prompt_new_file_in(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_folder_menu(cx);
+        let rx = cx.prompt_for_new_path(&dir, Some("untitled.md"));
         let entity = self.entity.clone();
         cx.spawn_in(window, async move |_entity, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
@@ -275,8 +365,15 @@ impl SlateApp {
         if !path.exists() && std::fs::write(&path, "").is_err() {
             return;
         }
+        // Keep the new file's folder visible and selected (issue #7).
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.expanded.insert(parent.to_path_buf());
+                self.selected_folder = Some(parent.to_path_buf());
+            }
+        }
         if let Some(root) = self.workspace_root.clone() {
-            self.files = workspace::scan_markdown_files(&root);
+            self.tree = Some(workspace::scan_tree(&root));
         }
         self.request_open_file(path, window, cx);
     }
@@ -287,6 +384,13 @@ impl SlateApp {
             Err(_) => return,
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        // The open file's folder becomes the header [+ New File] target
+        // (issue #7).
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.selected_folder = Some(parent.to_path_buf());
+            }
+        }
         self.document = Some(Document::open(path, text.clone()));
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(text, window, state_cx);
@@ -450,16 +554,11 @@ impl SlateApp {
             .into_any_element()
     }
 
-    /// Left column (20%): quiet empty state (decision #9, option B) or
-    /// the Markdown file list. Explorer tree chrome (folders, chevrons,
-    /// per-row dirty dots) belongs to issue #7.
-    fn explorer_pane(&self) -> AnyElement {
-        let content: AnyElement = if self.workspace_root.is_none() {
-            self.explorer_empty().into_any_element()
-        } else {
-            self.file_list().into_any_element()
-        };
-        div()
+    /// Left column (20%): the file explorer panel (issue #7, §5.2) —
+    /// the quiet empty state (decision #9, option B) or the persistent
+    /// header above the expandable Markdown tree.
+    fn explorer_pane(&self, window: &mut Window, dirty: bool) -> AnyElement {
+        let pane = div()
             .id("explorer-pane")
             .size_full()
             .flex()
@@ -467,11 +566,26 @@ impl SlateApp {
             .bg(rgb(PANEL_BG))
             .border_r_1()
             .border_color(rgb(HAIRLINE))
-            .px_2()
-            .py_2()
             .text_sm()
-            .child(content)
-            .into_any_element()
+            .text_color(rgb(INK));
+
+        match &self.workspace_root {
+            // No folder open: the quiet empty state alone.
+            None => pane.child(self.explorer_empty()).into_any_element(),
+            Some(_) => {
+                // The open-row tint follows the appearance so the dark
+                // value (`#1e3a5f`) is in place for the manual theme
+                // toggle (decision #7) without further changes here.
+                let tint = if matches!(window.appearance(), WindowAppearance::Dark) {
+                    OPEN_ROW_TINT_DARK
+                } else {
+                    OPEN_ROW_TINT
+                };
+                pane.child(self.explorer_header())
+                    .child(self.tree_scroll(tint, dirty))
+                    .into_any_element()
+            }
+        }
     }
 
     /// Quiet explorer empty state (`empty-state-option-b`): muted
@@ -484,7 +598,7 @@ impl SlateApp {
             .flex()
             .flex_col()
             .gap_2()
-            .px_1()
+            .px_2()
             .py_2()
             .child(div().text_color(rgb(MUTED)).child(EXPLORER_EMPTY_HINT))
             .child(
@@ -501,45 +615,197 @@ impl SlateApp {
             .into_any_element()
     }
 
-    fn file_list(&self) -> AnyElement {
+    /// Explorer header: the workspace folder's name plus the persistent
+    /// [+ New File] button (issue #7, decision #11, option C — the fast
+    /// path; the folder context menu is the discoverable path).
+    fn explorer_header(&self) -> AnyElement {
+        let entity = self.entity.clone();
+        let root_name = self
+            .workspace_root
+            .as_ref()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let target = self
+            .selected_folder
+            .clone()
+            .or_else(|| self.workspace_root.clone());
         div()
-            .id("file-list")
-            .flex_1()
-            .flex_col()
-            .overflow_y_scroll()
-            .children(self.file_rows())
+            .id("explorer-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .id("explorer-root-name")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(root_name),
+            )
+            .child(
+                div()
+                    .id("explorer-new-file")
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child("+ New File")
+                    .on_click(move |_, window, cx| {
+                        if let Some(dir) = target.clone() {
+                            entity.update(cx, |this, cx| {
+                                this.prompt_new_file_in(dir, window, cx)
+                            });
+                        }
+                    }),
+            )
             .into_any_element()
     }
 
-    fn file_rows(&self) -> Vec<AnyElement> {
-        let active = self.document.as_ref().map(|d| d.path.clone());
-        self.files
-            .iter()
-            .map(|path| {
-                let entity = self.entity.clone();
-                let path = path.clone();
-                let is_active = active.as_ref() == Some(&path);
-                let label = doc::display_name(self.workspace_root.as_deref(), &path);
+    /// Scrollable tree container.
+    fn tree_scroll(&self, tint: u32, dirty: bool) -> AnyElement {
+        let rows: Vec<AnyElement> = match &self.tree {
+            Some(tree) => self.tree_rows(tree, 0, tint, dirty),
+            None => Vec::new(),
+        };
+        div()
+            .id("explorer-tree")
+            .flex_1()
+            .flex_col()
+            .overflow_y_scroll()
+            .px_1()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Recursive rows: subdirectories first (each followed by its own
+    /// expanded children), then Markdown files — the conventional explorer
+    /// order, each group sorted by name / path (`workspace::scan_tree`).
+    fn tree_rows(
+        &self,
+        node: &DirNode,
+        depth: usize,
+        tint: u32,
+        dirty: bool,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        for sub in &node.subdirs {
+            rows.push(self.folder_row(sub, depth));
+            if self.expanded.contains(&sub.path) {
+                rows.extend(self.tree_rows(sub, depth + 1, tint, dirty));
+            }
+        }
+        let open_path = self.document.as_ref().map(|d| d.path.clone());
+        for file in &node.files {
+            let is_open = open_path.as_ref() == Some(file);
+            rows.push(self.file_row(file, depth, is_open, is_open && dirty, tint));
+        }
+        rows
+    }
+
+    /// One folder row (`explorer-state-option-b`): chevron (▾ expanded /
+    /// ▸ collapsed) + 📁 icon + name. Left click toggles expansion and
+    /// selects the folder as the header [+ New File] target; right click
+    /// opens the context menu (decision #11, option C) via `on_aux_click`
+    /// — gpui dispatches only left-button clicks to `on_click`, so the
+    /// `is_secondary` check inside it would never fire.
+    fn folder_row(&self, node: &DirNode, depth: usize) -> AnyElement {
+        let entity = self.entity.clone();
+        let dir = node.path.clone();
+        let entity_menu = entity.clone();
+        let dir_menu = dir.clone();
+        let expanded = self.expanded.contains(&node.path);
+        let name = node.name.clone();
+        let indent = ROW_PAD_LEFT + INDENT_STEP * depth as f32;
+        div()
+            .id(format!("folder-row-{}", node.path.display()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .py(px(4.))
+            .pl(px(indent))
+            .pr(px(ROW_PAD_LEFT))
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(HOVER_WASH)))
+            .child(
                 div()
-                    .id(format!("file-row-{label}"))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(is_active, |this| {
-                        this.font_weight(FontWeight::BOLD).bg(rgb(OPEN_ROW_TINT))
-                    })
-                    .when(!is_active, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
-                    .child(label)
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.request_open_file(path.clone(), window, cx)
-                        })
-                    })
-                    .into_any_element()
+                    .id(format!("folder-chevron-{}", node.path.display()))
+                    .w(px(10.))
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child("📁")
+            .child(div().id(format!("folder-name-{}", node.path.display())).flex_1().child(name))
+            .on_click(move |_, _window, cx| {
+                entity.update(cx, |this, cx| this.toggle_folder(dir.clone(), cx))
             })
-            .collect()
+            .on_aux_click(move |_click, window, cx| {
+                let at = window.mouse_position();
+                entity_menu.update(cx, |this, cx| {
+                    this.open_folder_menu(dir_menu.clone(), at, cx)
+                });
+            })
+            .into_any_element()
+    }
+
+    /// One file row (`explorer-state-option-b`): 📄 icon + bare name,
+    /// indented 16px per level. The open file's row is loud (tint + bold,
+    /// decision #2 option B); a dirty buffer adds the amber dot at the
+    /// row's right edge. Clicking opens the file through the shell's
+    /// [`Self::request_open_file`] (single-pane model, decision #8: it
+    /// replaces the current document; a dirty buffer confirms first).
+    fn file_row(
+        &self,
+        path: &Path,
+        depth: usize,
+        is_open: bool,
+        is_dirty_row: bool,
+        tint: u32,
+    ) -> AnyElement {
+        let entity = self.entity.clone();
+        let path = path.to_path_buf();
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);
+        div()
+            .id(format!("file-row-{}", path.display()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .py(px(4.))
+            .pl(px(indent))
+            .pr(px(ROW_PAD_LEFT))
+            .rounded_sm()
+            .cursor_pointer()
+            .when(is_open, |this| {
+                this.font_weight(FontWeight::BOLD).bg(rgb(tint))
+            })
+            .when(!is_open, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
+            .child("📄")
+            .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label))
+            .when(is_dirty_row, |this| {
+                this.child(
+                    div()
+                        .id(format!("file-dirty-{}", path.display()))
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(rgb(DIRTY_AMBER)),
+                )
+            })
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.request_open_file(path.clone(), window, cx)
+                })
+            })
+            .into_any_element()
     }
 
     /// Right column (80%): the minimal document bar (decision #3,
@@ -720,7 +986,7 @@ impl SlateApp {
                 resizable_panel()
                     .size(explorer_width)
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
-                    .child(self.explorer_pane()),
+                    .child(self.explorer_pane(window, dirty)),
             )
             .child(resizable_panel().child(self.document_column(dirty)))
             .into_any_element()
@@ -820,6 +1086,62 @@ impl SlateApp {
             )
             .into_any_element()
     }
+    /// Folder context menu overlay (issue #7, decision #11, option C): a
+    /// transparent full-window catcher — any click outside dismisses —
+    /// plus the panel anchored at the right-click position with the
+    /// single "New File" entry, which creates into that folder. Escape
+    /// also dismisses (the `CancelMenu` binding).
+    fn folder_menu_overlay(&self) -> AnyElement {
+        let Some(menu) = self.folder_menu.clone() else {
+            return div().id("folder-menu-none").into_any_element();
+        };
+        let entity = self.entity.clone();
+        let catcher_entity = self.entity.clone();
+        let dir = menu.dir.clone();
+        let at = menu.at;
+        div()
+            .id("folder-menu-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_click(move |_, _, cx| {
+                catcher_entity.update(cx, |this, cx| this.close_folder_menu(cx))
+            })
+            .child(
+                div()
+                    .id("folder-menu-panel")
+                    .absolute()
+                    .top(at.y)
+                    .left(at.x)
+                    .w(px(160.))
+                    .flex()
+                    .flex_col()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(CONTROL_BORDER))
+                    .bg(rgb(SURFACE))
+                    .text_color(rgb(INK))
+                    .child(
+                        div()
+                            .id("folder-menu-new-file")
+                            .px_3()
+                            .py_1()
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(HOVER_WASH)))
+                            .child(MENU_NEW_FILE)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.prompt_new_file_in(dir.clone(), window, cx)
+                                })
+                            }),
+                    )
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
 }
 
 impl Focusable for SlateApp {
@@ -833,7 +1155,14 @@ impl Render for SlateApp {
         let dirty = self.is_dirty(cx);
         let mode_bar = self.mode_bar();
         let split = self.main_split(window, dirty);
-        // The dialog renders last so it paints above the shell.
+        // The folder context menu (issue #7) renders above the shell; the
+        // unsaved-changes dialog renders last so it paints above
+        // everything and is never blocked by the menu's click catcher.
+        let menu_overlay = if self.folder_menu.is_some() {
+            Some(self.folder_menu_overlay())
+        } else {
+            None
+        };
         let dialog = if self.pending_close.is_some() {
             Some(self.close_dialog())
         } else {
@@ -854,8 +1183,12 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_mode_split))
             .on_action(cx.listener(Self::on_mode_raw))
             .on_action(cx.listener(Self::on_mode_rendered))
-            .on_action(cx.listener(Self::on_quit));
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_cancel_menu));
         root = root.child(mode_bar).child(split);
+        if let Some(menu) = menu_overlay {
+            root = root.child(menu);
+        }
         if let Some(dialog) = dialog {
             root = root.child(dialog);
         }

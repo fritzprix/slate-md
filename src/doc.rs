@@ -55,6 +55,12 @@ impl Document {
 
 /// Convenience for callers holding only a path: the relative name to show
 /// in the UI, falling back to the full path when there is no file name.
+///
+/// Kept as the shell's root-relative display API (issue #6); the explorer
+/// tree (issue #7) shows bare names beneath the folder hierarchy, so no
+/// call site remains in the normal build — the unit tests below still
+/// cover it.
+#[allow(dead_code)]
 pub fn display_name(root: Option<&Path>, path: &Path) -> String {
     if let Some(root) = root {
         if let Ok(rel) = path.strip_prefix(root) {
