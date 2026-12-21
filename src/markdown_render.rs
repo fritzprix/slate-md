@@ -586,23 +586,15 @@ fn code_chrome(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
 }
 
 /// Fenced `plantuml` block (issue #4): the locally rendered PNG from
-/// the daemon's SHA-256 cache, or — while it renders or when it
-/// cannot — the preserved source with a one-line status chip. Never
+/// the daemon's SHA-256 cache on a figure card (issue #24), or — while
+/// it renders or when it cannot — the preserved source with a
+/// one-line status chip. Never
 /// blocks the UI thread; never sends diagram source anywhere.
 fn plantuml_block(text: &str, ctx: &Ctx) -> AnyElement {
     let mb = if ctx.tight { 12.0 } else { PARA_MB };
     match ctx.diagrams.view(text) {
-        DiagramView::Image(bytes) => div()
-            .mb(px(mb))
-            .child(
-                div()
-                    .max_w(px(COL_MAX))
-                    .child(img(ImageSource::Image(Arc::new(Image::from_bytes(
-                        ImageFormat::Png,
-                        bytes.to_vec(),
-                    ))))),
-            )
-            .into_any_element(),
+        // Issue #24: the same figure card as Mermaid and display math.
+        DiagramView::Image(bytes) => figure_card(&bytes, ctx, mb),
         DiagramView::Pending => {
             status_block(text, "Rendering PlantUML diagram…", ctx, mb)
         }
@@ -897,24 +889,41 @@ fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
         // Issue #5: inline math renders as a small PNG pinned to the
         // body line height (gpui scales the width to the aspect
         // ratio); while it renders — or when the engine rejects it —
-        // the raw `$src$` stays visible as a code-style chip.
-        Inline::Math(text) => match ctx.surfaces.view(SurfaceKind::MathInline, text) {
-            RenderView::Image(bytes) => img(ImageSource::Image(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                bytes.to_vec(),
-            ))))
-            .h(px(24.0))
-            .into_any_element(),
-            RenderView::Pending | RenderView::Failed(_) => div()
+        // the raw `$src$` stays visible as a code-style chip. Issue
+        // #24: a rejected formula also shows the engine's message
+        // next to the chip, on the same inline row.
+        Inline::Math(text) => {
+            let chip = div()
                 .bg(rgb(ctx.pal.code_bg))
                 .text_color(rgb(ctx.pal.code_ink))
                 .font_family(ctx.mono.clone())
                 .text_size(px(MONO_SIZE))
                 .px(px(4.0))
                 .rounded(px(4.0))
-                .child(format!("${text}$"))
+                .child(format!("${text}$"));
+            match ctx.surfaces.view(SurfaceKind::MathInline, text) {
+                RenderView::Image(bytes) => img(ImageSource::Image(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    bytes.to_vec(),
+                ))))
+                .h(px(24.0))
                 .into_any_element(),
-        },
+                RenderView::Pending => chip.into_any_element(),
+                RenderView::Failed(msg) => div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(chip)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(ctx.pal.ink_dim))
+                            .child(msg),
+                    )
+                    .into_any_element(),
+            }
+        }
         // CommonMark: a soft break reflows as a space — the chip keeps
         // its width so neighbouring words never collide, and the flex
         // row can still wrap there. Only a hard break forces the line,
