@@ -36,6 +36,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::*;
@@ -125,6 +126,49 @@ const EDITOR_LANGUAGE: &str = "markdown";
 /// leaves edit mode ("cancel" names leaving the editor).
 const BLOCK_EDIT_HINT: &str = "Esc cancel · ⌘↵ apply";
 
+// ----- diagram zoom viewer (issue #12; design doc §5.7, decision #6
+// option A) -------------------------------------------------------------
+//
+// Mockup `diagram-zoom-option-a.html`: dimmed backdrop over the
+// document column, centered 720px panel — bar with the diagram label,
+// − / percentage / + zoom controls and ✕ Close; body with the PNG
+// scaled to `zoom_pct` × the figure width. Escape and ✕ close; the
+// backdrop is deliberately not click-dismissed (mockup notes: "one
+// Escape/✕ to return").
+/// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
+const ZOOM_BACKDROP: u32 = 0x1118278C;
+/// Modal bar background (mockup `.mbar`: `#f9fafb`).
+const ZOOM_BAR_BG: u32 = 0xf9fafb;
+/// Modal panel: mockup `.modal` width 720px; the max height keeps the
+/// panel on-screen at 400% zoom (the body scrolls instead).
+const ZOOM_PANEL_W: f32 = 720.0;
+const ZOOM_PANEL_MAX_H: f32 = 600.0;
+/// 100% zoom = the figure-card width diagrams render at in the document
+/// column (`markdown_render` COL_MAX); steps of 25%, clamped 25–400%.
+const ZOOM_BASE_PX: f32 = 544.0;
+const ZOOM_STEP_PCT: u32 = 25;
+const ZOOM_MIN_PCT: u32 = 25;
+const ZOOM_MAX_PCT: u32 = 400;
+const ZOOM_DEFAULT_PCT: u32 = 100;
+/// Modal-bar label and control glyphs (mockup `.mbar`: title, `.z` −/+,
+/// percentage readout, `.x` "✕ Close").
+const ZOOM_LABEL_PLANTUML: &str = "PlantUML diagram";
+const ZOOM_LABEL_MERMAID: &str = "Mermaid diagram";
+const ZOOM_OUT_GLYPH: &str = "−";
+const ZOOM_IN_GLYPH: &str = "+";
+const ZOOM_CLOSE_GLYPH: &str = "✕ Close";
+
+/// Zoom percentage after one `dir` click (pure; unit-tested below):
+/// ±[`ZOOM_STEP_PCT`] per click, clamped to [`ZOOM_MIN_PCT`]..=[`ZOOM_MAX_PCT`].
+fn zoom_step(pct: u32, dir: i32) -> u32 {
+    let delta = dir.unsigned_abs() * ZOOM_STEP_PCT;
+    if dir < 0 {
+        pct.saturating_sub(delta).max(ZOOM_MIN_PCT)
+    } else {
+        pct.saturating_add(delta).min(ZOOM_MAX_PCT)
+    }
+}
+
 // ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
 //
 // The constants and decision logic live in `close_flow` so their unit
@@ -142,6 +186,20 @@ use crate::close_flow::{
 struct FolderMenu {
     dir: PathBuf,
     at: Point<Pixels>,
+}
+
+/// The open diagram zoom viewer (issue #12, decision #6 option A): the
+/// rendered PNG snapshot plus the current zoom percentage. The overlay
+/// covers the document column; ✕ / Escape close it — the document
+/// itself is never touched, so closing restores the previous view by
+/// construction.
+struct ZoomViewer {
+    /// Modal-bar label ("PlantUML diagram" / "Mermaid diagram").
+    label: &'static str,
+    /// Rendered PNG bytes shown in the modal (frame-snapshot clone).
+    image: Arc<[u8]>,
+    /// Current zoom percentage; 100 = [`ZOOM_BASE_PX`] figure width.
+    zoom_pct: u32,
 }
 
 /// The root application view.
@@ -171,6 +229,8 @@ pub struct SlateApp {
     /// Index of the block under the mouse — reveals the pencil
     /// affordance (issue #10).
     hovered_block: Option<usize>,
+    /// Open diagram zoom viewer (issue #12), if any.
+    zoom_viewer: Option<ZoomViewer>,
     /// Current document pane mode.
     mode: ViewMode,
     /// The opened workspace folder, if any.
@@ -266,6 +326,7 @@ impl SlateApp {
             block_editor,
             editing_block: None,
             hovered_block: None,
+            zoom_viewer: None,
             mode: ViewMode::SplitEdit,
             workspace_root: None,
             tree: None,
@@ -329,11 +390,18 @@ impl SlateApp {
         }
     }
 
-    /// Escape dismisses the folder context menu (issue #7, decision
-    /// #11) and commits an open inline block edit (issue #10: "Blur /
-    /// Escape / Ctrl-Cmd+Enter splices source back" — the hint line's
-    /// "cancel" names leaving edit mode; the splice is the result).
+    /// Escape closes the diagram zoom viewer when it is open
+    /// (issue #12 — the topmost overlay, and the document was never
+    /// touched), otherwise dismisses the folder context menu (issue #7,
+    /// decision #11) and commits an open inline block edit (issue #10:
+    /// "Blur / Escape / Ctrl-Cmd+Enter splices source back" — the hint
+    /// line's "cancel" names leaving edit mode; the splice is the
+    /// result).
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_viewer.is_some() {
+            self.close_zoom_viewer(cx);
+            return;
+        }
         self.commit_block_edit(window, cx);
         self.close_folder_menu(cx);
     }
@@ -367,6 +435,9 @@ impl SlateApp {
         // inline block editor first; commit any open edit so the target
         // pane shows the spliced source.
         self.commit_block_edit(window, cx);
+        // Issue #12: the zoom viewer belongs to the Full Rendered
+        // surface; a mode switch dismisses it.
+        self.zoom_viewer = None;
         self.hovered_block = None;
         self.mode = mode;
         cx.notify();
@@ -509,6 +580,9 @@ impl SlateApp {
         // (e.g. reached through the close dialog) is folded into the
         // buffer before the document is swapped.
         self.commit_block_edit(window, cx);
+        // Issue #12: the diagram zoom viewer belongs to the document
+        // being replaced; dismiss it before the swap.
+        self.zoom_viewer = None;
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(_) => return,
@@ -1003,15 +1077,22 @@ impl SlateApp {
     /// Right column (80%): the minimal document bar (decision #3,
     /// option B) above the mode pane.
     fn document_column(&self, dirty: bool, preview: Option<AnyElement>) -> AnyElement {
-        div()
+        // Issue #12: the zoom viewer's dimmed backdrop covers the
+        // document column (doc bar + body) like the mockup's
+        // `.doc`-relative `.overlay`, leaving the mode bar and explorer
+        // visible; it paints last so nothing overlaps it.
+        let mut column = div()
             .id("document-column")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(SURFACE))
             .child(self.doc_bar(dirty))
-            .child(div().id("doc-body").flex_1().child(self.document_body(preview)))
-            .into_any_element()
+            .child(div().id("doc-body").flex_1().child(self.document_body(preview)));
+        if self.zoom_viewer.is_some() {
+            column = column.child(self.zoom_viewer_overlay());
+        }
+        column.into_any_element()
     }
 
     /// 38px bar: bold filename + 8px amber dirty dot — nothing else
@@ -1343,6 +1424,10 @@ impl SlateApp {
             return self.inline_block_editor();
         }
         let hovered = self.hovered_block == Some(i);
+        // Issue #12: a plantuml/mermaid block with a ready PNG opens
+        // the zoom viewer instead of inline editing — and shows no
+        // pencil, so the row never suggests an edit it won't perform.
+        let diagram = Self::diagram_image(block, diagrams, surfaces);
         let hover_entity = entity.clone();
         let click_entity = entity.clone();
         div()
@@ -1371,7 +1456,9 @@ impl SlateApp {
             })
             .on_click(move |_, window, cx| {
                 click_entity.update(cx, |this, cx| {
-                    this.start_block_edit(i, window, cx)
+                    // Issue #12: diagram rows with a ready PNG open the
+                    // zoom viewer; everything else edits in place.
+                    this.on_block_click(i, window, cx)
                 })
             })
             // Left-margin pencil gutter (issue #10): fixed width so the
@@ -1382,7 +1469,9 @@ impl SlateApp {
                     .w(px(18.))
                     .flex_shrink_0()
                     .pt(px(2.))
-                    .when(hovered, |this| {
+                    // Issue #12: no pencil on zoomable diagram rows —
+                    // their click opens the viewer, not the editor.
+                    .when(hovered && diagram.is_none(), |this| {
                         this.child(div().text_color(rgb(MUTED)).child("✎"))
                     }),
             )
@@ -1398,6 +1487,92 @@ impl SlateApp {
                     )),
             )
             .into_any_element()
+    }
+
+    // ----- diagram zoom viewer (issue #12) --------------------------------
+
+    /// The zoomable diagram this block renders, if any: a
+    /// `plantuml`/`mermaid` fence whose PNG is ready in the frame's
+    /// snapshots. `None` for every other block — and for diagram fences
+    /// still rendering or failed, which keep the issue #10
+    /// click-to-edit behavior.
+    fn diagram_image(
+        block: &Block,
+        diagrams: &plantuml::Diagrams,
+        surfaces: &surfaces::Surfaces,
+    ) -> Option<(&'static str, Arc<[u8]>)> {
+        let Block::CodeBlock { info, text, .. } = block else {
+            return None;
+        };
+        if plantuml::is_plantuml(info.as_deref()) {
+            return match diagrams.view(text) {
+                plantuml::DiagramView::Image(bytes) => Some((ZOOM_LABEL_PLANTUML, bytes)),
+                _ => None,
+            };
+        }
+        if surfaces::is_mermaid(info.as_deref()) {
+            return match surfaces.view(surfaces::SurfaceKind::Mermaid, text) {
+                surfaces::RenderView::Image(bytes) => Some((ZOOM_LABEL_MERMAID, bytes)),
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// Fresh diagram lookup for the click path: re-parse the buffer and
+    /// take fresh engine snapshots, so a diagram that finished rendering
+    /// since the last frame is zoomable immediately.
+    fn current_diagram_image(
+        &mut self,
+        i: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(&'static str, Arc<[u8]>)> {
+        let blocks = self.preview_blocks(cx);
+        let block = blocks.get(i)?;
+        let diagrams = self.plantuml.snapshot();
+        let surfaces = self.surfaces.snapshot();
+        Self::diagram_image(block, &diagrams, &surfaces)
+    }
+
+    /// Full Rendered row click: a diagram block with a ready PNG opens
+    /// the zoom viewer (issue #12); everything else opens inline block
+    /// editing (issue #10) — including diagram fences that are still
+    /// rendering or failed, whose sources stay editable.
+    fn on_block_click(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((label, image)) = self.current_diagram_image(i, cx) {
+            self.zoom_viewer = Some(ZoomViewer {
+                label,
+                image,
+                zoom_pct: ZOOM_DEFAULT_PCT,
+            });
+            cx.notify();
+            return;
+        }
+        self.start_block_edit(i, window, cx);
+    }
+
+    /// − button: step the zoom percentage down ([`zoom_step`]).
+    fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if let Some(viewer) = &mut self.zoom_viewer {
+            viewer.zoom_pct = zoom_step(viewer.zoom_pct, -1);
+            cx.notify();
+        }
+    }
+
+    /// + button: step the zoom percentage up ([`zoom_step`]).
+    fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(viewer) = &mut self.zoom_viewer {
+            viewer.zoom_pct = zoom_step(viewer.zoom_pct, 1);
+            cx.notify();
+        }
+    }
+
+    /// ✕ button / Escape: close the viewer. The document was never
+    /// modified, so closing simply restores the previous view.
+    fn close_zoom_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.zoom_viewer.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The inline raw editor replacing one block (issue #10): dashed
@@ -1424,6 +1599,135 @@ impl SlateApp {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .child(BLOCK_EDIT_HINT),
+            )
+            .into_any_element()
+    }
+
+    /// Diagram zoom viewer modal (issue #12, decision #6 option A;
+    /// mockup `diagram-zoom-option-a.html`): a centered 720px panel —
+    /// bar with the diagram label, − / percentage / + zoom controls and
+    /// ✕ Close; the body shows the PNG at `zoom_pct` × the figure
+    /// width, scrollable when it outgrows the panel. Escape and ✕
+    /// close it; the backdrop is deliberately not click-dismissed.
+    fn zoom_viewer_overlay(&self) -> AnyElement {
+        let Some(viewer) = self.zoom_viewer.as_ref() else {
+            return div().id("zoom-viewer-none").into_any_element();
+        };
+        let entity = self.entity.clone();
+
+        let zoom_button = |id: &'static str, glyph: &'static str, dir: i32| {
+            let e = entity.clone();
+            div()
+                .id(id)
+                .px(px(8.))
+                .py(px(1.))
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(CONTROL_BORDER))
+                .bg(rgb(SURFACE))
+                .text_sm()
+                .text_color(rgb(INK))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER_WASH)))
+                .child(glyph)
+                .on_click(move |_, _, cx| {
+                    e.update(cx, |this, cx| {
+                        if dir < 0 {
+                            this.zoom_out(cx)
+                        } else {
+                            this.zoom_in(cx)
+                        }
+                    })
+                })
+                .into_any_element()
+        };
+        let close_button = {
+            let e = entity.clone();
+            div()
+                .id("zoom-close")
+                .px(px(8.))
+                .py(px(1.))
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(CONTROL_BORDER))
+                .bg(rgb(SURFACE))
+                .text_sm()
+                .text_color(rgb(INK))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(HOVER_WASH)))
+                .child(ZOOM_CLOSE_GLYPH)
+                .on_click(move |_, _, cx| e.update(cx, |this, cx| this.close_zoom_viewer(cx)))
+                .into_any_element()
+        };
+
+        div()
+            .id("zoom-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(ZOOM_BACKDROP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("zoom-modal")
+                    .w(px(ZOOM_PANEL_W))
+                    .max_h(px(ZOOM_PANEL_MAX_H))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .shadow_2xl()
+                    .border_1()
+                    .border_color(rgb(HAIRLINE))
+                    .bg(rgb(SURFACE))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("zoom-modal-bar")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(HAIRLINE))
+                            .bg(rgb(ZOOM_BAR_BG))
+                            .text_sm()
+                            .text_color(rgb(INK))
+                            .child(div().id("zoom-label").child(viewer.label))
+                            .child(zoom_button("zoom-out", ZOOM_OUT_GLYPH, -1))
+                            .child(
+                                div()
+                                    .id("zoom-pct")
+                                    .child(format!("{}%", viewer.zoom_pct)),
+                            )
+                            .child(zoom_button("zoom-in", ZOOM_IN_GLYPH, 1))
+                            .child(div().flex_1())
+                            .child(close_button),
+                    )
+                    .child(
+                        div()
+                            .id("zoom-modal-body")
+                            .flex_1()
+                            .p(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(SURFACE))
+                            .overflow_x_scroll()
+                            .overflow_y_scroll()
+                            .child(
+                                img(ImageSource::Image(Arc::new(Image::from_bytes(
+                                    ImageFormat::Png,
+                                    viewer.image.to_vec(),
+                                ))))
+                                .w(px(ZOOM_BASE_PX * viewer.zoom_pct as f32 / 100.0)),
+                            ),
+                    )
+                    .into_any_element(),
             )
             .into_any_element()
     }
@@ -1698,5 +2002,24 @@ impl Render for SlateApp {
             root = root.child(dialog);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zoom_step;
+
+    #[test]
+    fn zoom_steps_in_twenty_five_percent_increments() {
+        assert_eq!(zoom_step(100, 1), 125);
+        assert_eq!(zoom_step(100, -1), 75);
+    }
+
+    #[test]
+    fn zoom_clamps_at_both_bounds() {
+        assert_eq!(zoom_step(400, 1), 400);
+        assert_eq!(zoom_step(390, 1), 400);
+        assert_eq!(zoom_step(25, -1), 25);
+        assert_eq!(zoom_step(30, -1), 25);
     }
 }
