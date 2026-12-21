@@ -33,6 +33,12 @@ pub fn splice(source: &str, range: Range<usize>, replacement: &str) -> String {
     out
 }
 
+/// Apply one inline block edit in a single call: [`content_range`] of the
+/// block followed by [`splice`] (issue #3 edit flow).
+pub fn apply_block_edit(source: &str, range: Range<usize>, replacement: &str) -> String {
+    splice(source, content_range(source, range), replacement)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +106,23 @@ mod tests {
         let out = splice(src, content_range(src, blocks[1].range().clone()), "ok");
         assert_eq!(content(&out, &markdown::parse(&out)[1]), "ok");
         assert!(out.starts_with("héllo wörld"));
+    }
+
+    #[test]
+    fn undo_then_redo_restores_block_edit() {
+        let src = "alpha\n\nbeta\n\ngamma\n";
+        let blocks = markdown::parse(src);
+        let edited = apply_block_edit(src, blocks[1].range().clone(), "BETA");
+        assert_eq!(edited, "alpha\n\nBETA\n\ngamma\n");
+
+        // Undo: splice the original block text back at the edited range.
+        let edited_blocks = markdown::parse(&edited);
+        let undone = apply_block_edit(&edited, edited_blocks[1].range().clone(), "beta");
+        assert_eq!(undone, src);
+
+        // Redo: apply the same replacement again.
+        let redone =
+            apply_block_edit(&undone, markdown::parse(&undone)[1].range().clone(), "BETA");
+        assert_eq!(redone, edited);
     }
 }

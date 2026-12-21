@@ -588,6 +588,14 @@ impl SlateApp {
     /// the in-place raw editor, loaded with the block's source text and
     /// focused (issue #10 acceptance).
     fn start_block_edit(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // Re-entry guard (issue #3): clicking the block already under
+        // edit is a no-op; switching to another block first commits the
+        // open edit, so it is spliced into the buffer instead of being
+        // dropped when the inline editor reloads.
+        if self.editing_block == Some(i) {
+            return;
+        }
+        self.commit_block_edit(window, cx);
         let source = self.editor_text(cx);
         let blocks = self.preview_blocks(cx);
         let Some(block) = blocks.get(i) else {
