@@ -82,6 +82,10 @@ const KEYCAP_FG: u32 = 0x6b7280;
 const MUTED: u32 = 0x9ca3af;
 /// Open-file row tint, light theme (design doc §6).
 const OPEN_ROW_TINT: u32 = 0xdbeafe;
+/// Open-file row label on the dark tint (`#1e3a5f`): near-white so the
+/// filename stays readable (issue #31 — tint and text share one theme
+/// source and always contrast).
+const OPEN_ROW_TEXT_ON_DARK: u32 = 0xf8fafc;
 /// Open-file row tint, dark theme (issue #7 acceptance: `#1e3a5f`), in
 /// place for the manual theme toggle (decision #7) without further
 /// changes in the row renderers.
@@ -823,7 +827,7 @@ impl SlateApp {
     /// Left column (20%): the file explorer panel (issue #7, §5.2) —
     /// the quiet empty state (decision #9, option B) or the persistent
     /// header above the expandable Markdown tree.
-    fn explorer_pane(&self, window: &mut Window, dirty: bool) -> AnyElement {
+    fn explorer_pane(&self, dark: bool, dirty: bool) -> AnyElement {
         let pane = div()
             .id("explorer-pane")
             .size_full()
@@ -839,10 +843,13 @@ impl SlateApp {
             // No folder open: the quiet empty state alone.
             None => pane.child(self.explorer_empty()).into_any_element(),
             Some(_) => {
-                // The open-row tint follows the appearance so the dark
-                // value (`#1e3a5f`) is in place for the manual theme
-                // toggle (decision #7) without further changes here.
-                let tint = if matches!(window.appearance(), WindowAppearance::Dark) {
+                // The open-row tint follows the app theme (the same
+                // source as the render palette, decision #7), so tint
+                // and row text can never disagree; the dark value
+                // (`#1e3a5f`) stays in place for the manual toggle
+                // (issue #7 acceptance). Issue #31: OS appearance is
+                // NOT a theme source here.
+                let tint = if dark {
                     OPEN_ROW_TINT_DARK
                 } else {
                     OPEN_ROW_TINT
@@ -1051,7 +1058,16 @@ impl SlateApp {
             .rounded_sm()
             .cursor_pointer()
             .when(is_open, |this| {
-                this.font_weight(FontWeight::BOLD).bg(rgb(tint))
+                this.font_weight(FontWeight::BOLD)
+                    .bg(rgb(tint))
+                    // Issue #31: the open-row label gets an explicit
+                    // color guaranteed to contrast with the tint, so it
+                    // stays readable whatever the OS/app theme mix.
+                    .text_color(rgb(if tint == OPEN_ROW_TINT_DARK {
+                        OPEN_ROW_TEXT_ON_DARK
+                    } else {
+                        INK
+                    }))
             })
             .when(!is_open, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
             .child("📄")
@@ -1766,6 +1782,7 @@ impl SlateApp {
     fn main_split(
         &self,
         window: &mut Window,
+        dark: bool,
         dirty: bool,
         preview: Option<AnyElement>,
     ) -> AnyElement {
@@ -1785,7 +1802,7 @@ impl SlateApp {
                 resizable_panel()
                     .size(explorer_width)
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
-                    .child(self.explorer_pane(window, dirty)),
+                    .child(self.explorer_pane(dark, dirty)),
             )
             .child(resizable_panel().child(self.document_column(dirty, preview)))
             .into_any_element()
@@ -1963,7 +1980,10 @@ impl Render for SlateApp {
             ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),
             ViewMode::RawMarkdown => None,
         };
-        let split = self.main_split(window, dirty, preview);
+        // Issue #31: one theme source (the app theme toggle, same as the
+        // render palette) drives the explorer open-row tint.
+        let dark = gpui_component::Theme::global(cx).mode.is_dark();
+        let split = self.main_split(window, dark, dirty, preview);
         // The folder context menu (issue #7) renders above the shell; the
         // unsaved-changes dialog renders last so it paints above
         // everything and is never blocked by the menu's click catcher.
