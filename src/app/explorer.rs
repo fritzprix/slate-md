@@ -1,0 +1,335 @@
+use gpui::{
+    div, px, rgb, AnyElement, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Styled, Window,
+};
+use super::*;
+
+/// Open-file row tint, light theme (design doc §6).
+pub(crate) const OPEN_ROW_TINT: u32 = 0xdbeafe;
+/// Open-file row label on the dark tint (`#1e3a5f`): near-white so the
+/// filename stays readable (issue #31 — tint and text share one theme
+/// source and always contrast).
+pub(crate) const OPEN_ROW_TEXT_ON_DARK: u32 = 0xf8fafc;
+/// Open-file row tint, dark theme (issue #7 acceptance: `#1e3a5f`), in
+/// place for the manual theme toggle (decision #7) without further
+/// changes in the row renderers.
+pub(crate) const OPEN_ROW_TINT_DARK: u32 = 0x1e3a5f;
+
+/// Default explorer share of the window width: 1:4 (20%), the layout
+/// fixed by issue #1 and §5.1.
+pub(crate) const EXPLORER_FRACTION: f32 = 0.2;
+
+pub(crate) const MIN_EXPLORER: f32 = 160.0;
+
+pub(crate) const MAX_EXPLORER: f32 = 480.0;
+
+/// Row indent: 16px per tree depth (issue #7 mockup: depth-0 folder rows
+/// sit at 6px, their files at 22px).
+pub(crate) const INDENT_STEP: f32 = 16.0;
+
+pub(crate) const ROW_PAD_LEFT: f32 = 6.0;
+
+impl SlateApp {
+    pub(crate) fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_open_folder(cx);
+    }
+
+    pub(crate) fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open a folder".into()),
+        });
+        let entity = self.entity.clone();
+        cx.spawn(async move |_entity, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.first().cloned() {
+                    cx.update(|cx| {
+                        let _ = entity.update(cx, |this, cx| this.set_workspace_root(dir, cx));
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.tree = Some(workspace::scan_tree(&dir));
+        self.workspace_root = Some(dir.clone());
+        // The root starts expanded; the selection resets to "root" so the
+        // header [+ New File] button targets it until another folder is
+        // clicked (issue #7).
+        self.expanded = HashSet::from([dir]);
+        self.selected_folder = None;
+        self.folder_menu = None;
+        cx.notify();
+    }
+
+    /// Left column (20%): the file explorer panel (issue #7, §5.2) —
+    /// the quiet empty state (decision #9, option B) or the persistent
+    /// header above the expandable Markdown tree.
+    pub(crate) fn explorer_pane(&self, dark: bool, dirty: bool) -> AnyElement {
+        let pane = div()
+            .id("explorer-pane")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL_BG))
+            .border_r_1()
+            .border_color(rgb(HAIRLINE))
+            .text_sm()
+            .text_color(rgb(INK));
+
+        match &self.workspace_root {
+            // No folder open: the quiet empty state alone.
+            None => pane.child(self.explorer_empty()).into_any_element(),
+            Some(_) => {
+                // The open-row tint follows the app theme (the same
+                // source as the render palette, decision #7), so tint
+                // and row text can never disagree; the dark value
+                // (`#1e3a5f`) stays in place for the manual toggle
+                // (issue #7 acceptance). Issue #31: OS appearance is
+                // NOT a theme source here.
+                let tint = if dark {
+                    OPEN_ROW_TINT_DARK
+                } else {
+                    OPEN_ROW_TINT
+                };
+                pane.child(self.explorer_header())
+                    .child(self.tree_scroll(tint, dirty))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Quiet explorer empty state (`empty-state-option-b`): muted
+    /// one-line hint plus a link-style "Open Folder…" action; no card,
+    /// illustration, or button (decision #9).
+    pub(crate) fn explorer_empty(&self) -> AnyElement {
+        let entity = self.entity.clone();
+        div()
+            .id("explorer-empty")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .child(div().text_color(rgb(MUTED)).child(EXPLORER_EMPTY_HINT))
+            .child(
+                div()
+                    .id("explorer-open-folder")
+                    .text_color(rgb(ACCENT))
+                    .underline()
+                    .cursor_pointer()
+                    .child(EXPLORER_EMPTY_ACTION)
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.prompt_open_folder(cx))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Explorer header: the workspace folder's name plus the persistent
+    /// [+ New File] button (issue #7, decision #11, option C — the fast
+    /// path; the folder context menu is the discoverable path).
+    pub(crate) fn explorer_header(&self) -> AnyElement {
+        let entity = self.entity.clone();
+        let root_name = self
+            .workspace_root
+            .as_ref()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let target = self
+            .selected_folder
+            .clone()
+            .or_else(|| self.workspace_root.clone());
+        div()
+            .id("explorer-header")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .id("explorer-root-name")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(root_name),
+            )
+            .child(
+                div()
+                    .id("explorer-new-file")
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .child("+ New File")
+                    .on_click(move |_, window, cx| {
+                        if let Some(dir) = target.clone() {
+                            entity.update(cx, |this, cx| {
+                                this.prompt_new_file_in(dir, window, cx)
+                            });
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Scrollable tree container.
+    pub(crate) fn tree_scroll(&self, tint: u32, dirty: bool) -> AnyElement {
+        let rows: Vec<AnyElement> = match &self.tree {
+            Some(tree) => self.tree_rows(tree, 0, tint, dirty),
+            None => Vec::new(),
+        };
+        div()
+            .id("explorer-tree")
+            .flex_1()
+            .flex_col()
+            .overflow_y_scroll()
+            .px_1()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Recursive rows: subdirectories first (each followed by its own
+    /// expanded children), then Markdown files — the conventional explorer
+    /// order, each group sorted by name / path (`workspace::scan_tree`).
+    pub(crate) fn tree_rows(
+        &self,
+        node: &DirNode,
+        depth: usize,
+        tint: u32,
+        dirty: bool,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        for sub in &node.subdirs {
+            rows.push(self.folder_row(sub, depth));
+            if self.expanded.contains(&sub.path) {
+                rows.extend(self.tree_rows(sub, depth + 1, tint, dirty));
+            }
+        }
+        let open_path = self.document.as_ref().map(|d| d.path.clone());
+        for file in &node.files {
+            let is_open = open_path.as_ref() == Some(file);
+            rows.push(self.file_row(file, depth, is_open, is_open && dirty, tint));
+        }
+        rows
+    }
+
+    /// One folder row (`explorer-state-option-b`): chevron (▾ expanded /
+    /// ▸ collapsed) + 📁 icon + name. Left click toggles expansion and
+    /// selects the folder as the header [+ New File] target; right click
+    /// opens the context menu (decision #11, option C) via `on_aux_click`
+    /// — gpui dispatches only left-button clicks to `on_click`, so the
+    /// `is_secondary` check inside it would never fire.
+    pub(crate) fn folder_row(&self, node: &DirNode, depth: usize) -> AnyElement {
+        let entity = self.entity.clone();
+        let dir = node.path.clone();
+        let entity_menu = entity.clone();
+        let dir_menu = dir.clone();
+        let expanded = self.expanded.contains(&node.path);
+        let name = node.name.clone();
+        let indent = ROW_PAD_LEFT + INDENT_STEP * depth as f32;
+        div()
+            .id(format!("folder-row-{}", node.path.display()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .py(px(4.))
+            .pl(px(indent))
+            .pr(px(ROW_PAD_LEFT))
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(HOVER_WASH)))
+            .child(
+                div()
+                    .id(format!("folder-chevron-{}", node.path.display()))
+                    .w(px(10.))
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child("📁")
+            .child(div().id(format!("folder-name-{}", node.path.display())).flex_1().child(name))
+            .on_click(move |_, _window, cx| {
+                entity.update(cx, |this, cx| this.toggle_folder(dir.clone(), cx))
+            })
+            .on_aux_click(move |_click, window, cx| {
+                let at = window.mouse_position();
+                entity_menu.update(cx, |this, cx| {
+                    this.open_folder_menu(dir_menu.clone(), at, cx)
+                });
+            })
+            .into_any_element()
+    }
+
+    /// One file row (`explorer-state-option-b`): 📄 icon + bare name,
+    /// indented 16px per level. The open file's row is loud (tint + bold,
+    /// decision #2 option B); a dirty buffer adds the amber dot at the
+    /// row's right edge. Clicking opens the file through the shell's
+    /// [`Self::request_open_file`] (single-pane model, decision #8: it
+    /// replaces the current document; a dirty buffer confirms first).
+    pub(crate) fn file_row(
+        &self,
+        path: &Path,
+        depth: usize,
+        is_open: bool,
+        is_dirty_row: bool,
+        tint: u32,
+    ) -> AnyElement {
+        let entity = self.entity.clone();
+        let path = path.to_path_buf();
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);
+        div()
+            .id(format!("file-row-{}", path.display()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .py(px(4.))
+            .pl(px(indent))
+            .pr(px(ROW_PAD_LEFT))
+            .rounded_sm()
+            .cursor_pointer()
+            .when(is_open, |this| {
+                this.font_weight(FontWeight::BOLD)
+                    .bg(rgb(tint))
+                    // Issue #31: the open-row label gets an explicit
+                    // color guaranteed to contrast with the tint, so it
+                    // stays readable whatever the OS/app theme mix.
+                    .text_color(rgb(if tint == OPEN_ROW_TINT_DARK {
+                        OPEN_ROW_TEXT_ON_DARK
+                    } else {
+                        INK
+                    }))
+            })
+            .when(!is_open, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
+            .child("📄")
+            .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label))
+            .when(is_dirty_row, |this| {
+                this.child(
+                    div()
+                        .id(format!("file-dirty-{}", path.display()))
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(rgb(DIRTY_AMBER)),
+                )
+            })
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.request_open_file(path.clone(), window, cx)
+                })
+            })
+            .into_any_element()
+    }
+
+}
