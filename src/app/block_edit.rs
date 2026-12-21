@@ -12,17 +12,6 @@ use super::*;
 /// leaves edit mode ("cancel" names leaving the editor).
 pub(crate) const BLOCK_EDIT_HINT: &str = "Esc cancel · ⌘↵ apply";
 
-// ----- diagram zoom viewer (issue #12; design doc §5.7, decision #6
-// option A) -------------------------------------------------------------
-//
-// Mockup `diagram-zoom-option-a.html`: dimmed backdrop over the
-// document column, centered 720px panel — bar with the diagram label,
-// − / percentage / + zoom controls and ✕ Close; body with the PNG
-// scaled to `zoom_pct` × the figure width. Escape and ✕ close; the
-// backdrop is deliberately not click-dismissed (mockup notes: "one
-// Escape/✕ to return").
-/// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
-
 impl SlateApp {
     /// Pencil click on a rendered block: replace only that block with
     /// the in-place raw editor, loaded with the block's source text and

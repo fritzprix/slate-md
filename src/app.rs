@@ -76,6 +76,7 @@ pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
 pub(crate) use zoom_viewer::*;
 
+/// The root application view.
 pub struct SlateApp {
     /// Handle to this view, cloned into event closures.
     entity: Entity<Self>,

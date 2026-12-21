@@ -8,58 +8,34 @@ use super::*;
 /// Blue accent: active mode fill, links, focus (design doc §6).
 pub(crate) const ACCENT: u32 = 0x2563eb;
 /// Keycap inside the active mode button (mockup `.seg div.on kbd`).
-
-/// Keycap inside the active mode button (mockup `.seg div.on kbd`).
 pub(crate) const ACTIVE_KEYCAP_BG: u32 = 0x1d4ed8;
 
 pub(crate) const ACTIVE_KEYCAP_FG: u32 = 0xdbeafe;
 
 pub(crate) const ACTIVE_KEYCAP_BORDER: u32 = 0x93c5fd;
 /// Dirty-state amber dot (design doc §6; mockups `.dot`).
-
-/// Dirty-state amber dot (design doc §6; mockups `.dot`).
 pub(crate) const DIRTY_AMBER: u32 = 0xf59e0b;
-/// Mode-bar / explorer background (mockups `#fafafa`).
-
 /// Mode-bar / explorer background (mockups `#fafafa`).
 pub(crate) const PANEL_BG: u32 = 0xfafafa;
 /// Light hairline borders: bars and panes (mockups `#e5e7eb`).
-
-/// Light hairline borders: bars and panes (mockups `#e5e7eb`).
 pub(crate) const HAIRLINE: u32 = 0xe5e7eb;
-/// Mode-button / keycap borders (mockups `#d1d5db`).
-
 /// Mode-button / keycap borders (mockups `#d1d5db`).
 pub(crate) const CONTROL_BORDER: u32 = 0xd1d5db;
 /// White surfaces: document pane, buttons, dialog panel.
-
-/// White surfaces: document pane, buttons, dialog panel.
 pub(crate) const SURFACE: u32 = 0xffffff;
-/// Mode-button and bar text (mockups `#374151`).
-
 /// Mode-button and bar text (mockups `#374151`).
 pub(crate) const INK: u32 = 0x374151;
 /// Subtle hover wash for buttons and rows (mockup-adjacent `#f3f4f6`).
-
-/// Subtle hover wash for buttons and rows (mockup-adjacent `#f3f4f6`).
 pub(crate) const HOVER_WASH: u32 = 0xf3f4f6;
-/// Inactive keycap fill / text (mockup `.seg kbd`).
-
 /// Inactive keycap fill / text (mockup `.seg kbd`).
 pub(crate) const KEYCAP_BG: u32 = 0xf9fafb;
 
 pub(crate) const KEYCAP_FG: u32 = 0x6b7280;
 /// Muted text: empty states, placeholders, "— no document —" (mockups `#9ca3af`).
-
-/// Muted text: empty states, placeholders, "— no document —" (mockups `#9ca3af`).
 pub(crate) const MUTED: u32 = 0x9ca3af;
-/// Open-file row tint, light theme (design doc §6).
 
 /// Dialog backdrop: black at 40% (`rgba` takes 0xRRGGBBAA).
 pub(crate) const BACKDROP: u32 = 0x00000066;
-
-/// Default explorer share of the window width: 1:4 (20%), the layout
-/// fixed by issue #1 and §5.1.
 
 // ----- Split Edit preview surface (issue #8; design doc §5.3,
 // decision #4 option A) -----------------------------------------------
@@ -69,12 +45,6 @@ pub(crate) const BACKDROP: u32 = 0x00000066;
 // palette; only the rendered surface's vertical padding stays here.
 /// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
 pub(crate) const PREVIEW_PADDING_Y: f32 = 40.0;
-
-/// Syntax-highlighting language of the source editors (issue #9; design
-/// doc §5.4): the Markdown grammar of gpui-component's highlighter, colored
-/// through the app theme's highlight names. One language for every editor
-/// surface (Raw Markdown and the Split Edit editor half) because the
-/// editing state — and with it the buffer — is shared.
 
 impl SlateApp {
     /// ⌘Q / Ctrl+Q: confirm first when the document is dirty

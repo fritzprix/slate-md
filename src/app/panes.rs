@@ -11,12 +11,6 @@ use super::*;
 /// editing state — and with it the buffer — is shared.
 pub(crate) const EDITOR_LANGUAGE: &str = "markdown";
 
-/// Inline block-edit hint line (issue #10 acceptance copy, verbatim).
-/// Note the tension with the acceptance criteria: the hint says
-/// "Esc cancel", while the criteria list "Blur / Escape / Ctrl-Cmd+Enter
-/// splices source back" — Escape therefore commits the splice and
-/// leaves edit mode ("cancel" names leaving the editor).
-
 impl SlateApp {
     /// The right half of the 1:1 Split Edit split (design doc §5.3):
     /// the live rendered preview (issue #2) hosted in the scroll-synced

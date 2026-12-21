@@ -16,20 +16,12 @@ use super::*;
 /// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
 pub(crate) const ZOOM_BACKDROP: u32 = 0x1118278C;
 /// Modal bar background (mockup `.mbar`: `#f9fafb`).
-
-/// Modal bar background (mockup `.mbar`: `#f9fafb`).
 pub(crate) const ZOOM_BAR_BG: u32 = 0xf9fafb;
-/// Modal panel: mockup `.modal` width 720px; the max height keeps the
-/// panel on-screen at 400% zoom (the body scrolls instead).
-
 /// Modal panel: mockup `.modal` width 720px; the max height keeps the
 /// panel on-screen at 400% zoom (the body scrolls instead).
 pub(crate) const ZOOM_PANEL_W: f32 = 720.0;
 
 pub(crate) const ZOOM_PANEL_MAX_H: f32 = 600.0;
-/// 100% zoom = the figure-card width diagrams render at in the document
-/// column (`markdown_render` COL_MAX); steps of 25%, clamped 25–400%.
-
 /// 100% zoom = the figure-card width diagrams render at in the document
 /// column (`markdown_render` COL_MAX); steps of 25%, clamped 25–400%.
 pub(crate) const ZOOM_BASE_PX: f32 = 544.0;
@@ -41,9 +33,6 @@ pub(crate) const ZOOM_MIN_PCT: u32 = 25;
 pub(crate) const ZOOM_MAX_PCT: u32 = 400;
 
 pub(crate) const ZOOM_DEFAULT_PCT: u32 = 100;
-/// Modal-bar label and control glyphs (mockup `.mbar`: title, `.z` −/+,
-/// percentage readout, `.x` "✕ Close").
-
 /// Modal-bar label and control glyphs (mockup `.mbar`: title, `.z` −/+,
 /// percentage readout, `.x` "✕ Close").
 pub(crate) const ZOOM_LABEL_PLANTUML: &str = "PlantUML diagram";
@@ -58,9 +47,6 @@ pub(crate) const ZOOM_CLOSE_GLYPH: &str = "✕ Close";
 
 /// Zoom percentage after one `dir` click (pure; unit-tested below):
 /// ±[`ZOOM_STEP_PCT`] per click, clamped to [`ZOOM_MIN_PCT`]..=[`ZOOM_MAX_PCT`].
-
-/// Zoom percentage after one `dir` click (pure; unit-tested below):
-/// ±[`ZOOM_STEP_PCT`] per click, clamped to [`ZOOM_MIN_PCT`]..=[`ZOOM_MAX_PCT`].
 pub(crate) fn zoom_step(pct: u32, dir: i32) -> u32 {
     let delta = dir.unsigned_abs() * ZOOM_STEP_PCT;
     if dir < 0 {
@@ -69,11 +55,6 @@ pub(crate) fn zoom_step(pct: u32, dir: i32) -> u32 {
         pct.saturating_add(delta).min(ZOOM_MAX_PCT)
     }
 }
-
-// ----- quiet empty-state copy + close-flow logic (pure, no GPUI) -------
-//
-// The constants and decision logic live in `close_flow` so their unit
-// tests never expand against gpui's macro-heavy prelude.
 
 /// The open diagram zoom viewer (issue #12, decision #6 option A): the
 /// rendered PNG snapshot plus the current zoom percentage. The overlay
@@ -88,8 +69,6 @@ pub(crate) struct ZoomViewer {
     /// Current zoom percentage; 100 = [`ZOOM_BASE_PX`] figure width.
     zoom_pct: u32,
 }
-
-/// The root application view.
 
 impl SlateApp {
     /// The zoomable diagram this block renders, if any: a

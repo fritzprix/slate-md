@@ -7,14 +7,6 @@ use super::*;
 /// The folder right-click menu's single entry (decision #11, option C).
 pub(crate) const MENU_NEW_FILE: &str = "New File";
 
-// ----- Split Edit preview surface (issue #8; design doc §5.3,
-// decision #4 option A) -----------------------------------------------
-// The preview *typography* (serif body, 68ch measure cap, heading scale
-// — mockup `preview-typography-option-a.html`) lives in `markdown_render`
-// now that the issue #2 live renderer owns the column and ships the dark
-// palette; only the rendered surface's vertical padding stays here.
-/// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
-
 /// A pending folder context menu (issue #7): which folder, and where to
 /// anchor it.
 #[derive(Clone)]
@@ -22,12 +14,6 @@ pub(crate) struct FolderMenu {
     dir: PathBuf,
     at: Point<Pixels>,
 }
-
-/// The open diagram zoom viewer (issue #12, decision #6 option A): the
-/// rendered PNG snapshot plus the current zoom percentage. The overlay
-/// covers the document column; ✕ / Escape close it — the document
-/// itself is never touched, so closing restores the previous view by
-/// construction.
 
 impl SlateApp {
     pub(crate) fn on_new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {

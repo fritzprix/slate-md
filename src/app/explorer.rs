@@ -13,12 +13,7 @@ pub(crate) const OPEN_ROW_TEXT_ON_DARK: u32 = 0xf8fafc;
 /// Open-file row tint, dark theme (issue #7 acceptance: `#1e3a5f`), in
 /// place for the manual theme toggle (decision #7) without further
 /// changes in the row renderers.
-
-/// Open-file row tint, dark theme (issue #7 acceptance: `#1e3a5f`), in
-/// place for the manual theme toggle (decision #7) without further
-/// changes in the row renderers.
 pub(crate) const OPEN_ROW_TINT_DARK: u32 = 0x1e3a5f;
-/// Dialog backdrop: black at 40% (`rgba` takes 0xRRGGBBAA).
 
 /// Default explorer share of the window width: 1:4 (20%), the layout
 /// fixed by issue #1 and §5.1.
@@ -30,14 +25,9 @@ pub(crate) const MAX_EXPLORER: f32 = 480.0;
 
 /// Row indent: 16px per tree depth (issue #7 mockup: depth-0 folder rows
 /// sit at 6px, their files at 22px).
-
-/// Row indent: 16px per tree depth (issue #7 mockup: depth-0 folder rows
-/// sit at 6px, their files at 22px).
 pub(crate) const INDENT_STEP: f32 = 16.0;
 
 pub(crate) const ROW_PAD_LEFT: f32 = 6.0;
-
-/// The folder right-click menu's single entry (decision #11, option C).
 
 impl SlateApp {
     pub(crate) fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
