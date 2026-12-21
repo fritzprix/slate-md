@@ -1176,7 +1176,15 @@ impl SlateApp {
             ViewMode::RawMarkdown => div()
                 .id("doc-pane-raw")
                 .size_full()
-                .child(Editor::new(&self.editor_state))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("editor-raw")
+                        .flex_1()
+                        .h_full()
+                        .child(Editor::new(&self.editor_state)),
+                )
                 .into_any_element(),
             ViewMode::FullRendered => div()
                 .id("doc-pane-rendered")
