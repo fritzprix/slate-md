@@ -1,0 +1,305 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use crate::markdown::Block;
+
+use super::*;
+
+use super::cache::cache_key;
+use super::png::read_one_image;
+use super::probe::{Probes, JAR_FILENAME};
+use super::smetana::{collect_plantuml, ensure_smetana};
+
+/// One job sent to the worker thread.
+pub(crate) enum Job {
+    Render { key: [u8; 32], source: String },
+    Shutdown,
+}
+
+/// One result sent back by the worker thread.
+pub(crate) enum Outcome {
+    Rendered { key: [u8; 32], bytes: Vec<u8> },
+    Failed { key: [u8; 32], error: String },
+}
+
+/// The persistent `java -jar plantuml.jar -pipe -tpng` child process
+/// (issue #4 change 2). One diagram per request; the process stays
+/// alive between requests so edits do not pay JVM startup cost. A
+/// crashed daemon is detected by a dead pid or a stream EOF, dropped
+/// (killed), and the next request spawns a fresh one.
+pub(crate) struct Daemon {
+    child: Child,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+impl Daemon {
+    fn spawn(jar: &Path, java: &Path) -> io::Result<Self> {
+        let mut child = Command::new(java)
+            .arg("-jar")
+            .arg(jar)
+            .arg("-pipe")
+            .arg("-tpng")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Drain stderr on its own thread so a chatty JVM can never fill
+        // the pipe and deadlock the daemon; keep the tail for the
+        // failure hints the degraded view shows.
+        let tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail_c = Arc::clone(&tail);
+            std::thread::spawn(move || {
+                let mut acc = String::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if acc.len() > 2048 {
+                                let drop = acc.len() - 2048;
+                                acc.drain(..drop);
+                            }
+                        }
+                    }
+                }
+                *tail_c.lock().unwrap_or_else(|e| e.into_inner()) = acc;
+            });
+        }
+        Ok(Self { child, stderr_tail: tail })
+    }
+
+    /// `true` while the child has not exited.
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Send one diagram, receive its PNG. An `Err` (or EOF mapped to
+    /// one) means the daemon is no longer trustworthy; the caller
+    /// drops it so the next request respawns.
+    fn render(&mut self, source: &str) -> io::Result<Vec<u8>> {
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdin missing"))?;
+        stdin.write_all(source.as_bytes())?;
+        if !source.ends_with('\n') {
+            stdin.write_all(b"\n")?;
+        }
+        stdin.flush()?;
+        let stdout = self
+            .child
+            .stdout
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdout missing"))?;
+        read_one_image(stdout)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "plantuml daemon closed the stream without a PNG"))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Never leave a JVM behind (issue #4 change 2: shutdown on exit).
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Worker thread body: owns the daemon, serializes render requests,
+/// and reports outcomes on the result channel. Runs entirely off the
+/// UI thread — the editor never waits on the JVM.
+pub(crate) fn worker_loop(
+    jobs: Receiver<Job>,
+    results: Sender<Outcome>,
+    jar: PathBuf,
+    java: PathBuf,
+    config: RenderConfig,
+) {
+    let mut daemon: Option<Daemon> = None;
+    while let Ok(job) = jobs.recv() {
+        let Job::Render { key, source } = job else {
+            // Shutdown: leaving the loop drops `daemon`, killing the
+            // child (issue #4 change 2).
+            break;
+        };
+        let prepared = ensure_smetana(&source, config.smetana);
+        let respawn = match &mut daemon {
+            Some(d) => !d.alive(),
+            None => true,
+        };
+        if respawn {
+            // Drop any dead handle first (kill-if-alive is a no-op
+            // there), then start fresh.
+            daemon = None;
+            match Daemon::spawn(&jar, &java) {
+                Ok(d) => daemon = Some(d),
+                Err(e) => {
+                    let _ = results.send(Outcome::Failed {
+                        key,
+                        error: format!("could not start the PlantUML daemon: {e}"),
+                    });
+                    continue;
+                }
+            }
+        }
+        // Scope the daemon borrow so `daemon` can be reassigned in the
+        // failure arm (drop the broken daemon → next request respawns).
+        let outcome = {
+            let d = daemon.as_mut().expect("daemon just spawned or alive");
+            d.render(&prepared).map_err(|e| (e.to_string(), d.stderr_tail()))
+        };
+        match outcome {
+            Ok(bytes) => {
+                let _ = results.send(Outcome::Rendered { key, bytes });
+            }
+            Err((msg, tail)) => {
+                daemon = None;
+                let detail = if tail.trim().is_empty() {
+                    msg
+                } else {
+                    format!("{msg} (plantuml stderr: {})", tail.trim())
+                };
+                let _ = results.send(Outcome::Failed { key, error: detail });
+            }
+        }
+    }
+}
+
+// ----- the engine (app-facing) -----
+
+impl PlantumlEngine {
+    /// Build with injected probes (unit tests never need a JVM).
+    pub(crate) fn with_probes(probes: Probes) -> Self {
+        let config = RenderConfig {
+            smetana: !probes.dot,
+        };
+        let blocked = if probes.java.is_none() {
+            Some(Unavailable::JavaMissing)
+        } else if probes.jar.is_none() {
+            Some(Unavailable::JarMissing {
+                path: probes
+                    .jar_expected
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(JAR_FILENAME)),
+            })
+        } else {
+            None
+        };
+        Self {
+            config,
+            java: probes.java.clone(),
+            jar: probes.jar.clone(),
+            blocked,
+            tx: None,
+            rx: None,
+            worker: None,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            failed: Arc::new(Mutex::new(HashMap::new())),
+            pending: HashSet::new(),
+            done: false,
+        }
+    }
+
+    /// Submit render jobs for every `plantuml` block (at any nesting)
+    /// that is neither cached nor already in flight. Idempotent; the
+    /// app calls this before each frame's snapshot.
+    pub fn ensure_requests(&mut self, blocks: &[Block]) {
+        if self.blocked.is_some() {
+            return;
+        }
+        let mut sources = Vec::new();
+        collect_plantuml(blocks, &mut sources);
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let jobs: Vec<([u8; 32], String)> = sources
+            .into_iter()
+            .filter_map(|source| {
+                let key = cache_key(&source, &self.config);
+                if self.pending.contains(&key) || cache.contains_key(&key) {
+                    None
+                } else {
+                    Some((key, source.to_string()))
+                }
+            })
+            .collect();
+        drop(cache);
+        if jobs.is_empty() {
+            return;
+        }
+        self.spawn_worker();
+        let tx = self.tx.as_ref().expect("worker just spawned");
+        for (key, source) in jobs {
+            self.pending.insert(key);
+            let _ = tx.send(Job::Render { key, source });
+        }
+    }
+
+    pub(crate) fn spawn_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (jtx, jrx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        // Not blocked ⇒ both probes resolved (see `with_probes`).
+        let jar = self
+            .jar
+            .clone()
+            .expect("unblocked engine always has a jar");
+        let java = self
+            .java
+            .clone()
+            .expect("unblocked engine always has java");
+        let config = self.config;
+        let worker =
+            std::thread::spawn(move || worker_loop(jrx, otx, jar, java, config));
+        self.tx = Some(jtx);
+        self.rx = Some(orx);
+        self.worker = Some(worker);
+    }
+
+    /// Move finished renders into the cache (call once per frame).
+    pub fn poll(&mut self) {
+        let Some(rx) = self.rx.as_ref() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(Outcome::Rendered { key, bytes }) => {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, Arc::from(bytes.into_boxed_slice()));
+                    self.pending.remove(&key);
+                    self.done = true;
+                }
+                Ok(Outcome::Failed { key, error }) => {
+                    self.failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, Unavailable::RenderFailed(error));
+                    self.pending.remove(&key);
+                    self.done = true;
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// `true` once after a batch of completions landed: the app
+    /// notifies so the next frame picks the new images up.
+    pub fn take_done(&mut self) -> bool {
+        std::mem::take(&mut self.done)
+    }
+
+}
