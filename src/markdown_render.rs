@@ -38,6 +38,7 @@ use syntect::parsing::SyntaxSet;
 
 use crate::markdown::{Align, Block, Inline, ListItem};
 use crate::plantuml::{DiagramView, Diagrams, is_plantuml};
+use crate::surfaces::{RenderView, Surfaces, SurfaceKind, is_mermaid};
 
 // ----- palette (design doc §6; mockup option A for light) -----
 
@@ -164,6 +165,9 @@ struct Ctx<'a> {
     /// Local PlantUML snapshot for this frame (issue #4): cached
     /// diagram images, per-source failures, and global degradation.
     diagrams: &'a Diagrams,
+    /// Offline math/Mermaid snapshot for this frame (issue #5):
+    /// cached surface PNGs and per-source engine messages.
+    surfaces: &'a Surfaces,
     /// `true` inside list items: tighter block spacing.
     tight: bool,
 }
@@ -175,7 +179,7 @@ struct Ctx<'a> {
 /// The pane is a vertically scrolling surface holding the centered,
 /// measure-capped [`column`] (mockup option A). Callers own the parse
 /// cache; this function is a pure function of
-/// `(blocks, palette, diagrams, theme)`.
+/// `(blocks, palette, diagrams, surfaces, theme)`.
 /// Full Rendered uses this standalone pane for an empty document and
 /// the per-block edit rows otherwise (issue #10); Split Edit hosts
 /// [`column`] inside its own scroll-synced surface (issue #8).
@@ -183,6 +187,7 @@ pub fn preview(
     blocks: &[Block],
     palette: &Palette,
     diagrams: &Diagrams,
+    surfaces: &Surfaces,
     cx: &App,
 ) -> impl IntoElement {
     let root = div()
@@ -195,7 +200,7 @@ pub fn preview(
         .flex()
         .flex_col()
         .items_center();
-    root.child(column(blocks, palette, diagrams, cx))
+    root.child(column(blocks, palette, diagrams, surfaces, cx))
 }
 
 /// Reset per-frame code-block ids. Call once before rendering a set of
@@ -231,6 +236,7 @@ pub fn render_block(
     block: &Block,
     palette: &Palette,
     diagrams: &Diagrams,
+    surfaces: &Surfaces,
     cx: &App,
 ) -> AnyElement {
     let mono = Theme::global(cx).mono_font_family.clone();
@@ -238,6 +244,7 @@ pub fn render_block(
         pal: palette,
         mono: &mono,
         diagrams,
+        surfaces,
         tight: false,
     };
     block_element(block, &ctx)
@@ -248,11 +255,12 @@ pub fn render_block(
 /// cannot clip it) with the confirmed body typography (probed serif,
 /// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
 /// (issue #8) can host the same column inside its scroll-synced
-/// surface. Pure function of `(blocks, palette, diagrams, theme)`.
+/// surface. Pure function of `(blocks, palette, diagrams, surfaces, theme)`.
 pub fn column(
     blocks: &[Block],
     palette: &Palette,
     diagrams: &Diagrams,
+    surfaces: &Surfaces,
     cx: &App,
 ) -> AnyElement {
     // Code-block scroll containers need unique element ids within the
@@ -264,6 +272,7 @@ pub fn column(
         pal: palette,
         mono: &mono,
         diagrams,
+        surfaces,
         tight: false,
     };
 
@@ -483,6 +492,7 @@ fn block_element(block: &Block, ctx: &Ctx) -> AnyElement {
                 .bg(rgb(ctx.pal.border))
                 .into_any_element()
         }
+        Block::MathBlock { text, .. } => math_block(text, ctx),
         Block::HtmlBlock { text, .. } => {
             let mb = if ctx.tight { TIGHT_MB } else { PARA_MB };
             div()
@@ -529,9 +539,13 @@ fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement {
 /// blocks carry `None` and render plain.
 fn code_block(info: Option<&str>, text: &str, ctx: &Ctx) -> AnyElement {
     // Issue #4: `plantuml` fences route to the local daemon pipeline;
-    // every other language keeps the highlighted source surface.
+    // issue #5: `mermaid` fences route to the offline pure-Rust
+    // renderer. Every other language keeps the highlighted source.
     if is_plantuml(info) {
         return plantuml_block(text, ctx);
+    }
+    if is_mermaid(info) {
+        return mermaid_block(text, ctx);
     }
     let mb = if ctx.tight { 12.0 } else { PARA_MB };
     div()
@@ -596,6 +610,64 @@ fn plantuml_block(text: &str, ctx: &Ctx) -> AnyElement {
     }
 }
 
+/// Fenced `mermaid` block (issue #5): the locally rendered PNG from
+/// the pure-Rust engine's SHA-256 cache, or — while it renders or when
+/// the engine rejects it — the preserved source with the engine's
+/// message. Never blocks the UI thread; never sends diagram source
+/// anywhere.
+fn mermaid_block(text: &str, ctx: &Ctx) -> AnyElement {
+    let mb = if ctx.tight { TIGHT_MB } else { PARA_MB };
+    match ctx.surfaces.view(SurfaceKind::Mermaid, text) {
+        RenderView::Image(bytes) => figure_card(&bytes, ctx, mb),
+        RenderView::Pending => {
+            status_block(text, "Rendering Mermaid diagram…", ctx, mb)
+        }
+        RenderView::Failed(msg) => status_block(text, &msg, ctx, mb),
+    }
+}
+
+/// `$$ … $$` display math (issue #5): the locally rendered PNG on a
+/// figure card, or — while it renders or when the engine rejects it —
+/// the preserved `$$ … $$` source with a status line.
+fn math_block(text: &str, ctx: &Ctx) -> AnyElement {
+    let mb = if ctx.tight { TIGHT_MB } else { PARA_MB };
+    let source = format!("$${text}$$");
+    match ctx.surfaces.view(SurfaceKind::MathDisplay, text) {
+        RenderView::Image(bytes) => figure_card(&bytes, ctx, mb),
+        RenderView::Pending => status_block(&source, "Rendering math…", ctx, mb),
+        RenderView::Failed(msg) => status_block(&source, &msg, ctx, mb),
+    }
+}
+
+/// A rendered figure on a light card: the engines emit dark-ink PNGs
+/// (transparent background), so the card keeps them readable on both
+/// themes without making the render cache theme-dependent. The 1px
+/// border uses the same background-padding trick as [`code_chrome`].
+fn figure_card(bytes: &Arc<[u8]>, ctx: &Ctx, mb: f32) -> AnyElement {
+    div()
+        .mb(px(mb))
+        .child(
+            div()
+                .bg(rgb(ctx.pal.border))
+                .p(px(1.0))
+                .rounded(px(8.0))
+                .child(
+                    div()
+                        .bg(rgb(0xFFFFFF))
+                        .rounded(px(7.0))
+                        .p(px(12.0))
+                        .max_w(px(COL_MAX))
+                        .child(img(ImageSource::Image(Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            bytes.to_vec(),
+                        )))))
+                        .into_any_element(),
+                )
+                .into_any_element(),
+        )
+        .into_any_element()
+}
+
 /// Preserved source + dimmed status chip (rendering / degraded).
 fn status_block(text: &str, chip: &str, ctx: &Ctx, mb: f32) -> AnyElement {
     div()
@@ -618,6 +690,7 @@ fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
         pal: ctx.pal,
         mono: ctx.mono,
         diagrams: ctx.diagrams,
+        surfaces: ctx.surfaces,
         tight: false,
     };
     let mut column = div()
@@ -660,6 +733,7 @@ fn list_element(list: &Block, ctx: &Ctx) -> AnyElement {
         pal: ctx.pal,
         mono: ctx.mono,
         diagrams: ctx.diagrams,
+        surfaces: ctx.surfaces,
         tight: true,
     };
     let mut column = div().flex().flex_col();
@@ -820,6 +894,27 @@ fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
             .rounded(px(4.0))
             .child(text.clone())
             .into_any_element(),
+        // Issue #5: inline math renders as a small PNG pinned to the
+        // body line height (gpui scales the width to the aspect
+        // ratio); while it renders — or when the engine rejects it —
+        // the raw `$src$` stays visible as a code-style chip.
+        Inline::Math(text) => match ctx.surfaces.view(SurfaceKind::MathInline, text) {
+            RenderView::Image(bytes) => img(ImageSource::Image(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                bytes.to_vec(),
+            ))))
+            .h(px(24.0))
+            .into_any_element(),
+            RenderView::Pending | RenderView::Failed(_) => div()
+                .bg(rgb(ctx.pal.code_bg))
+                .text_color(rgb(ctx.pal.code_ink))
+                .font_family(ctx.mono.clone())
+                .text_size(px(MONO_SIZE))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .child(format!("${text}$"))
+                .into_any_element(),
+        },
         // CommonMark: a soft break reflows as a space — the chip keeps
         // its width so neighbouring words never collide, and the flex
         // row can still wrap there. Only a hard break forces the line,

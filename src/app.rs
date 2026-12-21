@@ -48,6 +48,7 @@ use crate::markdown_render;
 use crate::plantuml;
 use crate::rendered;
 use crate::scroll_sync;
+use crate::surfaces;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -199,6 +200,10 @@ pub struct SlateApp {
     /// `plantuml.jar -pipe` daemon, its SHA-256 cache, and the
     /// per-frame snapshot the rendered preview consumes.
     plantuml: plantuml::PlantumlEngine,
+    /// Offline math + Mermaid surfaces (issue #5): the pure-Rust
+    /// render worker, its SHA-256 cache, and the per-frame snapshot
+    /// the rendered preview consumes.
+    surfaces: surfaces::SurfaceEngine,
 }
 
 impl SlateApp {
@@ -271,6 +276,7 @@ impl SlateApp {
             folder_menu: None,
             parse_cache: None,
             plantuml: plantuml::PlantumlEngine::new(),
+            surfaces: surfaces::SurfaceEngine::new(),
         }
     }
 
@@ -1129,8 +1135,16 @@ impl SlateApp {
             cx.notify();
         }
         let diagrams = self.plantuml.snapshot();
+        // Issue #5: the same feed pattern for the offline math and
+        // Mermaid surfaces (pure-Rust worker, SHA-256 cache).
+        self.surfaces.ensure_requests(&blocks);
+        self.surfaces.poll();
+        if self.surfaces.take_done() {
+            cx.notify();
+        }
+        let surf = self.surfaces.snapshot();
         let weak = self.entity.downgrade();
-        let column = markdown_render::column(&blocks, &palette, &diagrams, cx);
+        let column = markdown_render::column(&blocks, &palette, &diagrams, &surf, cx);
         div()
             .id("preview-pane")
             .flex_1()
@@ -1179,8 +1193,15 @@ impl SlateApp {
             cx.notify();
         }
         let diagrams = self.plantuml.snapshot();
+        // Issue #5: same surface feed as the Split Edit preview.
+        self.surfaces.ensure_requests(&blocks);
+        self.surfaces.poll();
+        if self.surfaces.take_done() {
+            cx.notify();
+        }
+        let surf = self.surfaces.snapshot();
         if blocks.is_empty() {
-            return markdown_render::preview(&blocks, &palette, &diagrams, cx)
+            return markdown_render::preview(&blocks, &palette, &diagrams, &surf, cx)
                 .into_any_element();
         }
         markdown_render::begin_render();
@@ -1188,7 +1209,15 @@ impl SlateApp {
         let mut column = markdown_render::measure_column(&palette, cx);
         for (i, block) in blocks.iter().enumerate() {
             column = column
-                .child(self.rendered_block_row(i, block, &palette, &entity, &diagrams, cx));
+                .child(self.rendered_block_row(
+                    i,
+                    block,
+                    &palette,
+                    &entity,
+                    &diagrams,
+                    &surf,
+                    cx,
+                ));
         }
         div()
             .id("md-preview")
@@ -1307,6 +1336,7 @@ impl SlateApp {
         palette: &markdown_render::Palette,
         entity: &Entity<Self>,
         diagrams: &plantuml::Diagrams,
+        surfaces: &surfaces::Surfaces,
         cx: &App,
     ) -> AnyElement {
         if self.editing_block == Some(i) {
@@ -1359,7 +1389,13 @@ impl SlateApp {
             .child(
                 div()
                     .flex_1()
-                    .child(markdown_render::render_block(block, palette, diagrams, cx)),
+                    .child(markdown_render::render_block(
+                        block,
+                        palette,
+                        diagrams,
+                        surfaces,
+                        cx,
+                    )),
             )
             .into_any_element()
     }
