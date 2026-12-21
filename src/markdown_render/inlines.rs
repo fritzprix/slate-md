@@ -1,0 +1,133 @@
+use std::sync::Arc;
+use crate::markdown::Inline;
+use crate::surfaces::{RenderView, SurfaceKind};
+
+use super::*;
+
+/// One highlighted run of a code block. `text` is verbatim source —
+/// the runs concatenate back to the block's text, with line breaks as
+/// their own `"\n"` runs so callers can rebuild per-line rows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Hex color for the monospace chips (via [`gpui::rgb`]).
+    pub color: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub text: String,
+}
+
+/// A run of inline elements on one wrapping row. `fill` sizes the row to
+/// the container (paragraphs, headings); fit-mode rows shrink to content
+/// so table-cell alignment can center/end them.
+pub(crate) fn inline_runs(children: &[Inline], ctx: &Ctx, fill: bool) -> Div {
+    let mut row = div().flex().flex_row().flex_wrap().items_baseline();
+    if fill {
+        row = row.w_full();
+    }
+    for inline in children {
+        row = row.child(inline_element(inline, ctx));
+    }
+    row
+}
+
+/// One inline run as a flex chip.
+pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
+    match inline {
+        Inline::Text(text) => div().child(text.clone()).into_any_element(),
+        Inline::Code(text) => div()
+            .bg(rgb(ctx.pal.code_bg))
+            .text_color(rgb(ctx.pal.code_ink))
+            .font_family(ctx.mono.clone())
+            .text_size(px(MONO_SIZE))
+            .px(px(4.0))
+            .rounded(px(4.0))
+            .child(text.clone())
+            .into_any_element(),
+        // Issue #5: inline math renders as a small PNG pinned to the
+        // body line height (gpui scales the width to the aspect
+        // ratio); while it renders — or when the engine rejects it —
+        // the raw `$src$` stays visible as a code-style chip. Issue
+        // #24: a rejected formula also shows the engine's message
+        // next to the chip, on the same inline row.
+        Inline::Math(text) => {
+            let chip = div()
+                .bg(rgb(ctx.pal.code_bg))
+                .text_color(rgb(ctx.pal.code_ink))
+                .font_family(ctx.mono.clone())
+                .text_size(px(MONO_SIZE))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .child(format!("${text}$"));
+            match ctx.surfaces.view(SurfaceKind::MathInline, text) {
+                RenderView::Image(bytes) => img(ImageSource::Image(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    bytes.to_vec(),
+                ))))
+                .h(px(24.0))
+                .into_any_element(),
+                RenderView::Pending => chip.into_any_element(),
+                RenderView::Failed(msg) => div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(chip)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(ctx.pal.ink_dim))
+                            .child(msg),
+                    )
+                    .into_any_element(),
+            }
+        }
+        // CommonMark: a soft break reflows as a space — the chip keeps
+        // its width so neighbouring words never collide, and the flex
+        // row can still wrap there. Only a hard break forces the line,
+        // via the full-width zero-height spacer.
+        Inline::SoftBreak => div().flex_shrink_0().child(" ").into_any_element(),
+        Inline::HardBreak => div().w_full().into_any_element(),
+        Inline::Emphasis(children) => {
+            inline_container(children, ctx).italic().into_any_element()
+        }
+        Inline::Strong(children) => inline_container(children, ctx)
+            .font_weight(FontWeight::BOLD)
+            .into_any_element(),
+        Inline::Strikethrough(children) => {
+            inline_container(children, ctx).line_through().into_any_element()
+        }
+        Inline::Link { children, .. } => {
+            inline_container(children, ctx)
+                .text_color(rgb(ctx.pal.accent))
+                .underline()
+                .into_any_element()
+        }
+        Inline::Image { alt, .. } => {
+            let label = if alt.is_empty() {
+                "[image]".to_string()
+            } else {
+                format!("[image: {alt}]")
+            };
+            div()
+                .text_color(rgb(ctx.pal.ink_dim))
+                .child(label)
+                .into_any_element()
+        }
+        Inline::RawHtml(html) => div()
+            .font_family(ctx.mono.clone())
+            .text_size(px(12.5))
+            .text_color(rgb(ctx.pal.ink_dim))
+            .child(html.clone())
+            .into_any_element(),
+    }
+}
+
+/// A non-wrapping inline container (emphasis / strong / strike / link)
+/// around its children.
+pub(crate) fn inline_container(children: &[Inline], ctx: &Ctx) -> Div {
+    let mut container = div().flex().flex_row();
+    for inline in children {
+        container = container.child(inline_element(inline, ctx));
+    }
+    container
+}
