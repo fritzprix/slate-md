@@ -6,7 +6,7 @@
 
 ## 🎨 Code Style & Quality Standards
 
-- **Language**: Rust, edition **2024** (MSRV 1.85 per `Cargo.toml`).
+- **Language**: Rust, edition **2024**. `Cargo.toml` declares MSRV **1.85**, but the committed `Cargo.lock` resolves `latex-rust 3.0.3`, which requires **rustc ≥ 1.99** — cargo enforces dependency `rust-version` at resolution time, so the *effective* MSRV is 1.99. Keep the local toolchain current (`rustup update stable`).
 - **Formatting**: rustfmt defaults — no `rustfmt.toml` in repo. Run `cargo fmt` before committing.
 - **Linting**: no clippy config in repo; CI runs `cargo check` + `cargo test` only. `cargo clippy` is a recommended local pre-push gate.
 - **Module layout**: one concern per module. When a top-level module grows, split it into `foo.rs` + `foo/` submodules with a colocated `foo/tests.rs` (pattern established by issues #26–#29).
