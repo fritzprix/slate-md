@@ -19,6 +19,16 @@ name: Release
 #     users may see SmartScreen (Windows) / Gatekeeper (macOS) warnings.
 #   - PlantUML rendering at runtime needs a local JRE + plantuml.jar;
 #     the app degrades gracefully without it (source stays visible).
+#
+# Issue #41 — every platform publishes its portable archive PLUS an
+# installer; all final artifacts are written to dist/ and uploaded as the
+# job artifact (the release job publishes dist/* unchanged):
+#   - Windows: Inno Setup .exe — per-user install (PrivilegesRequired=
+#     lowest, no admin), Start Menu entry + optional desktop icon.
+#   - macOS: .dmg (hdiutil, UDZO) with an Applications symlink for
+#     drag-to-Applications install.
+#   - Linux: AppImage (linuxdeploy + appimagetool) and a .deb built with
+#     cargo-deb, whose runtime Depends are computed by dpkg-shlibdeps.
 
 on:
   push:
@@ -65,6 +75,8 @@ jobs:
 
       # System packages for the GPUI Linux backends (wayland/x11/font-kit),
       # per the gpui.rs installation docs — same list as ci.yml.
+      # build-essential also provides dpkg-dev (dpkg-shlibdeps), which the
+      # cargo-deb .deb packaging needs for runtime dependencies.
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -87,35 +99,182 @@ jobs:
         # fail loudly on lockfile drift instead of silently re-resolving.
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # stage/ holds the unpacked payload (binary + LICENSE + README);
+      # dist/ holds only the final publishable artifacts (issue #41).
       - name: Package (unix)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
           version="${GITHUB_REF_NAME//\//-}"
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/slate-md" dist/
-          cp LICENSE README.md dist/
-          tar -czf "slate-md-${version}-${{ matrix.artifact }}.tar.gz" \
-            -C dist slate-md LICENSE README.md
-          ls -lh "slate-md-${version}-${{ matrix.artifact }}.tar.gz"
+          mkdir -p stage dist
+          cp "target/${{ matrix.target }}/release/slate-md" stage/
+          cp LICENSE README.md stage/
+          tar -czf "dist/slate-md-${version}-${{ matrix.artifact }}.tar.gz" \
+            -C stage slate-md LICENSE README.md
+          ls -lh "dist/slate-md-${version}-${{ matrix.artifact }}.tar.gz"
 
       - name: Package (windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME -replace '/', '-'
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/slate-md.exe" dist/
-          Copy-Item LICENSE, README.md dist/
-          Compress-Archive -Path dist/slate-md.exe, dist/LICENSE, dist/README.md `
-            -DestinationPath "slate-md-$version-${{ matrix.artifact }}.zip"
-          Get-Item "slate-md-$version-${{ matrix.artifact }}.zip" | Select-Object Name, Length
+          New-Item -ItemType Directory -Force -Path stage, dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/slate-md.exe" stage/
+          Copy-Item LICENSE, README.md stage/
+          Compress-Archive -Path stage/slate-md.exe, stage/LICENSE, stage/README.md `
+            -DestinationPath "dist/slate-md-$version-${{ matrix.artifact }}.zip"
+          Get-Item "dist/slate-md-$version-${{ matrix.artifact }}.zip" | Select-Object Name, Length
+
+      # Issue #41: Inno Setup installer — per-user install without admin
+      # (PrivilegesRequired=lowest), Start Menu entry + optional desktop
+      # icon. The runner image may not ship Inno Setup, so fall back to
+      # chocolatey when ISCC is not on PATH.
+      - name: Installer (windows, Inno Setup)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '/', '-'
+          # Inno's AppVersion must be numeric; branch dry runs
+          # (workflow_dispatch) fall back to 0.0.0.
+          $innovers = '0.0.0'
+          if ($env:GITHUB_REF_NAME -match '(\d+\.\d+\.\d+)') { $innovers = $Matches[1] }
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          }
+          $iss = @"
+          #define MyAppName "slate-md"
+          #define MyAppVersion "$innovers"
+          #define MyAppPublisher "fritzprix"
+          #define MyAppExeName "slate-md.exe"
+
+          [Setup]
+          ; Issue #41: per-user install without admin rights.
+          AppId=62C2AC4F-C8C8-4141-AC1E-CC8D9F4377B7
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppVerName={#MyAppName} {#MyAppVersion}
+          AppPublisher={#MyAppPublisher}
+          DefaultDirName={localappdata}\Programs\slate-md
+          DefaultGroupName={#MyAppName}
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          OutputDir=dist
+          OutputBaseFilename=slate-md-$version-windows-x86_64-setup
+          WizardStyle=modern
+          UninstallDisplayName={#MyAppName}
+
+          [Files]
+          Source: "stage\slate-md.exe"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "stage\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+          Source: "stage\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+          Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [Run]
+          Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+          "@
+          Set-Content -Path installer.iss -Value $iss -Encoding UTF8
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      # Issue #41: macOS DMG — hdiutil is built into the macOS runner (zero
+      # extra tooling, in keeping with the toolchain-free philosophy); the
+      # Applications symlink enables drag-to-Applications install.
+      - name: Installer (macos, DMG)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME//\//-}"
+          mkdir -p dmg-stage dist
+          cp "target/${{ matrix.target }}/release/slate-md" dmg-stage/
+          cp LICENSE README.md dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "slate-md" -srcfolder dmg-stage -ov -format UDZO \
+            "dist/slate-md-${version}-${{ matrix.artifact }}.dmg"
+          ls -lh dist/
+
+      # Issue #41: Linux AppImage + .deb.
+      - name: Installer (linux, AppImage + deb)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME//\//-}"
+          # --- AppImage (linuxdeploy + appimagetool) ---------------------
+          # The runner has no FUSE, so appimagetool is extracted once and
+          # wrapped, and linuxdeploy itself runs via --appimage-extract-and-run.
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -O linuxdeploy
+          wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x linuxdeploy appimagetool
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications \
+            AppDir/usr/share/icons/hicolor/256x256/apps toolbin
+          cp "target/${{ matrix.target }}/release/slate-md" AppDir/usr/bin/
+          cat > AppDir/slate-md.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=slate-md
+          Comment=Lightweight native Markdown editor
+          Exec=slate-md
+          Icon=slate-md
+          Terminal=false
+          Categories=Utility;TextEditor;
+          EOF
+          # linuxdeploy requires the Icon= entry (hard error without it);
+          # appimagetool needs the PNG at the AppDir root, named after
+          # Icon=, to create .DirIcon itself. Ship the placeholder icon in
+          # both layouts; replacing the art is a deliberate follow-up.
+          cp assets/slate-md-icon.png AppDir/slate-md.png
+          cp assets/slate-md-icon.png AppDir/usr/share/icons/hicolor/256x256/apps/slate-md.png
+          # linuxdeploy looks for the desktop file under usr/share/applications,
+          # appimagetool uses the AppDir-root copy; ship both.
+          cp AppDir/slate-md.desktop AppDir/usr/share/applications/slate-md.desktop
+          ln -s usr/bin/slate-md AppDir/AppRun
+          ./appimagetool --appimage-extract > /dev/null
+          printf '#!/bin/sh\nexec "%s/squashfs-root/AppRun" "$@"\n' "$PWD" > toolbin/appimagetool
+          chmod +x toolbin/appimagetool
+          PATH="$PWD/toolbin:$PATH" ARCH=x86_64 ./linuxdeploy --appimage-extract-and-run \
+            --appdir AppDir --output appimage
+          mv ./*.AppImage "dist/slate-md-${version}-x86_64.AppImage"
+          chmod +x "dist/slate-md-${version}-x86_64.AppImage"
+          # --- .deb (cargo-deb) ------------------------------------------
+          # cargo-deb runs dpkg-shlibdeps, so the runtime Depends list
+          # (wayland/x11/vulkan/fontconfig/libc/...) is computed from the
+          # built binary automatically — no hand-maintained dependency list.
+          cargo install cargo-deb --version 3.8.0 --locked --quiet
+          # The .deb version is derived from the tag so release assets stay
+          # tag-consistent. cargo-deb reads the version through cargo, which
+          # requires valid semver, so a `~` dpkg mapping is not possible here;
+          # well-formed tags (vX.Y.Z[-pre]) are valid semver *and* valid dpkg
+          # versions (a prerelease `-` is the dpkg revision separator).
+          # Non-tag refs (workflow_dispatch branches) fall back to 0.0.0.
+          debversion="${GITHUB_REF_NAME#v}"
+          if [[ ! "$debversion" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            debversion="0.0.0"
+          fi
+          sed -i "s/^version = \"[^\"]*\"/version = \"${debversion}\"/" Cargo.toml
+          cargo deb --target x86_64-unknown-linux-gnu
+          debfile="$(find target -name 'slate-md_*.deb' -print -quit)"
+          if [ -z "$debfile" ]; then echo "error: .deb not produced" >&2; exit 1; fi
+          cp "$debfile" dist/
+          ls -lh dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: slate-md-${{ matrix.artifact }}
-          path: slate-md-*-${{ matrix.artifact }}.*
+          path: dist/*
           if-no-files-found: error
 
   release:

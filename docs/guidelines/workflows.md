@@ -41,13 +41,18 @@ Precedents: issues #27 (`markdown`), #28 (`plantuml`), #29 (`markdown_render`), 
 
 ## 🏷️ Releases
 
-- **Release pipeline** — `.github/workflows/release.yml` (issue #38):
+- **Release pipeline** — `.github/workflows/release.yml` (issues #38, #41):
   - Trigger: push a `v*` tag (e.g. `v0.2.0`) → builds + publishes a GitHub Release; `workflow_dispatch` → build-only dry run (artifacts attached to the run, no Release).
-  - Artifacts: Windows `x86_64` (MSVC), Linux `x86_64` (GNU), macOS `aarch64` + `x86_64` (cross-compiled on the arm64 runner). tar.gz / zip bundles contain the binary + LICENSE + README.
+  - Artifacts — each platform publishes a portable archive **plus installers** (issue #41):
+    - Windows `x86_64` (MSVC): `.zip` + Inno Setup `.exe` (per-user, no admin; Start Menu entry + optional desktop icon).
+    - Linux `x86_64` (GNU): `.tar.gz` + `AppImage` (linuxdeploy) + `.deb` (cargo-deb; runtime deps computed by dpkg-shlibdeps; tag-derived version).
+    - macOS `aarch64` + `x86_64` (cross-compiled on the arm64 runner): `.tar.gz` + `.dmg` (hdiutil, drag-to-Applications).
+    Archives contain the binary + LICENSE + README; installers carry the same payload.
   - Release job (tags only): `softprops/action-gh-release@v2` with auto-generated notes; tags containing `-` (e.g. `v0.2.0-rc.1`) publish as pre-releases.
+- **Install (end users)**: Windows → run the setup `.exe`; macOS → open the `.dmg` and drag to Applications; Linux → run the `AppImage` directly or `sudo apt install ./slate-md_*.deb`.
 - **To release**: bump the `Cargo.toml` version → merge to `main` → `git tag vX.Y.Z && git push origin vX.Y.Z`.
-- **Caveats**: binaries are unsigned (no certificates yet) — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings; PlantUML rendering needs a local JRE + `plantuml.jar` at runtime (graceful degradation without them). First cold tag build takes ~15–40 min per platform; rust-cache speeds up later runs.
-- Tag history: `v0.1.0` (matches `Cargo.toml` version `0.1.0`).
+- **Caveats**: binaries and installers are unsigned (no certificates yet) — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings; PlantUML rendering needs a local JRE + `plantuml.jar` at runtime (graceful degradation without them). First cold tag build takes ~15–40 min per platform; rust-cache speeds up later runs.
+- Tag history: `v0.1.0`, `v0.2.0`.
 
 ---
 
