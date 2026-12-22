@@ -1,0 +1,144 @@
+name: Release
+
+# Builds slate-md release binaries for Windows, macOS and Linux and
+# publishes them as GitHub Release assets.
+#
+# Triggers:
+#   - Push a `v*` tag (e.g. v0.2.0): full pipeline — builds every
+#     platform artifact and creates/publishes the GitHub Release.
+#   - workflow_dispatch: build-only dry run. Artifacts are attached to
+#     the workflow run for inspection; no Release is created (the
+#     release job is gated on refs/tags/).
+#
+# Platform notes:
+#   - Linux needs the GPUI system dependencies (wayland/x11/font-kit/
+#     vulkan), mirroring .github/workflows/ci.yml.
+#   - macOS builds both Apple Silicon (native) and Intel (cross-compiled
+#     against the universal SDK) archives from the arm64 runner.
+#   - Binaries are NOT code-signed (no certificates configured yet);
+#     users may see SmartScreen (Windows) / Gatekeeper (macOS) warnings.
+#   - PlantUML rendering at runtime needs a local JRE + plantuml.jar;
+#     the app degrades gracefully without it (source stays visible).
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Least privilege: the build job only reads the repo (artifact upload does
+# not need an explicit scope); the release job below widens contents.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # System packages for the GPUI Linux backends (wayland/x11/font-kit),
+      # per the gpui.rs installation docs — same list as ci.yml.
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep the two macOS jobs (arm64 native + x86_64 cross) on
+          # separate cache lanes so they do not thrash each other.
+          key: ${{ matrix.target }}
+
+      - name: Build (release)
+        # --locked: release builds must use the committed Cargo.lock as-is;
+        # fail loudly on lockfile drift instead of silently re-resolving.
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME//\//-}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/slate-md" dist/
+          cp LICENSE README.md dist/
+          tar -czf "slate-md-${version}-${{ matrix.artifact }}.tar.gz" \
+            -C dist slate-md LICENSE README.md
+          ls -lh "slate-md-${version}-${{ matrix.artifact }}.tar.gz"
+
+      - name: Package (windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '/', '-'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/slate-md.exe" dist/
+          Copy-Item LICENSE, README.md dist/
+          Compress-Archive -Path dist/slate-md.exe, dist/LICENSE, dist/README.md `
+            -DestinationPath "slate-md-$version-${{ matrix.artifact }}.zip"
+          Get-Item "slate-md-$version-${{ matrix.artifact }}.zip" | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slate-md-${{ matrix.artifact }}
+          path: slate-md-*-${{ matrix.artifact }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # Only tagged pushes publish; workflow_dispatch stays build-only.
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # softprops/action-gh-release creates the Release
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: slate-md-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          # Tags like v0.2.0-rc.1 are published as pre-releases.
+          prerelease: ${{ contains(github.ref_name, '-') }}

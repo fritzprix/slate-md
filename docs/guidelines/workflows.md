@@ -41,8 +41,13 @@ Precedents: issues #27 (`markdown`), #28 (`plantuml`), #29 (`markdown_render`), 
 
 ## 🏷️ Releases
 
-- Single tag so far: `v0.1.0` (matches `Cargo.toml` version `0.1.0`).
-- No release automation in the repo; bump `Cargo.toml` version + create the tag manually when releasing.
+- **Release pipeline** — `.github/workflows/release.yml` (issue #38):
+  - Trigger: push a `v*` tag (e.g. `v0.2.0`) → builds + publishes a GitHub Release; `workflow_dispatch` → build-only dry run (artifacts attached to the run, no Release).
+  - Artifacts: Windows `x86_64` (MSVC), Linux `x86_64` (GNU), macOS `aarch64` + `x86_64` (cross-compiled on the arm64 runner). tar.gz / zip bundles contain the binary + LICENSE + README.
+  - Release job (tags only): `softprops/action-gh-release@v2` with auto-generated notes; tags containing `-` (e.g. `v0.2.0-rc.1`) publish as pre-releases.
+- **To release**: bump the `Cargo.toml` version → merge to `main` → `git tag vX.Y.Z && git push origin vX.Y.Z`.
+- **Caveats**: binaries are unsigned (no certificates yet) — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings; PlantUML rendering needs a local JRE + `plantuml.jar` at runtime (graceful degradation without them). First cold tag build takes ~15–40 min per platform; rust-cache speeds up later runs.
+- Tag history: `v0.1.0` (matches `Cargo.toml` version `0.1.0`).
 
 ---
 

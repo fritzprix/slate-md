@@ -57,7 +57,7 @@ Things the agent MUST NOT do under any circumstances:
 - **Language Preference**: repo artifacts (code, comments, commits, docs) are English. Mirror the user's chat language (Korean if they write Korean); keep code and commits English.
 - **Formatting Preferences**: rustfmt defaults (no `rustfmt.toml` in repo); standard Rust naming and 4-space indentation.
 - **Environment Notes**:
-  - Rust edition **2024**, MSRV **1.85** (`Cargo.toml`); local toolchain observed at 1.98.x.
+  - Rust edition **2024**; `Cargo.toml` declares MSRV 1.85, but the effective MSRV is **rustc 1.99** (`latex-rust 3.0.3` in `Cargo.lock`) — keep the local toolchain current.
   - Platform: Windows (primary dev); CI covers `ubuntu-latest` + `windows-latest`.
   - `gpui_platform` features: `font-kit`, `wayland`, `x11` (Linux backends per the gpui.rs installation docs).
   - PlantUML rendering needs a local JRE + `plantuml.jar` (app-data dir); when absent, the pipeline degrades gracefully. Graphviz `dot` is optional — `!pragma layout smetana` is injected when missing.
