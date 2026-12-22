@@ -1,0 +1,55 @@
+# 🚀 Project Guidelines & Entrypoint (`agents.md`)
+
+> **Note for AI Agents**: This file is a **lightweight routing index and quick-reference guide**.
+> Do not bloat this file with detailed implementations or long descriptions.
+> For specific tasks, selectively read the relevant detailed guide files linked below.
+
+---
+
+## 📌 Project Overview
+- **Name**: `slate-md`
+- **Purpose**: Lightweight native Markdown editor with live preview and local Mermaid / PlantUML / LaTeX rendering — offline-first, no network, toolchain-free build.
+- **Tech Stack**: Rust (edition 2024, MSRV 1.85) · GPUI 0.3.0 + gpui-component 1.0.0 (pinned pair, issue #1) · pulldown-cmark 0.13 · syntect 5.3 (`regex-fancy`) · merman 0.13 + merman-export · latex-rust 3.0 · sha2 0.10 · PlantUML via local JVM daemon.
+
+---
+
+## 🎭 Persona & User Directives (Strict)
+> **High Priority**: Always adhere to these directives and persona across all tasks.
+
+- **Persona / Tone**: Meticulous senior Rust/GPUI engineer — concise, direct, design-faithful, issue-driven.
+- **User Directives**: none recorded from chat yet; the repo's binding conventions (issue-driven commits, design fidelity, offline-first, toolchain-free builds, pure-logic core) are documented in the guides.
+- **Strict Precautions**: no blind edits · no unverified claims (run `cargo check`/`cargo test`) · never break the gpui ↔ gpui-component pin · no C-toolchain deps · no remote rendering · no panics in UI paths (probe font families) · do not fabricate design-doc/decision references.
+
+*For full persona details, user preferences, and prohibited patterns, see [`docs/guidelines/persona-and-rules.md`](docs/guidelines/persona-and-rules.md).*
+
+---
+
+## 🛠️ Essential Command Cheat Sheet
+| Category | Command | Note |
+|---|---|---|
+| **Dev / Run** | `cargo run` | Launch the editor (GPUI window, 1280×800) |
+| **Build** | `cargo build` | Compile (`--release` for an optimized binary) |
+| **Test** | `cargo test` | Colocated unit tests (`tests.rs` siblings); the CI test command |
+| **Check** | `cargo check` | Fast compile gate (mirrors CI) |
+| **Lint / Format** | `cargo fmt` · `cargo clippy` | fmt = rustfmt defaults; clippy not yet in CI |
+| **Validation** | `cargo check && cargo test` | What CI runs on ubuntu + windows |
+
+---
+
+## 📚 Modular Guides (Read On-Demand)
+When working on specific tasks, read only the relevant guide file to preserve context:
+
+| Guide File | Focus Area | When to Read |
+|---|---|---|
+| [`docs/guidelines/architecture-and-files.md`](docs/guidelines/architecture-and-files.md) | System architecture, module map, key file paths, layering rules, external design refs | Before refactoring, adding modules, or locating files |
+| [`docs/guidelines/coding-standards.md`](docs/guidelines/coding-standards.md) | Style, type safety, error handling, dependency policy, validation commands | When writing/reviewing code or running checks |
+| [`docs/guidelines/persona-and-rules.md`](docs/guidelines/persona-and-rules.md) | User directives, persona, strict precautions, environment constraints | When checking tone/compliance or handling sensitive operations |
+| [`docs/guidelines/workflows.md`](docs/guidelines/workflows.md) | Issue → branch → PR flow, commit conventions, CI, releases, housekeeping | When preparing commits/PRs or reasoning about process |
+
+---
+
+## 🔄 Self-Healing & Immediate Update Protocol
+1. **Detect Drift**: if you discover new files, changed commands, refactored modules, or updated user instructions during your work:
+2. **Update Immediately**: edit the relevant modular guide in `docs/guidelines/` with targeted edits (`workspace__strReplace`); do not rewrite whole files unless asked.
+3. **Sync Entrypoint**: update this `agents.md` if the cheat sheet, directives summary, or module index changed. Keep it under 200 lines.
+4. **Tell the User**: one sentence about any guideline update made mid-task.
