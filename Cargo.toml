@@ -100,6 +100,17 @@ fontdb = "0.24"
 # 1, which gpui_platform_windows loads for the window icon). Build
 # dependency only — `build.rs` gates on `CARGO_CFG_TARGET_OS`, so
 # Linux and macOS builds never invoke a resource compiler.
+# Issue #79: `serde` derive for the Theme types. 1.0.230 is already in
+# Cargo.lock (pulled in by gpui/gpui-component), so declaring it directly
+# adds no new resolution.
+serde = { version = "1.0", features = ["derive"] }
+
+# Issue #79: TOML parsing for `<id>.slate-theme.toml` theme files. Pinned
+# to the 0.8 line already resolved in Cargo.lock (a cbindgen build dep),
+# so no new transitive crate versions enter the tree, and the toml_edit
+# stack is pure Rust — the toolchain-free rule holds.
+toml = "0.8"
+
 [build-dependencies]
 winresource = "0.1"
 

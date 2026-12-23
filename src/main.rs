@@ -26,6 +26,7 @@ mod recent;
 mod rendered;
 mod scroll_sync;
 mod surfaces;
+mod theme;
 mod view_mode;
 mod workspace;
 

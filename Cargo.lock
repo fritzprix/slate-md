@@ -6233,8 +6233,10 @@ dependencies = [
  "plantuml-core",
  "pulldown-cmark",
  "resvg",
+ "serde",
  "sha2 0.10.9",
  "syntect",
+ "toml 0.8.23",
  "two-face",
  "winresource",
 ]
