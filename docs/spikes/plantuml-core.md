@@ -2,7 +2,7 @@
 
 > **Issue**: #44 — evaluate `plantuml-core` (pure-Rust PlantUML renderer, MIT) as a
 > replacement / fallback for the local PlantUML JVM daemon used by `src/plantuml.rs`.
-> **Date**: 2026-12-23 · **Status**: evaluated — **conditional Go** (see §7)
+> **Date**: 2026-12-23 · **Status**: evaluated — **conditional Go** (see §9)
 > **Scope**: this is a docs-only spike. No dependency, source, or CI changes are made
 > here; adoption would be a follow-up implementation issue.
 
@@ -11,7 +11,10 @@
 ## 1. Question
 
 `src/plantuml.rs` renders PlantUML by spawning a local JVM daemon
-(`java -jar plantuml.jar -tpng …`) over a Unix socket, with graceful degradation
+(`java -jar <app-data>/plantuml.jar -pipe -tpng …`) that speaks over **stdio
+pipes** — each diagram is written to the daemon's stdin and stdout is read
+until the terminal `IEND` PNG chunk (`src/plantuml.rs:4`, `:23-25`) — with
+graceful degradation
 (`RenderConfig` → `Unavailable` → `DiagramView` hint) when no JVM is present
 (`src/plantuml.rs:1-31`, `:56`, `:73`, `:163`).
 
@@ -91,7 +94,7 @@ The daemon's security property (no remote includes) is preserved by the crate.
 ## 6. Rasterization (verified)
 
 slate-md already rasterizes Mermaid SVG→PNG with resvg 0.49 / usvg 0.49
-(`Cargo.lock:5617`, `:6903`; mermaid-export chain, `Cargo.toml:65`) and bundles
+(`Cargo.lock:5617`, `:6903`; merman-export chain, `Cargo.toml:65`) and bundles
 fonts for it. Verified that **every** SVG produced above rasterizes to PNG with
 the same pinned version:
 
@@ -101,8 +104,10 @@ let tree = resvg::usvg::Tree::from_str(&svg, &opts)?;
 resvg::render(&tree, Transform::default(), &mut pixmap.as_mut())?;
 ```
 
-So an adopted `plantuml-core` path plugs into the existing `SvgRaster`/cache
-pipeline with **no new rasterizer dependency**. Empty-SVG diagrams still "rasterize"
+So an adopted `plantuml-core` path plugs into the existing merman-export
+rasterization + bundled-fonts path (`src/surfaces.rs:132-134`, `:161`) and the
+`DiagramView::Image(Arc<[u8]>)` PNG-bytes contract (`src/plantuml.rs:103-105`)
+with **no new rasterizer dependency**. Empty-SVG diagrams still "rasterize"
 (a 6×6 PNG) — silent, hence the guard note below.
 
 ## 7. Costs
@@ -157,11 +162,17 @@ remains its real-world disadvantage regardless.
 
 ## 8. Integration sketch (if adopted)
 
-- Keep the `PlantumlEngine` trait (`src/plantuml.rs:163`); add a pure-Rust
-  `PlantumlCoreEngine` as the **default** renderer; retain the JVM engine as
+- `PlantumlEngine` (`src/plantuml.rs:163`) is a `pub struct` — the app-facing
+  pipeline owning the worker thread, the render cache, and the degradation
+  state. Add a backend seam inside it: a small trait (or enum dispatch) with
+  two implementations — the existing JVM pipe daemon, and a pure-Rust
+  `plantuml-core` backend as the **default**; the JVM backend stays the
   fallback for `Err(Unsupported)` and behind the existing degradation hints
   (`RenderConfig`/`Unavailable`/`DiagramView`, `:56`/`:73`/`:103`).
-- Source-keyed SHA-256 SVG cache and the resvg 0.49 raster path are reused as-is.
+- The render cache stores **PNG bytes** keyed by source SHA-256
+  (`src/plantuml.rs:5-6`, `:173`) — rasterize plantuml-core's SVG to PNG
+  (resvg 0.49) before caching, so the `DiagramView::Image` contract and the
+  cache are reused unchanged.
 - **Empty-render guard**: degraded diagrams return `Ok(empty SVG)` without the
   graphviz feature (§4) — always ship the default feature, and/or treat
   0-element SVGs as failures that fall through to the JVM engine.
