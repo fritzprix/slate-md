@@ -507,10 +507,21 @@ mod tests {
     /// Drive the engine until every collected surface settles (Image
     /// or Failed — never Pending), with a generous deadline. Issue
     /// #65: the worker's first Mermaid font context runs a bounded
-    /// system-font scan that measures seconds on a cold cache, so the
-    /// deadline covers it with room for slower CI machines.
+    /// system-font scan that measures ~6.5 s on Linux but ~35–40 s on
+    /// the Windows CI runner (larger font roots, slower per-file
+    /// metadata reads). Tests that start while the scan runs block on
+    /// the shared `OnceLock`, so the deadline must cover the slowest
+    /// platform with headroom — PR #75's first Windows CI run failed
+    /// three tests at the previous uniform 30 s bound. The bound only
+    /// caps the wait: tests unblock as soon as the scan finishes, so
+    /// the larger Windows figure costs nothing on fast machines.
+    #[cfg(windows)]
+    const SETTLE_ITERATIONS: u32 = 18_000; // 180 s
+    #[cfg(not(windows))]
+    const SETTLE_ITERATIONS: u32 = 3_000; // 30 s
+
     fn settle(engine: &mut SurfaceEngine, blocks: &[Block]) -> Surfaces {
-        for _ in 0..3000 {
+        for _ in 0..SETTLE_ITERATIONS {
             engine.ensure_requests(blocks);
             engine.poll();
             let snap = engine.snapshot();
