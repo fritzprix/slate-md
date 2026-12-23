@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use crate::link_routing;
 use crate::markdown::{Align, Block, Inline, ListItem};
 use crate::plantuml::{DiagramView, is_plantuml};
 use crate::surfaces::{RenderView, SurfaceKind, is_mermaid};
@@ -57,7 +58,23 @@ pub(crate) fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement 
         (3, true) => (16.0, 10.0, 4.0),
         (_, true) => (14.0, 8.0, 4.0),
     };
+    // Issue #64: render the heading as a scroll target for `#fragment`
+    // links — a stable, deduplicated anchor id derived from its text,
+    // plus a `ScrollAnchor` bound to the mode's tracked handle and
+    // registered in the store so a link click can scroll here.
+    let anchor_id = ctx
+        .store
+        .ids
+        .borrow_mut()
+        .assign(&link_routing::inline_text(children));
+    let anchor = ScrollAnchor::for_handle(ctx.store.handle.clone());
+    ctx.store
+        .anchors
+        .borrow_mut()
+        .insert(anchor_id.clone(), anchor.clone());
     div()
+        .id(anchor_id)
+        .anchor_scroll(Some(anchor))
         .mt(px(mt))
         .mb(px(mb))
         .text_size(px(size))
@@ -219,6 +236,8 @@ pub(crate) fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,
         tight: false,
+        on_link: ctx.on_link.clone(),
+        store: ctx.store,
     };
     // Issue #59: `min_w_0` lifts the content column's automatic
     // min-content minimum so long blockquote lines wrap inside the
@@ -267,6 +286,8 @@ pub(crate) fn list_element(list: &Block, ctx: &Ctx) -> AnyElement {
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,
         tight: true,
+        on_link: ctx.on_link.clone(),
+        store: ctx.store,
     };
     let mut column = div().flex().flex_col();
     for (index, item) in items.iter().enumerate() {

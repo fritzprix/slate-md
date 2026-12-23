@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use gpui::{
     div, px, rgb, AnyElement, Entity,
     InteractiveElement, IntoElement, ParentElement, Styled, Window,
@@ -12,6 +13,20 @@ use super::*;
 pub(crate) const EDITOR_LANGUAGE: &str = "markdown";
 
 impl SlateApp {
+    /// Issue #64: the per-frame link dispatcher handed to the render
+    /// layer — upgrades the weak `SlateApp` handle inside the click
+    /// closure (the same pattern the block rows' `on_click` uses) and
+    /// routes the destination through [`Self::route_link_click`].
+    pub(crate) fn link_dispatch(&self) -> markdown_render::LinkDispatcher {
+        let weak = self.entity.downgrade();
+        Arc::new(move |dest: String, window: &mut Window, app_cx: &mut App| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let _ = app.update(app_cx, |this, cx| this.route_link_click(dest, window, cx));
+        })
+    }
+
     /// The right half of the 1:1 Split Edit split (design doc §5.3):
     /// the live rendered preview (issue #2) hosted in the scroll-synced
     /// surface from issue #8. The buffer is parsed through
@@ -49,7 +64,20 @@ impl SlateApp {
         }
         let surf = self.surfaces.snapshot();
         let weak = self.entity.downgrade();
-        let column = markdown_render::column(&blocks, &palette, &diagrams, &surf, cx);
+        // Issue #64: per-frame link dispatch and heading anchors for
+        // the split preview; the store wraps `preview_scroll`, the
+        // handle this pane tracks below.
+        let on_link = self.link_dispatch();
+        self.split_store.reset_frame();
+        let column = markdown_render::column(
+            &blocks,
+            &palette,
+            &diagrams,
+            &surf,
+            &on_link,
+            &self.split_store,
+            cx,
+        );
         div()
             .id("preview-pane")
             .flex_1()
@@ -105,29 +133,46 @@ impl SlateApp {
             cx.notify();
         }
         let surf = self.surfaces.snapshot();
+        // Issue #64: one dispatcher and one per-frame anchor reset for
+        // every row of this pane; the store wraps the handle `#md-preview`
+        // tracks below.
+        let on_link = self.link_dispatch();
+        self.rendered_store.reset_frame();
         if blocks.is_empty() {
-            return markdown_render::preview(&blocks, &palette, &diagrams, &surf, cx)
-                .into_any_element();
+            return markdown_render::preview(
+                &blocks,
+                &palette,
+                &diagrams,
+                &surf,
+                &on_link,
+                &self.rendered_store,
+                cx,
+            )
+            .into_any_element();
         }
         markdown_render::begin_render();
         let entity = self.entity.clone();
         let mut column = markdown_render::measure_column(&palette, cx);
         for (i, block) in blocks.iter().enumerate() {
-            column = column
-                .child(self.rendered_block_row(
-                    i,
-                    block,
-                    &palette,
-                    &entity,
-                    &diagrams,
-                    &surf,
-                    cx,
-                ));
+            column = column.child(self.rendered_block_row(
+                i,
+                block,
+                &palette,
+                &entity,
+                &diagrams,
+                &surf,
+                &on_link,
+                &self.rendered_store,
+                cx,
+            ));
         }
         div()
             .id("md-preview")
             .size_full()
             .overflow_y_scroll()
+            // Issue #64: track the pane so heading `ScrollAnchor`s
+            // registered in `rendered_store` can scroll it.
+            .track_scroll(&self.rendered_store.handle)
             .bg(rgb(palette.bg))
             .px_4()
             .py(px(PREVIEW_PADDING_Y))
@@ -256,6 +301,8 @@ impl SlateApp {
         entity: &Entity<Self>,
         diagrams: &plantuml::Diagrams,
         surfaces: &surfaces::Surfaces,
+        on_link: &markdown_render::LinkDispatcher,
+        store: &markdown_render::AnchorStore,
         cx: &App,
     ) -> AnyElement {
         if self.editing_block == Some(i) {
@@ -321,6 +368,8 @@ impl SlateApp {
                         palette,
                         diagrams,
                         surfaces,
+                        on_link,
+                        store,
                         cx,
                     )),
             )

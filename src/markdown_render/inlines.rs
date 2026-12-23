@@ -1,8 +1,13 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::markdown::Inline;
 use crate::surfaces::{RenderView, SurfaceKind};
 
 use super::*;
+
+/// Per-render sequence for unique link element ids (issue #64), reset
+/// by `begin_render` alongside the code-block ids.
+pub(crate) static LINK_ID_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// One highlighted run of a code block. `text` is verbatim source —
 /// the runs concatenate back to the block's text, with line breaks as
@@ -107,10 +112,26 @@ pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
         Inline::Strikethrough(children) => {
             inline_container(children, ctx).line_through().into_any_element()
         }
-        Inline::Link { children, .. } => {
+        Inline::Link { dest, children } => {
+            // Issue #64: links are click targets — a unique per-frame
+            // element id, a pointer cursor, and an `on_click` that
+            // dispatches the resolved destination through the app layer
+            // (open_url / anchor scroll / local file open) and stops
+            // propagation, so the Full Rendered block row — which has
+            // its own `on_click` for inline editing / diagram zoom —
+            // does not react to a link click.
+            let id = format!("link-{}", LINK_ID_SEQ.fetch_add(1, Ordering::Relaxed));
+            let target = dest.clone();
+            let on_link = ctx.on_link.clone();
             inline_container(children, ctx)
+                .id(id)
                 .text_color(rgb(ctx.pal.accent))
                 .underline()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    on_link(target.clone(), window, cx);
+                    cx.stop_propagation();
+                })
                 .into_any_element()
         }
         Inline::Image { alt, .. } => {

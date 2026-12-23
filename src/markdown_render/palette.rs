@@ -139,6 +139,14 @@ pub(crate) struct Ctx<'a> {
     pub(crate) surfaces: &'a Surfaces,
     /// `true` inside list items: tighter block spacing.
     pub(crate) tight: bool,
+    /// Issue #64: link-click dispatcher — the link element's `on_click`
+    /// routes the resolved destination through it (open_url / anchor
+    /// scroll / local file open) and stops propagation so the Full
+    /// Rendered block row does not start inline editing.
+    pub(crate) on_link: LinkDispatcher,
+    /// Issue #64: the active preview mode's heading anchor store —
+    /// headings register their `ScrollAnchor` here each frame.
+    pub(crate) store: &'a AnchorStore,
 }
 
 // ----- entry points -----
