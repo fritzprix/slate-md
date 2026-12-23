@@ -254,17 +254,21 @@ jobs:
           # built binary automatically — no hand-maintained dependency list.
           cargo install cargo-deb --version 3.8.0 --locked --quiet
           # The .deb version is derived from the tag so release assets stay
-          # tag-consistent. cargo-deb reads the version through cargo, which
-          # requires valid semver, so a `~` dpkg mapping is not possible here;
-          # well-formed tags (vX.Y.Z[-pre]) are valid semver *and* valid dpkg
-          # versions (a prerelease `-` is the dpkg revision separator).
+          # tag-consistent. --deb-version overrides the manifest version
+          # directly (including the revision), so the string does not have to
+          # be valid cargo semver — only a valid dpkg version. Well-formed tags
+          # (vX.Y.Z[-pre]) pass through unchanged: a prerelease `-` is the dpkg
+          # revision separator (dpkg accepts e.g. 0.0.0-dryrun.1 as-is).
           # Non-tag refs (workflow_dispatch branches) fall back to 0.0.0.
           debversion="${GITHUB_REF_NAME#v}"
           if [[ ! "$debversion" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
             debversion="0.0.0"
           fi
-          sed -i "s/^version = \"[^\"]*\"/version = \"${debversion}\"/" Cargo.toml
-          cargo deb --target x86_64-unknown-linux-gnu
+          # --no-build packages the binary produced by the --locked release
+          # build above instead of rebuilding, so no unlocked cargo
+          # re-resolution happens here — the --locked release-build invariant
+          # (see "Build (release)") is preserved.
+          cargo deb --no-build --target x86_64-unknown-linux-gnu --deb-version "${debversion}"
           debfile="$(find target -name 'slate-md_*.deb' -print -quit)"
           if [ -z "$debfile" ]; then echo "error: .deb not produced" >&2; exit 1; fi
           cp "$debfile" dist/
