@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280x800 (slate-md dev app). Round 2 install-flow Option B. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Install flow — Option B</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#d1d5db; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:#f6f7f9; color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .wrap { width:1280px; max-width:100%; margin:16px auto; display:flex; gap:16px; }
+  .fm { flex:1.2; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .fm .pathbar { background:#f3f4f6; border-bottom:1px solid var(--line); padding:8px 12px; font-size:12px; color:var(--muted); }
+  .fm .rows { padding:10px 12px; font-size:13px; }
+  .frow { display:flex; gap:8px; padding:6px 8px; border-radius:6px; align-items:center; }
+  .frow.sel { background:#e8f0fe; }
+  .frow .sub { color:var(--muted); font-size:11px; margin-left:auto; }
+  .app { flex:1; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; position:relative; min-height:420px; }
+  .topbar { height:34px; background:#f3f4f6; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 10px; font-size:11px; gap:8px; }
+  .toast { position:absolute; bottom:12px; left:12px; right:12px; background:#111827; color:#fff; border-radius:8px; padding:8px 12px; font-size:12px; display:flex; gap:8px; align-items:center; }
+  .toast .ok { color:#34d399; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; } .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option B — Themes-folder drop-in + rescan</strong><span class="tradeoff">Tradeoff: zero-click sharing like VS Code extensions; no in-app guidance, errors surface only in a log.</span></div>
+  <div class="wrap">
+    <div class="fm">
+      <div class="pathbar">📁 ~/.local/share/slate-md/themes/</div>
+      <div class="rows">
+        <div class="frow">📁 nord <span class="sub">nord.slate-theme.toml · fonts/</span></div>
+        <div class="frow sel">📁 my-brand <span class="sub">my-brand.slate-theme.toml</span></div>
+        <div class="frow">📄 stray-notes.txt <span class="sub">ignored</span></div>
+      </div>
+    </div>
+    <div class="app">
+      <div class="topbar"><span>README.md ●</span><span>Split Edit</span></div>
+      <div style="padding:16px;font-size:12px;color:var(--muted)">editor + preview keep running…</div>
+      <div class="toast"><span class="ok">✓</span> themes folder rescanned — 1 user theme added (my-brand)</div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul>
+      <li>Drop a bundle folder into `themes/`; the app rescans on startup and when the picker opens; a toast reports what changed.</li>
+      <li>Sharing = "copy this folder", identical mental model to editor extension dirs.</li>
+      <li>Cost: bad bundles fail silently-ish (toast/log only); no field-level report unless the user opens the picker.</li>
+    </ul>
+  </div>
+</body>
+</html>

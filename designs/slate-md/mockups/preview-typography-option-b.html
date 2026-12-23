@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Preview typography Option B</title>
+<style>
+  body{margin:0;font-family:-apple-system,"Segoe UI",sans-serif;background:#f6f7f9;color:#1a1a1a}
+  .banner{background:#111827;color:#fff;padding:10px 16px;font-size:14px;display:flex;justify-content:space-between;gap:16px}
+  .banner .tradeoff{color:#9ca3af}
+  .frame{width:1280px;max-width:100%;margin:12px auto;background:#fff;border:1px solid #d1d5db;border-radius:8px;overflow:hidden}
+  .modebar{height:46px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:center;gap:6px;background:#fafafa}
+  .seg{display:flex;gap:6px}
+  .seg div{padding:6px 12px;font-size:13px;color:#374151;border:1px solid #d1d5db;border-radius:6px;background:#fff;display:flex;gap:8px;align-items:center}
+  .seg div.on{background:#2563eb;color:#fff;border-color:#2563eb}
+  .seg kbd{font-family:ui-monospace,monospace;font-size:11px;border:1px solid #d1d5db;border-radius:4px;padding:0 4px;color:#6b7280;background:#f9fafb}
+  .seg div.on kbd{border-color:#93c5fd;color:#dbeafe;background:#1d4ed8}
+  .body{display:flex;height:620px}
+  .explorer{width:20%;border-right:1px solid #e5e7eb;background:#fafafa;padding:10px 8px;font-size:13px;color:#374151}
+  .row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px}
+  .row.open{font-weight:600;background:#dbeafe}
+  .dirty{margin-left:auto;width:7px;height:7px;border-radius:50%;background:#f59e0b}
+  .doc{flex:1;display:flex;flex-direction:column}
+  .docbar{height:36px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;gap:8px;padding:0 12px;font-size:13px;color:#374151}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}
+  .rendered{flex:1;padding:28px 0;overflow:hidden}
+  .col{width:96ch;margin:0 auto;font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif;color:#111827;line-height:1.6;font-size:14.5px}
+  .col h1{font-size:24px;margin:0 0 10px;line-height:1.3}
+  .col h2{font-size:18px;margin:22px 0 8px;line-height:1.3}
+  .col p{margin:0 0 12px}
+  .col ul{margin:0 0 12px;padding-left:22px}
+  .col li{margin:3px 0}
+  .col code{font-family:ui-monospace,monospace;font-size:12.5px;background:#eef2ff;border-radius:4px;padding:1px 5px;color:#3730a3}
+  .col pre{background:#0f172a;border-radius:6px;padding:12px 14px;font-size:12.5px;line-height:1.55;color:#e2e8f0;overflow:hidden}
+  .col pre .k{color:#7dd3fc}.col pre .s{color:#a5b4fc}
+  .notes{width:1280px;max-width:100%;margin:0 auto 24px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;font-size:13px}
+  .notes ul{margin:6px 0 0 18px}.notes li{margin:4px 0}
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option B — Sans-serif, wide measure (96ch), dense rhythm</strong><span class="tradeoff">Feels like a modern dev tool; long lines tire readers on big documents</span></div>
+  <div class="frame">
+    <div class="modebar"><div class="seg"><div>Split Edit <kbd>⌘1</kbd></div><div>Raw Markdown <kbd>⌘2</kbd></div><div class="on">Full Rendered <kbd>⌘3</kbd></div></div></div>
+    <div class="body">
+      <div class="explorer">
+        <div class="row">▾ 📁 notes</div>
+        <div class="row" style="padding-left:22px">📄 readme.md</div>
+        <div class="row open" style="padding-left:22px">📄 roadmap.md<span class="dirty"></span></div>
+        <div class="row" style="padding-left:22px">📄 meeting-notes.md</div>
+      </div>
+      <div class="doc">
+        <div class="docbar">roadmap.md <span class="dot"></span></div>
+        <div class="rendered"><div class="col">
+          <h1>Roadmap</h1>
+          <p>Q1 goals and milestones for the editor. This paragraph simulates rendered body copy at a wide measure with tighter leading so the scannable density can be judged.</p>
+          <h2>Milestones</h2>
+          <ul>
+            <li>Ship preview pane with GFM tables and task lists</li>
+            <li>Block-level inline editing in Full Rendered mode</li>
+            <li>Offline math and diagram rendering</li>
+          </ul>
+          <p>Example of inline <code>code spans</code> and a fenced block below.</p>
+          <pre><span class="k">- [x]</span> <span class="s">cargo check passes</span>
+<span class="k">- [x]</span> <span class="s">cargo test passes</span></pre>
+        </div></div>
+      </div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul><li>Sans body at 96ch with compact spacing — dense, tool-like, good for skimming notes and code</li>
+    <li>Dark code blocks with syntax color match a developer audience; measure hurts very long prose</li></ul>
+  </div>
+</body>
+</html>

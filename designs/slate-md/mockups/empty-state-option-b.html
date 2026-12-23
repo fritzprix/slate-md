@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Empty state Option B</title>
+<style>
+  body{margin:0;font-family:-apple-system,"Segoe UI",sans-serif;background:#f6f7f9;color:#1a1a1a}
+  .banner{background:#111827;color:#fff;padding:10px 16px;font-size:14px;display:flex;justify-content:space-between;gap:16px}
+  .banner .tradeoff{color:#9ca3af}
+  .frame{width:1280px;max-width:100%;margin:12px auto;background:#fff;border:1px solid #d1d5db;border-radius:8px;overflow:hidden}
+  .modebar{height:46px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:center;gap:6px;background:#fafafa}
+  .seg{display:flex;gap:6px}
+  .seg div{padding:6px 12px;font-size:13px;color:#374151;border:1px solid #d1d5db;border-radius:6px;background:#fff;display:flex;gap:8px;align-items:center}
+  .seg div.on{background:#2563eb;color:#fff;border-color:#2563eb}
+  .seg kbd{font-family:ui-monospace,monospace;font-size:11px;border:1px solid #d1d5db;border-radius:4px;padding:0 4px;color:#6b7280;background:#f9fafb}
+  .seg div.on kbd{border-color:#93c5fd;color:#dbeafe;background:#1d4ed8}
+  .body{display:flex;height:520px}
+  .explorer{width:20%;border-right:1px solid #e5e7eb;background:#fafafa;padding:12px 10px;font-size:12.5px;color:#6b7280;line-height:1.6}
+  .explorer .link{color:#2563eb;text-decoration:underline;cursor:default}
+  .doc{flex:1;display:flex;flex-direction:column}
+  .docbar{height:36px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;padding:0 12px;font-size:13px;color:#9ca3af}
+  .docbody{flex:1;padding:24px 32px;font-size:13px;color:#9ca3af;line-height:1.7}
+  .docbody kbd{font-family:ui-monospace,monospace;font-size:11px;border:1px solid #e5e7eb;border-radius:4px;padding:0 5px;background:#f9fafb;color:#6b7280}
+  .notes{width:1280px;max-width:100%;margin:0 auto 24px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;font-size:13px}
+  .notes ul{margin:6px 0 0 18px}.notes li{margin:4px 0}
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option B — Quiet empty states: plain muted text, link-style actions</strong><span class="tradeoff">Calmest blank canvas; first-run users get less guidance</span></div>
+  <div class="frame">
+    <div class="modebar"><div class="seg"><div class="on">Split Edit <kbd>⌘1</kbd></div><div>Raw Markdown <kbd>⌘2</kbd></div><div>Full Rendered <kbd>⌘3</kbd></div></div></div>
+    <div class="body">
+      <div class="explorer">
+        No folder open.<br>
+        <span class="link">Open Folder…</span>
+      </div>
+      <div class="doc">
+        <div class="docbar">— no document —</div>
+        <div class="docbody">
+          Open a Markdown file from the explorer, or press <kbd>⌘N</kbd> to create one.<br>
+          View modes (Split / Raw / Rendered) become active with a document.
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul><li>Muted one-line hints and a link-style action keep the blank state visually silent</li>
+    <li>Relies on users noticing the text; no buttons or illustration to point at the next step</li></ul>
+  </div>
+</body>
+</html>

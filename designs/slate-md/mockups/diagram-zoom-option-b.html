@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Diagram zoom Option B</title>
+<style>
+  body{margin:0;font-family:-apple-system,"Segoe UI",sans-serif;background:#f6f7f9;color:#1a1a1a}
+  .banner{background:#111827;color:#fff;padding:10px 16px;font-size:14px;display:flex;justify-content:space-between;gap:16px}
+  .banner .tradeoff{color:#9ca3af}
+  .frame{width:1280px;max-width:100%;margin:12px auto;background:#fff;border:1px solid #d1d5db;border-radius:8px;overflow:hidden}
+  .modebar{height:46px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:center;gap:6px;background:#fafafa}
+  .seg{display:flex;gap:6px}
+  .seg div{padding:6px 12px;font-size:13px;color:#374151;border:1px solid #d1d5db;border-radius:6px;background:#fff;display:flex;gap:8px;align-items:center}
+  .seg div.on{background:#2563eb;color:#fff;border-color:#2563eb}
+  .seg kbd{font-family:ui-monospace,monospace;font-size:11px;border:1px solid #d1d5db;border-radius:4px;padding:0 4px;color:#6b7280;background:#f9fafb}
+  .seg div.on kbd{border-color:#93c5fd;color:#dbeafe;background:#1d4ed8}
+  .body{display:flex;height:620px}
+  .explorer{width:20%;border-right:1px solid #e5e7eb;background:#fafafa;padding:10px 8px;font-size:13px;color:#374151}
+  .row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px}
+  .row.open{font-weight:600;background:#dbeafe}
+  .dirty{margin-left:auto;width:7px;height:7px;border-radius:50%;background:#f59e0b}
+  .doc{flex:1;display:flex;flex-direction:column}
+  .docbar{height:36px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;gap:8px;padding:0 12px;font-size:13px;color:#374151}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}
+  .split{flex:1;display:flex}
+  .left{flex:1;padding:20px 28px;font-size:13.5px;line-height:1.55;color:#111827;overflow:hidden}
+  .left h1{font-size:20px;margin:0 0 8px}
+  .diagram{margin:10px 0;padding:12px;border:1px solid #e5e7eb;border-radius:8px;background:#fcfcfd;display:flex;align-items:center;justify-content:center}
+  .node{background:#eff6ff;border:1.5px solid #2563eb;color:#1e40af;border-radius:6px;padding:6px 10px;font-size:11.5px}
+  .arr{color:#6b7280;font-size:14px;margin:0 6px}
+  .right{width:46%;border-left:1px solid #e5e7eb;display:flex;flex-direction:column;background:#fff}
+  .rbar{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #e5e7eb;background:#f9fafb;font-size:12.5px;color:#374151}
+  .rbar .z{border:1px solid #d1d5db;border-radius:4px;padding:1px 8px;background:#fff}
+  .rbar .x{margin-left:auto;border:1px solid #d1d5db;border-radius:4px;padding:1px 8px;background:#fff}
+  .rbody{flex:1;display:flex;align-items:center;justify-content:center}
+  .notes{width:1280px;max-width:100%;margin:0 auto 24px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;font-size:13px}
+  .notes ul{margin:6px 0 0 18px}.notes li{margin:4px 0}
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option B — Side panel viewer (document stays visible)</strong><span class="tradeoff">Context preserved for compare-and-edit; shrinks both panes</span></div>
+  <div class="frame">
+    <div class="modebar"><div class="seg"><div>Split Edit <kbd>⌘1</kbd></div><div>Raw Markdown <kbd>⌘2</kbd></div><div class="on">Full Rendered <kbd>⌘3</kbd></div></div></div>
+    <div class="body">
+      <div class="explorer">
+        <div class="row">▾ 📁 notes</div>
+        <div class="row open" style="padding-left:22px">📄 roadmap.md<span class="dirty"></span></div>
+      </div>
+      <div class="doc">
+        <div class="docbar">roadmap.md <span class="dot"></span></div>
+        <div class="split">
+          <div class="left">
+            <h1>Roadmap</h1>
+            <p>Pipeline overview diagram (mermaid block rendered offline):</p>
+            <div class="diagram">
+              <span class="node">Source</span><span class="arr">→</span>
+              <span class="node">Parser</span><span class="arr">→</span>
+              <span class="node">Renderer</span><span class="arr">→</span>
+              <span class="node">Preview</span>
+            </div>
+            <p>Surrounding prose stays readable while the diagram is inspected enlarged on the right.</p>
+          </div>
+          <div class="right">
+            <div class="rbar"><span>mermaid — pipeline (zoomed)</span><span class="z">−</span><span>150%</span><span class="z">+</span><span class="x">✕</span></div>
+            <div class="rbody">
+              <div class="diagram" style="border:none;flex-direction:column;gap:10px">
+                <span class="node">Source</span><span class="arr">↓</span>
+                <span class="node">Parser</span><span class="arr">↓</span>
+                <span class="node">Renderer</span><span class="arr">↓</span>
+                <span class="node">Preview</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul><li>Zoomed viewer docks beside the document — compare diagram against prose without re-orientation</li>
+    <li>Both panes get narrower; complex diagrams may still need scrolling inside the panel</li></ul>
+  </div>
+</body>
+</html>

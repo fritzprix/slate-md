@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280x800 (slate-md dev app). Settings-view shape Option A. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Settings view — Option A</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#d1d5db; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:#f6f7f9; color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; display:flex; min-height:600px; }
+  .nav { width:200px; border-right:1px solid var(--line); background:#fafafa; padding:14px 10px; font-size:13px; }
+  .nav .item { padding:7px 10px; border-radius:6px; color:var(--muted); margin-bottom:2px; }
+  .nav .item.on { background:#e8f0fe; color:var(--accent); font-weight:600; }
+  .nav h4 { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; margin:0 0 8px 10px; }
+  .content { flex:1; padding:24px 32px; }
+  .content h2 { font-size:18px; margin-bottom:4px; } .content .sub { font-size:12px; color:var(--muted); margin-bottom:18px; }
+  .section { margin-bottom:22px; } .section h3 { font-size:13px; margin-bottom:10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  .cards { display:flex; gap:14px; flex-wrap:wrap; }
+  .card { width:250px; border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12px; }
+  .card.sel { border:2px solid var(--accent); }
+  .thumbs { display:flex; gap:8px; margin:8px 0; }
+  .thumb { flex:1; height:60px; border-radius:5px; border:1px solid var(--line); }
+  .thumb.light { background:#fff; } .thumb.dark { background:#1a1c22; }
+  .seg { float:right; font-size:10px; border:1px solid var(--line); border-radius:5px; overflow:hidden; }
+  .seg span { padding:2px 8px; } .seg .on { background:var(--accent); color:#fff; }
+  .row { display:flex; align-items:center; gap:10px; font-size:12px; padding:6px 0; }
+  .row .lbl { width:150px; color:var(--muted); }
+  .toggle { width:34px; height:18px; border-radius:9px; background:var(--accent); position:relative; }
+  .toggle::after { content:""; position:absolute; right:2px; top:2px; width:14px; height:14px; border-radius:50%; background:#fff; }
+  .toggle.off { background:#d1d5db; } .toggle.off::after { right:auto; left:2px; }
+  .tools { display:flex; gap:8px; }
+  .btn { border:1px solid var(--line); border-radius:6px; padding:5px 12px; font-size:12px; background:#fff; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .path { font-size:11px; color:var(--muted); }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; } .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option A — Dedicated settings view (full page, section nav)</strong><span class="tradeoff">Tradeoff: most room for every setting incl. theme management; replaces the editor view while open.</span></div>
+  <div class="frame">
+    <div class="nav">
+      <h4>Settings</h4>
+      <div class="item">General</div>
+      <div class="item on">Appearance</div>
+      <div class="item">Editor</div>
+      <div class="item">Diagrams</div>
+      <div class="item">About</div>
+    </div>
+    <div class="content">
+      <h2>Appearance</h2>
+      <div class="sub">Theme, dark mode, and typography of the whole app.</div>
+      <div class="section">
+        <h3>Theme</h3>
+        <div class="cards">
+          <div class="card sel">Nord <span class="seg"><span class="on">Light</span><span>Dark</span></span>
+            <div class="thumbs"><span class="thumb light"></span><span class="thumb dark"></span></div>
+            active — user theme
+          </div>
+          <div class="card">Slate <span style="font-size:10px;color:var(--muted)">built-in</span>
+            <div class="thumbs"><span class="thumb light"></span><span class="thumb dark"></span></div>
+            built-in pair
+          </div>
+          <div class="card">Solarized <span style="font-size:10px;color:var(--muted)">built-in</span>
+            <div class="thumbs"><span class="thumb light"></span><span class="thumb dark"></span></div>
+            built-in pair
+          </div>
+        </div>
+        <div class="tools" style="margin-top:12px"><span class="btn primary">Import theme…</span><span class="btn">Export active…</span><span class="btn">Open themes folder</span></div>
+        <div class="path" style="margin-top:8px">~/.local/share/slate-md/themes/ · 2 user themes · last scan: 19:42</div>
+      </div>
+      <div class="section">
+        <h3>Dark mode</h3>
+        <div class="row"><span class="lbl">Follow OS dark mode</span><span class="toggle"></span></div>
+        <div class="row"><span class="lbl">Variant override</span><span style="font-size:11px;color:var(--muted)">Light ▾ (only when OS follow off)</span></div>
+      </div>
+      <div class="section">
+        <h3>Typography</h3>
+        <div class="row"><span class="lbl">Body size</span><span style="font-size:11px">16px (theme default)</span></div>
+        <div class="row"><span class="lbl">Font probe status</span><span class="toggle off"></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul>
+      <li>One dedicated settings surface with section nav; Appearance holds theme cards (pair thumbnails + variant segment), import/export, themes-folder status.</li>
+      <li>Natural home for future settings (editor, diagrams) without crowding the editor UI.</li>
+      <li>Cost: opening it covers the editor; theme switching is a 2–3 click path inside settings.</li>
+    </ul>
+  </div>
+</body>
+</html>

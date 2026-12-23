@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280x800 (slate-md dev app). Settings-view shape Option C. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Settings view — Option C</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#d1d5db; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:#f6f7f9; color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; position:relative; min-height:600px; }
+  .topbar { height:34px; background:#f3f4f6; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 10px; font-size:11px; gap:8px; }
+  .dim { position:absolute; inset:34px 0 26px 0; background:rgba(17,24,39,.30); }
+  .modal { position:absolute; left:50%; top:70px; transform:translateX(-50%); width:760px; background:#fff; border:1px solid var(--line); border-radius:10px; box-shadow:0 12px 32px rgba(0,0,0,.25); padding:18px 22px; z-index:5; }
+  .modal h2 { font-size:16px; margin-bottom:2px; } .modal .sub { font-size:11px; color:var(--muted); margin-bottom:14px; }
+  .cols { display:flex; gap:18px; }
+  .col { flex:1; }
+  .col h3 { font-size:12px; margin-bottom:8px; border-bottom:1px solid var(--line); padding-bottom:5px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:8px; font-size:11px; margin-bottom:8px; }
+  .card.sel { border:2px solid var(--accent); }
+  .thumbs { display:flex; gap:6px; margin:6px 0; }
+  .thumb { flex:1; height:40px; border-radius:4px; border:1px solid var(--line); }
+  .thumb.light { background:#fff; } .thumb.dark { background:#1a1c22; }
+  .tools { display:flex; gap:6px; flex-wrap:wrap; }
+  .btn { border:1px solid var(--line); border-radius:6px; padding:4px 10px; font-size:11px; background:#fff; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .path { font-size:10px; color:var(--muted); margin-top:6px; }
+  .statusbar { position:absolute; bottom:0; left:0; right:0; height:26px; background:#f3f4f6; border-top:1px solid var(--line); display:flex; align-items:center; padding:0 10px; gap:14px; font-size:11px; color:var(--muted); z-index:6; }
+  .chip { background:#fff; border:1px solid var(--line); border-radius:5px; padding:2px 8px; color:var(--fg); }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; } .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option C — Settings modal + always-on status-bar theme chip</strong><span class="tradeoff">Tradeoff: management and quick switching coexist; two entry points to keep in sync.</span></div>
+  <div class="frame">
+    <div class="topbar"><span>README.md ●</span><span>Split Edit</span><span>Raw</span><span>Full</span><span style="margin-left:auto">⚙ Settings</span></div>
+    <div class="dim"></div>
+    <div class="modal">
+      <h2>Settings — Appearance</h2>
+      <div class="sub">Theme management lives here; the status-bar chip stays for quick switching.</div>
+      <div class="cols">
+        <div class="col">
+          <h3>Themes</h3>
+          <div class="card sel">Nord <div class="thumbs"><span class="thumb light"></span><span class="thumb dark"></span></div>active · user</div>
+          <div class="card">Slate <div class="thumbs"><span class="thumb light"></span><span class="thumb dark"></span></div>built-in</div>
+        </div>
+        <div class="col">
+          <h3>Manage</h3>
+          <div class="tools"><span class="btn primary">Import…</span><span class="btn">Export active…</span><span class="btn">Open themes folder</span></div>
+          <div class="path">~/.local/share/slate-md/themes/ · 2 user themes</div>
+          <h3 style="margin-top:12px">Dark mode</h3>
+          <div style="font-size:11px;color:var(--muted)">Follow OS: on · variant: auto</div>
+        </div>
+      </div>
+    </div>
+    <div class="statusbar"><span>README.md</span><span>UTF-8</span><span>Ln 12</span><span class="chip">🎨 Nord ▾</span></div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul>
+      <li>Settings modal for full management (cards, import/export, folder, dark mode); status-bar chip remains for 1-click switching while editing.</li>
+      <li>Quick switch never requires leaving the editor; management never crowds the editor chrome.</li>
+      <li>Cost: two surfaces must show consistent active-theme state; slightly more implementation.</li>
+    </ul>
+  </div>
+</body>
+</html>

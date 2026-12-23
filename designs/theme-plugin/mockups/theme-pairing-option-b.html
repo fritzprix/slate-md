@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280x800 (slate-md dev app). Option B mockup. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Theme pairing — Option B</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#d1d5db; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:#f6f7f9; color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; padding:24px; }
+  h2 { font-size:16px; margin-bottom:4px; } .sub { font-size:12px; color:var(--muted); margin-bottom:16px; }
+  .list { display:flex; flex-direction:column; gap:8px; max-width:720px; }
+  .row { display:flex; align-items:center; gap:12px; border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:13px; }
+  .row.sel { border:2px solid var(--accent); }
+  .sw { width:56px; height:32px; border-radius:5px; border:1px solid var(--line); flex:none; }
+  .tag { font-size:10px; border:1px solid var(--line); border-radius:4px; padding:1px 6px; color:var(--muted); }
+  .tag.dark { background:#1a1c22; color:#e5e7eb; border-color:#1a1c22; }
+  .auto { font-size:11px; color:var(--muted); margin-left:auto; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; } .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option B — Flat variants, dark flag per theme</strong><span class="tradeoff">Tradeoff: single-variant themes are trivial to author, but related light/dark pairs can drift apart.</span></div>
+  <div class="frame">
+    <h2>Appearance — Theme</h2>
+    <div class="sub">One theme = one variant. Themes marked <span class="tag dark">dark</span> are chosen automatically when OS dark mode is on.</div>
+    <div class="list">
+      <div class="row sel"><span class="sw" style="background:#fff"></span><strong>Slate Light</strong><span class="tag">built-in</span><span class="auto">active</span></div>
+      <div class="row"><span class="sw" style="background:#1a1c22"></span>Slate Dark <span class="tag dark">dark</span><span class="auto">auto when OS dark</span></div>
+      <div class="row"><span class="sw" style="background:#2e3440"></span>Nord <span class="tag dark">dark</span><span class="auto">user theme</span></div>
+      <div class="row"><span class="sw" style="background:#eceff4"></span>Nord Light <span class="tag">user theme</span><span class="auto"></span></div>
+      <div class="row"><span class="sw" style="background:#fdf6e3"></span>Solarized <span class="tag">built-in</span><span class="auto"></span></div>
+    </div>
+    <div style="margin-top:16px;font-size:12px;color:var(--accent)">⬇ Import theme file… &nbsp;|&nbsp; ⬆ Export active theme &nbsp;|&nbsp; themes folder: ~/.local/share/slate-md/themes/</div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul>
+      <li>Each theme file is exactly one variant with a `dark: true/false` flag — the smallest possible schema addition over today's `Palette`.</li>
+      <li>OS dark mode maps to "pick the active-flagged theme"; no in-theme variant toggle.</li>
+      <li>Risk: "Nord" and "Nord Light" are independent files — no enforced pairing or parity.</li>
+    </ul>
+  </div>
+</body>
+</html>

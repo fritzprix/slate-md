@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Diagram zoom Option A</title>
+<style>
+  body{margin:0;font-family:-apple-system,"Segoe UI",sans-serif;background:#f6f7f9;color:#1a1a1a}
+  .banner{background:#111827;color:#fff;padding:10px 16px;font-size:14px;display:flex;justify-content:space-between;gap:16px}
+  .banner .tradeoff{color:#9ca3af}
+  .frame{width:1280px;max-width:100%;margin:12px auto;background:#fff;border:1px solid #d1d5db;border-radius:8px;overflow:hidden;position:relative;height:660px}
+  .modebar{height:46px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:center;gap:6px;background:#fafafa}
+  .seg{display:flex;gap:6px}
+  .seg div{padding:6px 12px;font-size:13px;color:#374151;border:1px solid #d1d5db;border-radius:6px;background:#fff;display:flex;gap:8px;align-items:center}
+  .seg div.on{background:#2563eb;color:#fff;border-color:#2563eb}
+  .seg kbd{font-family:ui-monospace,monospace;font-size:11px;border:1px solid #d1d5db;border-radius:4px;padding:0 4px;color:#6b7280;background:#f9fafb}
+  .seg div.on kbd{border-color:#93c5fd;color:#dbeafe;background:#1d4ed8}
+  .body{display:flex;height:614px}
+  .explorer{width:20%;border-right:1px solid #e5e7eb;background:#fafafa;padding:10px 8px;font-size:13px;color:#374151}
+  .row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px}
+  .row.open{font-weight:600;background:#dbeafe}
+  .dirty{margin-left:auto;width:7px;height:7px;border-radius:50%;background:#f59e0b}
+  .doc{flex:1;position:relative}
+  .docbar{height:36px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;gap:8px;padding:0 12px;font-size:13px;color:#374151}
+  .dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}
+  .rendered{padding:24px 48px;font-size:14px;line-height:1.6;color:#111827}
+  .diagram{margin:12px 0;padding:16px;border:1px solid #e5e7eb;border-radius:8px;background:#fcfcfd;display:flex;align-items:center;justify-content:center;gap:0}
+  .node{background:#eff6ff;border:1.5px solid #2563eb;color:#1e40af;border-radius:6px;padding:8px 14px;font-size:12.5px}
+  .arr{color:#6b7280;font-size:16px;margin:0 8px}
+  .overlay{position:absolute;inset:0;background:rgba(17,24,39,.55);display:flex;align-items:center;justify-content:center}
+  .modal{width:720px;background:#fff;border-radius:10px;box-shadow:0 20px 50px rgba(0,0,0,.35);overflow:hidden}
+  .mbar{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #e5e7eb;background:#f9fafb;font-size:12.5px;color:#374151}
+  .mbar .z{border:1px solid #d1d5db;border-radius:4px;padding:1px 8px;background:#fff}
+  .mbar .x{margin-left:auto;border:1px solid #d1d5db;border-radius:4px;padding:1px 8px;background:#fff}
+  .mbody{padding:24px;display:flex;align-items:center;justify-content:center;background:#fff}
+  .notes{width:1280px;max-width:100%;margin:0 auto 24px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 16px;font-size:13px}
+  .notes ul{margin:6px 0 0 18px}.notes li{margin:4px 0}
+</style>
+</head>
+<body>
+  <div class="banner"><strong>Option A — Modal overlay viewer</strong><span class="tradeoff">Focus isolation and simple dismissal; hides the document while open</span></div>
+  <div class="frame">
+    <div class="modebar"><div class="seg"><div>Split Edit <kbd>⌘1</kbd></div><div>Raw Markdown <kbd>⌘2</kbd></div><div class="on">Full Rendered <kbd>⌘3</kbd></div></div></div>
+    <div class="body">
+      <div class="explorer">
+        <div class="row">▾ 📁 notes</div>
+        <div class="row open" style="padding-left:22px">📄 roadmap.md<span class="dirty"></span></div>
+      </div>
+      <div class="doc">
+        <div class="docbar">roadmap.md <span class="dot"></span></div>
+        <div class="rendered">
+          <h1 style="font-size:22px;margin:0 0 10px">Roadmap</h1>
+          <p style="margin:0 0 10px">Pipeline overview diagram (mermaid block rendered offline):</p>
+          <div class="diagram">
+            <span class="node">Source</span><span class="arr">→</span>
+            <span class="node">Parser</span><span class="arr">→</span>
+            <span class="node">Renderer</span><span class="arr">→</span>
+            <span class="node">Preview</span>
+          </div>
+        </div>
+        <div class="overlay">
+          <div class="modal">
+            <div class="mbar"><span>mermaid diagram — pipeline</span><span class="z">−</span><span>100%</span><span class="z">+</span><span class="x">✕ Close</span></div>
+            <div class="mbody">
+              <div class="diagram" style="margin:0;border:none">
+                <span class="node">Source</span><span class="arr">→</span>
+                <span class="node">Parser</span><span class="arr">→</span>
+                <span class="node">Renderer</span><span class="arr">→</span>
+                <span class="node">Preview</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes"><strong>What this option emphasizes</strong>
+    <ul><li>Dimmed backdrop + centered panel: full attention on the diagram, one Escape/✕ to return</li>
+    <li>Document context disappears while zoomed; re-orientation cost on every inspection</li></ul>
+  </div>
+</body>
+</html>
