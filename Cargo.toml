@@ -61,8 +61,11 @@ merman = { version = "0.13", features = ["png", "bundled-fonts", "parity-svg"] }
 # native font context; `bundled-fonts` retains the production Cousine
 # faces (OFL) so diagrams rasterize deterministically with no host
 # font discovery and no network. Version-pinned to merman's own
-# dependency so the two unify on one crate instance.
-merman-export = { version = "0.13", features = ["bundled-fonts"] }
+# dependency so the two unify on one crate instance. Issue #65 adds
+# `system-fonts`: the bundled Cousine faces stay the priority sources
+# (Latin metrics unchanged), while the platform font roots supply
+# fallback faces for scripts Cousine does not cover (Korean, emoji).
+merman-export = { version = "0.13", features = ["bundled-fonts", "system-fonts"] }
 
 # Issue #47: native PlantUML renderer (pure Rust). The default
 # `graphviz` feature pulls graphviz-pure, a C-free Graphviz port, so

@@ -24,8 +24,10 @@
 use crate::markdown::{Block, Inline, TableCell};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ----- views & snapshots -----
 
@@ -118,29 +120,126 @@ enum Outcome {
 }
 
 /// The worker's long-lived engines, built once per thread: the
-/// Mermaid renderer carries the bundled Cousine font context (the PNG
-/// export rasterizes text, and merman's `bundled-fonts` feature
-/// supplies the faces — no host font discovery, no network), and the
-/// math renderer carries the embedded STIX Two Math face.
+/// Mermaid renderer carries the native font context (the PNG export
+/// rasterizes text through it), and the math renderer carries the
+/// embedded STIX Two Math face.
+///
+/// Issue #65: the Mermaid context admits the bundled Cousine faces as
+/// explicit priority sources *and* the platform's system fonts, so
+/// scripts Cousine does not cover (Korean, emoji) rasterize with real
+/// glyphs while Latin text keeps its bundled metrics. No network and
+/// no toolchain are involved; system discovery is bounded and
+/// cancellable inside merman-export's font catalog, and memoized
+/// process-wide (see [`shared_mermaid_font_context`]).
 struct WorkerEngines {
     mermaid: Result<merman::Renderer, String>,
     math_font: Result<latex_rust::MathFont, String>,
 }
 
+/// Issue #65: the process-wide memo for the Mermaid font context.
+/// System font discovery is a bounded walk of the platform font roots
+/// that measures seconds on a cold cache (6.5 s on the #65 dev
+/// machine), so every worker shares one scan instead of repeating it
+/// per thread. The memo also caches the bundled-only fallback result,
+/// so a machine without system discovery pays the attempt once.
+static SHARED_MERMAID_FONTS: OnceLock<Result<merman_export::NativeFontContext, String>> =
+    OnceLock::new();
+
+fn shared_mermaid_font_context() -> Result<merman_export::NativeFontContext, String> {
+    SHARED_MERMAID_FONTS
+        .get_or_init(|| {
+            let control = merman::OperationControl::new();
+            build_mermaid_font_context(&control)
+        })
+        .clone()
+}
+
+/// Issue #65: stage the bundled Cousine faces as individual files in a
+/// fresh per-worker temp directory, returning the directory and the
+/// face paths in `bundled_font_data`'s order (regular, bold, italic —
+/// the explicit-source priority order the catalog admits them in).
+/// `NativeFontOptions` accepts file paths only while the bundled faces
+/// live in the binary as byte buffers; a partial staging failure
+/// removes the directory instead of leaking it.
+fn stage_bundled_faces() -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "slate-md-mermaid-fonts-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let mut paths = Vec::new();
+    for (i, bytes) in merman_export::bundled_font_data().enumerate() {
+        let path = dir.join(format!("cousine-{i}.ttf"));
+        if let Err(e) = std::fs::write(&path, bytes) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        paths.push(path);
+    }
+    Ok((dir, paths))
+}
+
+/// Issue #65: the preferred Mermaid font context — the bundled Cousine
+/// faces as explicit priority sources plus bounded system-font
+/// discovery, so uncovered scripts fall back to platform faces (the
+/// local experiment for #65 measured byte-identical Latin renders and
+/// real Korean/emoji glyphs, 447 catalog faces on a stock Linux
+/// desktop). The catalog materializes the admitted faces into memory
+/// during `load` — a probe render stayed byte-identical after the
+/// staged directory was removed — so the files are only needed for
+/// discovery and are removed here, best-effort (a platform holding
+/// the last handle leaves them for the OS temp policy).
+fn try_system_font_context(
+    control: &merman::OperationControl,
+) -> Result<merman_export::NativeFontContext, String> {
+    let (dir, paths) =
+        stage_bundled_faces().map_err(|e| format!("mermaid: staging bundled faces: {e}"))?;
+    let mut opts = merman_export::NativeFontOptions::default();
+    for path in &paths {
+        opts = opts.with_font_file(path.clone());
+    }
+    let result = opts
+        .with_system_fonts(true)
+        .with_limits(merman_export::NativeFontLimits::default())
+        .load(control);
+    let _ = std::fs::remove_dir_all(&dir);
+    result.map_err(|e| format!("mermaid: system font context: {e}"))
+}
+
+/// Issue #65: build the Mermaid native font context, preferring
+/// bundled-plus-system faces and falling back to the bundled-only
+/// context (the pre-#65 behavior) when that fails, so a diagram always
+/// renders even where system font discovery is unavailable.
+fn build_mermaid_font_context(
+    control: &merman::OperationControl,
+) -> Result<merman_export::NativeFontContext, String> {
+    match try_system_font_context(control) {
+        Ok(context) => Ok(context),
+        Err(system_err) => {
+            merman_export::NativeFontContext::from_font_bytes(
+                merman_export::bundled_font_data(),
+                merman_export::NativeFontLimits::default(),
+                control,
+            )
+            .map_err(|e| {
+                format!(
+                    "mermaid: font context (system attempt failed — {system_err}): {e}"
+                )
+            })
+        }
+    }
+}
+
 fn build_engines() -> WorkerEngines {
-    let mermaid = (|| -> Result<merman::Renderer, String> {
-        let context = merman_export::NativeFontContext::from_font_bytes(
-            merman_export::bundled_font_data(),
-            merman_export::NativeFontLimits::default(),
-            &merman::OperationControl::new(),
-        )
-        .map_err(|e| format!("mermaid: font context: {e}"))?;
+    let mermaid = shared_mermaid_font_context().and_then(|context| {
         merman::Renderer::builder()
             .with_native_font_context(context)
             .map_err(|e| format!("mermaid: renderer: {e}"))?
             .build()
             .map_err(|e| format!("mermaid: builder: {e}"))
-    })();
+    });
     let math_font = latex_rust::MathFont::stix_two_math()
         .map_err(|e| format!("math: embedded font unavailable: {e}"));
     WorkerEngines { mermaid, math_font }
@@ -406,9 +505,23 @@ mod tests {
     use std::time::Duration;
 
     /// Drive the engine until every collected surface settles (Image
-    /// or Failed — never Pending), with a generous deadline.
+    /// or Failed — never Pending), with a generous deadline. Issue
+    /// #65: the worker's first Mermaid font context runs a bounded
+    /// system-font scan that measures ~6.5 s on Linux but ~35–40 s on
+    /// the Windows CI runner (larger font roots, slower per-file
+    /// metadata reads). Tests that start while the scan runs block on
+    /// the shared `OnceLock`, so the deadline must cover the slowest
+    /// platform with headroom — PR #75's first Windows CI run failed
+    /// three tests at the previous uniform 30 s bound. The bound only
+    /// caps the wait: tests unblock as soon as the scan finishes, so
+    /// the larger Windows figure costs nothing on fast machines.
+    #[cfg(windows)]
+    const SETTLE_ITERATIONS: u32 = 18_000; // 180 s
+    #[cfg(not(windows))]
+    const SETTLE_ITERATIONS: u32 = 3_000; // 30 s
+
     fn settle(engine: &mut SurfaceEngine, blocks: &[Block]) -> Surfaces {
-        for _ in 0..600 {
+        for _ in 0..SETTLE_ITERATIONS {
             engine.ensure_requests(blocks);
             engine.poll();
             let snap = engine.snapshot();
@@ -552,5 +665,40 @@ mod tests {
         engine.ensure_requests(&blocks);
         engine.poll();
         assert!(!engine.take_done(), "failed source re-submitted");
+    }
+
+    #[test]
+    fn mermaid_renders_korean_and_emoji() {
+        // Issue #65: a diagram with Korean labels and an emoji must
+        // render end-to-end through the augmented font context (the
+        // system-font fallback faces carry the glyphs). The assertion
+        // is a successful, non-trivial PNG — glyph presence on a
+        // machine that actually has CJK/emoji fonts is the visual
+        // check disclosed in the PR.
+        let source = "graph TD;\nA[안녕 세상] --> B[두뇌 🧠];";
+        let blocks = parse(&format!("```mermaid\n{source}\n```\n"));
+        let mut engine = SurfaceEngine::new();
+        let snap = settle(&mut engine, &blocks);
+        match snap.view(SurfaceKind::Mermaid, source) {
+            RenderView::Image(bytes) => {
+                assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            RenderView::Failed(msg) => panic!("mermaid render failed: {msg}"),
+            RenderView::Pending => panic!("mermaid render pending"),
+        }
+    }
+
+    #[test]
+    fn mermaid_font_context_admits_bundled_faces() {
+        // Issue #65: the shared context always admits at least the
+        // three bundled Cousine faces — the system-augmented path adds
+        // platform faces, and the bundled-only fallback path (used
+        // when system discovery fails) yields exactly these three.
+        let context = shared_mermaid_font_context().expect("font context builds");
+        assert!(
+            context.face_count() >= 3,
+            "bundled faces missing: {}",
+            context.face_count()
+        );
     }
 }
