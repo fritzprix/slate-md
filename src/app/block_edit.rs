@@ -30,7 +30,8 @@ impl SlateApp {
         }
         self.commit_block_edit(window, cx);
         let source = self.editor_text(cx);
-        let blocks = self.preview_blocks(cx);
+        // Issue #71: the parse cache lives in the preview view.
+        let blocks = self.preview_view.update(cx, |pv, cx| pv.preview_blocks(cx));
         let Some(block) = blocks.get(i) else {
             return;
         };
@@ -72,6 +73,15 @@ impl SlateApp {
                 self.editor_state.update(cx, |state, state_cx| {
                     state.replace_all(new_text, window, state_cx);
                 });
+                // Issue #71: the splice changes the buffer — refresh the
+                // preview immediately. `parse_now` overrides the debounce
+                // window the observer's stamp just opened for the
+                // `replace_all` events, and the notify wakes the cached
+                // preview view.
+                self.preview_view.update(cx, |pv, cx| {
+                    pv.parse_now = true;
+                    cx.notify();
+                });
             }
         }
         cx.notify();
@@ -85,7 +95,10 @@ impl SlateApp {
 
     pub(crate) fn is_dirty(&self, cx: &App) -> bool {
         match &self.document {
-            Some(document) => document.is_dirty(&self.editor_text(cx)),
+            // Issue #71: hand the editor's rope straight to the dirty
+            // check — comparing ropes materializes no buffer `String`,
+            // and this runs on every render and dirty-dot refresh.
+            Some(document) => document.is_dirty(self.editor_state.read(cx).text()),
             None => false,
         }
     }

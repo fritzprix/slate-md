@@ -107,10 +107,14 @@ impl SlateApp {
         i: usize,
         cx: &mut Context<Self>,
     ) -> Option<(&'static str, Arc<[u8]>)> {
-        let blocks = self.preview_blocks(cx);
+        // Issue #71: the parse cache and the engine snapshots live in
+        // the preview view; one update takes the fresh blocks and both
+        // snapshots together.
+        let (blocks, diagrams, surfaces) = self.preview_view.update(cx, |pv, cx| {
+            let blocks = pv.preview_blocks(cx);
+            (blocks, pv.plantuml.snapshot(), pv.surfaces.snapshot())
+        });
         let block = blocks.get(i)?;
-        let diagrams = self.plantuml.snapshot();
-        let surfaces = self.surfaces.snapshot();
         Self::diagram_image(block, &diagrams, &surfaces)
     }
 

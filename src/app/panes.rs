@@ -27,112 +27,33 @@ impl SlateApp {
         })
     }
 
-    /// The right half of the 1:1 Split Edit split (design doc §5.3):
-    /// the live rendered preview (issue #2) hosted in the scroll-synced
-    /// surface from issue #8. The buffer is parsed through
-    /// [`markdown::parse`] (cached by buffer text — see
-    /// [`Self::preview_blocks`]) and rendered as the measure-capped,
-    /// mockup-option-A typography column ([`markdown_render::column`]);
-    /// re-parsing rides the existing `InputEvent` → notify
-    /// subscription, so the preview stays frame-aligned with the buffer.
-    ///
-    /// Scroll sync (decision #10, proportional): the pane tracks
-    /// [`Self::preview_scroll`] and listens for scroll events; user
-    /// scrolls map through the shared 0–100% fraction axis onto the
-    /// editor (see [`Self::sync_editor_from_preview`]), and editor-side
-    /// scrolls arrive via the `cx.observe` subscription installed in
-    /// [`Self::new`] (see [`Self::sync_preview_from_editor`]).
-    pub(crate) fn preview_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let blocks = self.preview_blocks(cx);
-        let dark = gpui_component::Theme::global(cx).mode.is_dark();
-        let palette = markdown_render::Palette::for_theme(dark);
-        // Issue #4: feed the local PlantUML daemon, fold finished
-        // renders into the cache, and wake exactly one extra frame
-        // when new images (or failures) landed.
-        self.plantuml.ensure_requests(&blocks);
-        self.plantuml.poll();
-        if self.plantuml.take_done() {
-            cx.notify();
-        }
-        let diagrams = self.plantuml.snapshot();
-        // Issue #5: the same feed pattern for the offline math and
-        // Mermaid surfaces (pure-Rust worker, SHA-256 cache).
-        self.surfaces.ensure_requests(&blocks);
-        self.surfaces.poll();
-        if self.surfaces.take_done() {
-            cx.notify();
-        }
-        let surf = self.surfaces.snapshot();
-        let weak = self.entity.downgrade();
-        // Issue #64: per-frame link dispatch and heading anchors for
-        // the split preview; the store wraps `preview_scroll`, the
-        // handle this pane tracks below.
-        let on_link = self.link_dispatch();
-        self.split_store.reset_frame();
-        let column = markdown_render::column(
-            &blocks,
-            &palette,
-            &diagrams,
-            &surf,
-            &on_link,
-            &self.split_store,
-            cx,
-        );
-        div()
-            .id("preview-pane")
-            .flex_1()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.preview_scroll)
-            .bg(rgb(palette.bg))
-            .on_scroll(move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
-                // Convert the delta exactly like the pane's internal
-                // scroll listener does (lines × window line height), so
-                // the predicted offset matches the one the pane applies.
-                let delta_y = f64::from(event.delta.pixel_delta(window.line_height()).y);
-                let Some(app) = weak.upgrade() else {
-                    return;
-                };
-                app.update(app_cx, |this, cx| this.sync_editor_from_preview(delta_y, cx));
-            })
-            .child(
-                div()
-                    .id("preview-surface")
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(px(PREVIEW_PADDING_Y))
-                    .pb(px(PREVIEW_PADDING_Y))
-                    .px_4()
-                    .child(column),
-            )
-            .into_any_element()
-    }
-
     /// The Full Rendered pane: the live rendered preview (issue #2) with
     /// issue #10 inline block editing. Hovering a top-level block reveals
     /// a pencil in the left margin; clicking replaces only that block
     /// with an in-place raw editor. No scroll sync: the editor is not
     /// on screen in this mode, so there is nothing to mirror against.
     pub(crate) fn full_rendered_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let blocks = self.preview_blocks(cx);
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let palette = markdown_render::Palette::for_theme(dark);
-        // Issue #4: same daemon feed as the Split Edit preview, so
-        // diagram blocks also render and refresh in Full Rendered mode.
-        self.plantuml.ensure_requests(&blocks);
-        self.plantuml.poll();
-        if self.plantuml.take_done() {
+        // Issue #4/#5/#71: the parse cache and the render engines live
+        // in the preview view; pump them from here exactly like the
+        // Split Edit pane does, and notify this view when a render
+        // landed (the Full Rendered pane belongs to the shell).
+        let mut engines_done = false;
+        let (blocks, diagrams, surf) = self.preview_view.update(cx, |pv, cx| {
+            let blocks = pv.preview_blocks(cx);
+            pv.plantuml.ensure_requests(&blocks);
+            pv.plantuml.poll();
+            let done = pv.plantuml.take_done();
+            pv.surfaces.ensure_requests(&blocks);
+            pv.surfaces.poll();
+            let done2 = pv.surfaces.take_done();
+            engines_done = done || done2;
+            (blocks, pv.plantuml.snapshot(), pv.surfaces.snapshot())
+        });
+        if engines_done {
             cx.notify();
         }
-        let diagrams = self.plantuml.snapshot();
-        // Issue #5: same surface feed as the Split Edit preview.
-        self.surfaces.ensure_requests(&blocks);
-        self.surfaces.poll();
-        if self.surfaces.take_done() {
-            cx.notify();
-        }
-        let surf = self.surfaces.snapshot();
         // Issue #64: one dispatcher and one per-frame anchor reset for
         // every row of this pane; the store wraps the handle `#md-preview`
         // tracks below.
@@ -183,41 +104,6 @@ impl SlateApp {
             .into_any_element()
     }
 
-    /// The buffer's parsed block tree, cached by buffer text (issue #2):
-    /// the document re-parses only when the text changed; otherwise the
-    /// cached tree is reused (cloned for the renderer). Issue #58 adds a
-    /// trailing debounce on top: while editor events are still flowing
-    /// (`last_edit_at` within [`PREVIEW_DEBOUNCE`]), a *changed* buffer
-    /// keeps rendering the stale cached tree instead of re-parsing per
-    /// keystroke; the wake scheduled by [`Self::mark_preview_edit`]
-    /// re-renders after the pause, when the window has elapsed and the
-    /// fresh parse runs.
-    pub(crate) fn preview_blocks(&mut self, cx: &mut Context<Self>) -> Vec<Block> {
-        let text = self.editor_text(cx);
-        let cached = self.parse_cache.take();
-        match cached {
-            Some((cached_text, blocks)) if cached_text == text => {
-                self.parse_cache = Some((cached_text, blocks.clone()));
-                blocks
-            }
-            Some((cached_text, blocks))
-                if self
-                    .last_edit_at
-                    .is_some_and(|at| at.elapsed() < PREVIEW_DEBOUNCE) =>
-            {
-                // Issue #58: edits are flowing — show the stale tree
-                // rather than re-parse; the debounced wake re-renders.
-                self.parse_cache = Some((cached_text, blocks.clone()));
-                blocks
-            }
-            _ => {
-                let blocks = markdown::parse(&text);
-                self.parse_cache = Some((text, blocks.clone()));
-                blocks
-            }
-        }
-    }
-
     /// Editor-side scroll metrics for the sync: the current offset
     /// (<= 0) and the scrollable distance (content height − viewport
     /// height). Both come from the shared editing engine, which keeps
@@ -242,13 +128,19 @@ impl SlateApp {
     pub(crate) fn sync_preview_from_editor(&mut self, cx: &mut Context<Self>) {
         let (editor_y, editor_max) = self.editor_scroll_metrics(cx);
         let src_fraction = scroll_sync::scroll_fraction(editor_y, editor_max);
-        let dst_y = f64::from(self.preview_scroll.offset().y);
-        let dst_max = f64::from(self.preview_scroll.max_offset().y);
+        // Issue #71: the preview view owns the scroll handle now; the
+        // clone shares its underlying state, so this reads and writes
+        // the same handle the pane tracks.
+        let preview_scroll = self.preview_view.read(cx).preview_scroll.clone();
+        let dst_y = f64::from(preview_scroll.offset().y);
+        let dst_max = f64::from(preview_scroll.max_offset().y);
         match scroll_sync::synced_target(src_fraction, dst_y, dst_max) {
             Some(target) => {
-                self.preview_scroll.set_offset(point(px(0.), px(target as f32)));
+                preview_scroll.set_offset(point(px(0.), px(target as f32)));
                 self.seen_preview_y = target;
-                cx.notify();
+                // Issue #71: notify the preview view — its cached
+                // subtree is what must redraw at the new offset.
+                self.preview_view.update(cx, |_, cx| cx.notify());
             }
             None => self.seen_preview_y = dst_y,
         }
@@ -260,8 +152,12 @@ impl SlateApp {
     /// fraction of its scrollable distance, and the editor moves to the
     /// same fraction of its own.
     pub(crate) fn sync_editor_from_preview(&mut self, delta_y: f64, cx: &mut Context<Self>) {
-        let preview_max = f64::from(self.preview_scroll.max_offset().y);
-        let handle_y = f64::from(self.preview_scroll.offset().y);
+        // Issue #71: the preview view owns the scroll handle now; the
+        // clone shares its state, so the echo guard reads the same
+        // offset the pane's `on_scroll` event just moved.
+        let preview_scroll = self.preview_view.read(cx).preview_scroll.clone();
+        let preview_max = f64::from(preview_scroll.max_offset().y);
+        let handle_y = f64::from(preview_scroll.offset().y);
         // The pane's internal scroll listener applies this event's delta
         // during the same bubble dispatch. When the handle has not moved
         // yet, predict with the delta — that keeps the last notch of a

@@ -69,6 +69,7 @@ mod chrome;
 mod explorer;
 mod folder_menu;
 mod panes;
+mod preview_view;
 mod zoom_viewer;
 #[cfg(test)]
 mod tests;
@@ -77,15 +78,18 @@ pub(crate) use chrome::*;
 pub(crate) use explorer::*;
 pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
+pub(crate) use preview_view::*;
 pub(crate) use zoom_viewer::*;
 
 /// Issue #58: trailing debounce for the rendered preview. While editor
-/// events keep arriving (each stamping `last_edit_at`), `preview_blocks`
+/// events keep arriving (each stamping `PreviewView::last_edit_at`
+/// from the shell's editor-state observer), [`PreviewView::preview_blocks`]
 /// reuses the cached parse tree instead of re-running `markdown::parse`
-/// per keystroke; a timer wake scheduled per event re-renders once
-/// editing has paused for at least this long. 180 ms sits inside the
-/// issue's 150–200 ms window — long enough to swallow a typing burst,
-/// short enough that the settle is imperceptible.
+/// per keystroke; a single timer wake — replaced (and thereby
+/// cancelled) by each new event, issue #71 — re-renders once editing
+/// has paused for at least this long. 180 ms sits inside the issue's
+/// 150–200 ms window — long enough to swallow a typing burst, short
+/// enough that the settle is imperceptible.
 pub(crate) const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 
 /// The root application view.
@@ -97,10 +101,13 @@ pub struct SlateApp {
     resize_state: Entity<ResizableState>,
     /// The shared editing engine behind every editor surface.
     editor_state: Entity<EditorState>,
-    /// Scroll state of the Split Edit preview half (issue #8): the
-    /// preview pane tracks this handle so the proportional sync (decision
-    /// #10) can read user scrolls from it and drive it from the editor.
-    preview_scroll: ScrollHandle,
+    /// Issue #71: the Split Edit preview lives in its own cached child
+    /// view — keystroke notifies on this view no longer rebuild its
+    /// element tree; only the preview view's own notifies do. It owns
+    /// the preview scroll handle (issue #8), the parse cache and
+    /// trailing debounce (issues #2/#58), the render engines (issues
+    /// #4/#5), and the split pane's heading anchors (issue #64).
+    preview_view: Entity<PreviewView>,
     /// Last known preview offset (f64 px, <= 0), used by the sync to tell
     /// a fresh user scroll from the echo of our own programmatic write.
     seen_preview_y: f64,
@@ -140,33 +147,10 @@ pub struct SlateApp {
     /// its target folder and single-line input state. `None` = no
     /// input open; the OS new-path dialog is gone.
     pending_new_file: Option<PendingNewFile>,
-    /// Parse cache for the rendered preview (issue #2): the buffer text
-    /// the cached blocks were parsed from, plus the parsed block tree.
-    /// Live updates ride the existing `InputEvent` subscription; issue
-    /// #58 debounces the re-parse while edits flow (see
-    /// [`PREVIEW_DEBOUNCE`] and [`Self::mark_preview_edit`]).
-    parse_cache: Option<(String, Vec<Block>)>,
-    /// Issue #58: timestamp of the last editor event feeding the
-    /// preview. `Some(t)` = edits are flowing: `preview_blocks` keeps
-    /// the stale cached tree while `t.elapsed() < PREVIEW_DEBOUNCE`.
-    /// `None` = the next preview refresh must parse immediately (set
-    /// by mode switches, file open, and save).
-    last_edit_at: Option<Instant>,
     /// Issue #63: recently opened folders, most recent first — shown
     /// in the explorer empty state and persisted best-effort to the
     /// platform config directory.
     recent: recent::RecentFolders,
-    /// Local PlantUML pipeline (issue #4): the persistent
-    /// `plantuml.jar -pipe` daemon, its SHA-256 cache, and the
-    /// per-frame snapshot the rendered preview consumes.
-    plantuml: plantuml::PlantumlEngine,
-    /// Offline math + Mermaid surfaces (issue #5): the pure-Rust
-    /// render worker, its SHA-256 cache, and the per-frame snapshot
-    /// the rendered preview consumes.
-    surfaces: surfaces::SurfaceEngine,
-    /// Issue #64: heading anchor store for the Split Edit preview —
-    /// wraps `preview_scroll`, the handle the synced pane tracks.
-    split_store: markdown_render::AnchorStore,
     /// Issue #64: heading anchor store for the Full Rendered pane —
     /// wraps the `ScrollHandle` `#md-preview` tracks.
     rendered_store: markdown_render::AnchorStore,
@@ -197,11 +181,10 @@ impl SlateApp {
         // is not re-rendered automatically while typing. Subscribe to the
         // state's change events and notify, which keeps the document bar's
         // dirty dot — and the explorer's per-row dirty dot (issue #7) —
-        // live as the buffer changes. Issue #58 also stamps the edit time
-        // and schedules the trailing preview wake, so the expensive
-        // re-parse waits for a pause instead of running per keystroke.
-        cx.subscribe(&editor_state, |this, _, _: &InputEvent, cx| {
-            this.mark_preview_edit(cx);
+        // live as the buffer changes. Issue #71: the preview debounce
+        // stamping moved to the `cx.observe` below — it also fires for IME
+        // preedit updates, which emit no `InputEvent`.
+        cx.subscribe(&editor_state, |_, _, _: &InputEvent, cx| {
             cx.notify();
         })
         .detach();
@@ -209,10 +192,14 @@ impl SlateApp {
         // state notifies on every wheel scroll (and on our own
         // programmatic writes), so observing it is the editor→preview
         // half of the sync; the preview→editor half runs from the pane's
-        // `on_scroll` listener (see `preview_pane`).
-        let preview_scroll = ScrollHandle::new();
-        cx.observe(&editor_state, |this, _editor, cx| this.sync_preview_from_editor(cx))
-            .detach();
+        // `on_scroll` listener (see `PreviewView::render`). Issue #71:
+        // the same observer stamps the preview debounce, so IME preedit
+        // rides the same trailing wake as committed changes.
+        cx.observe(&editor_state, |this, _editor, cx| {
+            this.sync_preview_from_editor(cx);
+            this.note_editor_notified(cx);
+        })
+        .detach();
         // Issue #10: the inline block editor of the Full Rendered pane.
         // The `_in` subscription carries the `Window`, so blur and
         // Ctrl/Cmd+Enter (`PressEnter { secondary: true }`) can splice
@@ -234,18 +221,21 @@ impl SlateApp {
         })
         .detach();
         let resize_state = cx.new(|_| ResizableState::default());
+        // Issue #71: the Split Edit preview is a cached child view of
+        // this shell — it shares the editing engine and owns the
+        // preview scroll handle, parse cache, debounce, render
+        // engines, and heading anchors. The weak shell handle keeps
+        // the ownership graph acyclic.
+        let app_handle = cx.entity().downgrade();
+        let preview_view =
+            cx.new(|cx| PreviewView::new(app_handle, editor_state.clone(), cx));
 
         Self {
             entity: cx.entity(),
             focus_handle,
             resize_state,
             editor_state,
-            // Issue #64: the Split store shares `preview_scroll`'s state
-            // (ScrollHandle clones share the underlying Rc state, the
-            // same mechanism `track_scroll` uses). Declared before the
-            // field move below.
-            split_store: markdown_render::AnchorStore::new(preview_scroll.clone()),
-            preview_scroll,
+            preview_view,
             seen_preview_y: 0.0,
             block_editor,
             editing_block: None,
@@ -260,8 +250,6 @@ impl SlateApp {
             pending_close: None,
             folder_menu: None,
             pending_new_file: None,
-            parse_cache: None,
-            last_edit_at: None,
             // Issue #63: load the recent-folders list at startup; an
             // unresolvable config dir (or missing/invalid file) leaves
             // the list empty.
@@ -269,8 +257,6 @@ impl SlateApp {
                 Some(dir) => recent::RecentFolders::load(&dir),
                 None => recent::RecentFolders::default(),
             },
-            plantuml: plantuml::PlantumlEngine::new(),
-            surfaces: surfaces::SurfaceEngine::new(),
             rendered_store: markdown_render::AnchorStore::new(ScrollHandle::new()),
             pending_fragment: None,
         }
@@ -335,10 +321,15 @@ impl SlateApp {
         self.zoom_viewer = None;
         self.hovered_block = None;
         self.mode = mode;
-        // Issue #58: the preview must reflect the buffer immediately on
-        // a mode switch — clear the debounce window so the next render
-        // parses instead of reusing a stale tree.
-        self.last_edit_at = None;
+        // Issue #58/#71: the preview must reflect the buffer immediately
+        // on a mode switch — clear the debounce window so the next
+        // render parses instead of reusing a stale tree, and notify the
+        // cached preview view (entering Split Edit must re-render it;
+        // the buffer may have changed while it was away).
+        self.preview_view.update(cx, |pv, cx| {
+            pv.last_edit_at = None;
+            cx.notify();
+        });
         // Issue #64: a fragment queued for a document that never opened
         // (the close dialog was dismissed, or the target has no
         // heading) must not fire on the next document.
@@ -346,24 +337,30 @@ impl SlateApp {
         cx.notify();
     }
 
-    /// Issue #58: trailing debounce for the rendered preview. `preview_blocks`
-    /// keeps reusing the cached parse tree while edits flow (last editor
-    /// event less than [`PREVIEW_DEBOUNCE`] ago); this method stamps the
-    /// event time and schedules a wake that re-renders once editing pauses.
-    /// Wakes fired mid-burst are harmless: they only notify, and the debounce
-    /// window in `preview_blocks` still suppresses the parse. The final wake
-    /// lands `PREVIEW_DEBOUNCE` after the *last* event and triggers the fresh
-    /// parse, so the preview settles as soon as typing stops.
-    fn mark_preview_edit(&mut self, cx: &mut Context<Self>) {
-        self.last_edit_at = Some(Instant::now());
-        let entity = self.entity.clone();
-        cx.spawn(async move |_entity, cx| {
-            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
-            cx.update(|cx| {
-                let _ = entity.update(cx, |_, cx| cx.notify());
-            });
-        })
-        .detach();
+    /// Issue #58/#71: stamp the preview debounce from the editor-state
+    /// observer. The observer fires for IME preedit updates too (they
+    /// emit no `InputEvent`), so preedit rides the same debounce as
+    /// committed changes; it also fires for wheel scrolls and
+    /// programmatic writes, so only a text change against the parse
+    /// cache opens the window — scrolling must not start the debounce.
+    /// The wake itself lives in [`PreviewView::stamp_edit`], which
+    /// keeps at most one pending task.
+    fn note_editor_notified(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor_state.clone();
+        self.preview_view.update(cx, move |pv, cx| {
+            // Issue #71: the dirty check compares the editor's rope
+            // against the cached text directly — no per-frame `String`
+            // copy of the buffer. An unparsed cache (`None`) counts as
+            // "differs": the wake is then harmless, since the first
+            // render parses regardless.
+            let differs = pv
+                .parse_cache
+                .as_ref()
+                .is_none_or(|(cached_text, _)| editor.read(cx).text() != cached_text.as_str());
+            if differs {
+                pv.stamp_edit(cx);
+            }
+        });
     }
 
     /// Explorer click: a dirty document confirms before being replaced
@@ -390,16 +387,6 @@ impl SlateApp {
         }
     }
 
-    /// Issue #64: the anchor store the current mode's preview renders
-    /// its headings into — Split Edit uses the synced pane's handle,
-    /// Full Rendered the standalone `#md-preview` pane.
-    fn active_anchor_store(&self) -> &markdown_render::AnchorStore {
-        match self.mode {
-            ViewMode::FullRendered => &self.rendered_store,
-            _ => &self.split_store,
-        }
-    }
-
     /// Issue #64: route one rendered-view link click. Pure
     /// classification lives in [`link_routing::classify`]; this method
     /// performs the side effect for each target kind:
@@ -418,9 +405,16 @@ impl SlateApp {
             LinkTarget::External(url) => {
                 cx.open_url(&url);
             }
-            LinkTarget::Anchor(id) => {
-                self.active_anchor_store().scroll_to(&id, window, cx);
-            }
+            LinkTarget::Anchor(id) => match self.mode {
+                // Issue #71: the split preview's anchors live in the
+                // cached preview view now; Full Rendered keeps its own
+                // standalone store.
+                ViewMode::FullRendered => self.rendered_store.scroll_to(&id, window, cx),
+                _ => {
+                    self.preview_view
+                        .update(cx, |pv, cx| pv.split_store.scroll_to(&id, window, cx))
+                }
+            },
             LinkTarget::LocalFile { path, fragment } => {
                 // Queue the fragment with its target path: the
                 // dirty-close dialog may keep the old document open
@@ -470,10 +464,16 @@ impl SlateApp {
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(text, window, state_cx);
         });
-        // Issue #58: the programmatic `set_value` above fires editor
-        // events; clear the debounce window afterwards so the freshly
-        // opened file renders without waiting for a pause.
-        self.last_edit_at = None;
+        // Issue #58/#71: the programmatic `set_value` above fires
+        // editor events (the observer stamps the debounce window for
+        // them); clear the window and force a fresh parse for the
+        // newly opened file, and notify the cached preview view so it
+        // re-renders the new document without waiting for a pause.
+        self.preview_view.update(cx, |pv, cx| {
+            pv.last_edit_at = None;
+            pv.parse_now = true;
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -491,9 +491,13 @@ impl SlateApp {
                 // Clearing the dirty flag does not change the buffer, so no
                 // editor change event fires; notify explicitly so the dirty
                 // dot disappears right after a successful save.
-                // Issue #58: also clear the debounce window — the issue
-                // asks for an immediate preview refresh on save.
-                self.last_edit_at = None;
+                // Issue #58/#71: also clear the debounce window — the
+                // issue asks for an immediate preview refresh on save —
+                // and notify the cached preview view.
+                self.preview_view.update(cx, |pv, cx| {
+                    pv.last_edit_at = None;
+                    cx.notify();
+                });
                 cx.notify();
                 Ok(())
             }
@@ -587,7 +591,8 @@ impl SlateApp {
         }
     }
 
-    // ----- Split Edit preview pane (issues #2 + #8) -----------------------
+    // ----- Document column and main split (issues #1 + #2; the Split
+    // Edit preview pane itself lives in `preview_view`, issue #71) -----
 
     /// The main 1:4 split (issue #1; §5.1 "fixed by #1"): explorer 20%
     /// by default, draggable within a usable range. `preview` carries the
@@ -635,27 +640,42 @@ impl Render for SlateApp {
         let mode_bar = self.mode_bar();
         // The rendered preview (issue #2) is built once per frame for the
         // modes that show it; other modes pass `None` and stay
-        // allocation-free. Split Edit hosts the live column inside the
-        // scroll-synced surface (issue #8); Full Rendered uses the
-        // standalone scrolling pane with issue #10 inline block editing.
+        // allocation-free. Issue #71: Split Edit embeds the preview as
+        // a *cached child view* — keystroke notifies on this view
+        // rebuild only the chrome; the preview subtree is reused until
+        // `PreviewView` itself is notified. The cached style must give
+        // the subtree a definite size (a cached view is laid out from
+        // its style, not measured from its contents). Full Rendered
+        // still builds its standalone scrolling pane here, with issue
+        // #10 inline block editing.
         let preview = match self.mode {
-            ViewMode::SplitEdit => Some(self.preview_pane(cx)),
+            ViewMode::SplitEdit => Some(
+                self.preview_view
+                    .clone()
+                    .cached(StyleRefinement::default().flex_1().h_full())
+                    .into_any_element(),
+            ),
             ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),
             ViewMode::RawMarkdown => None,
         };
-        // Issue #64: consume a fragment queued for a freshly opened
+        // Issue #64/#71: consume a fragment queued for a freshly opened
         // local-file link — but only once that exact document is the
         // current one (while the dirty-close dialog holds the old
-        // document open, the queue must not fire against it). The
-        // panes above already built this document's heading anchors
-        // while constructing the preview, so a match scrolls here
-        // (ScrollAnchor defers the scroll to after this frame paints,
-        // when anchor origins are valid); a missing heading is a no-op
-        // and the queue entry is cleared either way.
-        if let Some((path, id)) = self.pending_fragment.clone() {
-            if self.document.as_ref().is_some_and(|doc| doc.path == path) {
-                self.pending_fragment = None;
-                self.active_anchor_store().scroll_to(&id, window, cx);
+        // document open, the queue must not fire against it), and only
+        // for Full Rendered here: `full_rendered_pane` above built this
+        // document's heading anchors synchronously, so a match scrolls
+        // now (ScrollAnchor defers the scroll to after this frame
+        // paints, when anchor origins are valid); a missing heading is
+        // a no-op and the queue entry is cleared either way. Split Edit
+        // consumes the queue inside `PreviewView::render` (issue #71),
+        // whose cached subtree registers the anchors when it renders —
+        // the shell view cannot see those anchors.
+        if let ViewMode::FullRendered = self.mode {
+            if let Some((path, id)) = self.pending_fragment.clone() {
+                if self.document.as_ref().is_some_and(|doc| doc.path == path) {
+                    self.pending_fragment = None;
+                    self.rendered_store.scroll_to(&id, window, cx);
+                }
             }
         }
         // Issue #31: one theme source (the app theme toggle, same as the
