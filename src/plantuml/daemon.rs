@@ -9,8 +9,9 @@ use crate::markdown::Block;
 use super::*;
 
 use super::cache::cache_key;
+use super::native::{self, NativeError, Route};
 use super::png::read_one_image;
-use super::probe::{Probes, JAR_FILENAME};
+use super::probe::{Probes, JAR_FILENAME, PLANTUML_RELEASES_URL};
 use super::smetana::{collect_plantuml, ensure_smetana};
 
 /// One job sent to the worker thread.
@@ -117,14 +118,52 @@ impl Drop for Daemon {
     }
 }
 
-/// Worker thread body: owns the daemon, serializes render requests,
-/// and reports outcomes on the result channel. Runs entirely off the
-/// UI thread — the editor never waits on the JVM.
+/// Local JVM fallback availability (issue #47): the probed `java` and
+/// `plantuml.jar` paths, plus the expected jar location quoted by the
+/// degraded hint when the fallback cannot be used. The native render
+/// path (`native.rs`) needs none of this.
+#[derive(Debug, Clone)]
+pub(crate) struct Jvm {
+    pub(crate) java: Option<PathBuf>,
+    pub(crate) jar: Option<PathBuf>,
+    pub(crate) jar_expected: Option<PathBuf>,
+}
+
+impl Jvm {
+    /// `true` when both prerequisites resolved, i.e. the daemon can run.
+    pub(crate) fn ready(&self) -> bool {
+        self.java.is_some() && self.jar.is_some()
+    }
+
+    /// Why the JVM fallback cannot be used — the install detail the
+    /// degraded hint quotes (the old `JavaMissing`/`JarMissing` hints
+    /// from issue #4, now folded into the render-failed message).
+    pub(crate) fn missing_note(&self) -> String {
+        if self.java.is_none() {
+            return "no Java runtime found on PATH — install a JRE for diagram types the native renderer lacks".to_string();
+        }
+        let path = self
+            .jar_expected
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(JAR_FILENAME));
+        format!(
+            "plantuml.jar not found at {} — download it from {} for diagram types the native renderer lacks",
+            path.display(),
+            PLANTUML_RELEASES_URL
+        )
+    }
+}
+
+/// Worker thread body: renders natively first (issue #47) and only
+/// touches the JVM daemon for diagram types the native renderer does
+/// not implement — and only when `java` and `plantuml.jar` are both
+/// present. Owns the daemon, serializes render requests, and reports
+/// outcomes on the result channel. Runs entirely off the UI thread —
+/// the editor never waits on a render.
 pub(crate) fn worker_loop(
     jobs: Receiver<Job>,
     results: Sender<Outcome>,
-    jar: PathBuf,
-    java: PathBuf,
+    jvm: Jvm,
     config: RenderConfig,
 ) {
     let mut daemon: Option<Daemon> = None;
@@ -133,6 +172,39 @@ pub(crate) fn worker_loop(
             // Shutdown: leaving the loop drops `daemon`, killing the
             // child (issue #4 change 2).
             break;
+        };
+        // Issue #47: native first. Deterministic failures (syntax
+        // errors, missing `@start` block) never pay JVM startup, and
+        // `Unsupported`/`Empty` fall back to the daemon only when one
+        // is installed.
+        match native::render_png(&source) {
+            Ok(bytes) => {
+                let _ = results.send(Outcome::Rendered { key, bytes });
+                continue;
+            }
+            Err(err) => {
+                if native::route(&err, jvm.ready()) == Route::FallbackJvm {
+                    // Fall through to the JVM daemon below.
+                } else {
+                    let mut error = err.reason();
+                    if matches!(err, NativeError::Unsupported(_) | NativeError::Empty) {
+                        // `route` surfaces these only when no JVM is ready.
+                        error.push_str(". ");
+                        error.push_str(&jvm.missing_note());
+                    }
+                    let _ = results.send(Outcome::Failed { key, error });
+                    continue;
+                }
+            }
+        }
+        // ----- JVM fallback path (issue #4): daemon flow unchanged -----
+        let (Some(java), Some(jar)) = (jvm.java.clone(), jvm.jar.clone()) else {
+            // Unreachable: `route` falls back only when the JVM is ready.
+            let _ = results.send(Outcome::Failed {
+                key,
+                error: "JVM fallback requested but java or plantuml.jar is missing".to_string(),
+            });
+            continue;
         };
         let prepared = ensure_smetana(&source, config.smetana);
         let respawn = match &mut daemon {
@@ -185,23 +257,13 @@ impl PlantumlEngine {
         let config = RenderConfig {
             smetana: !probes.dot,
         };
-        let blocked = if probes.java.is_none() {
-            Some(Unavailable::JavaMissing)
-        } else if probes.jar.is_none() {
-            Some(Unavailable::JarMissing {
-                path: probes
-                    .jar_expected
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(JAR_FILENAME)),
-            })
-        } else {
-            None
-        };
         Self {
             config,
-            java: probes.java.clone(),
-            jar: probes.jar.clone(),
-            blocked,
+            jvm: Jvm {
+                java: probes.java,
+                jar: probes.jar,
+                jar_expected: probes.jar_expected,
+            },
             tx: None,
             rx: None,
             worker: None,
@@ -214,11 +276,9 @@ impl PlantumlEngine {
 
     /// Submit render jobs for every `plantuml` block (at any nesting)
     /// that is neither cached nor already in flight. Idempotent; the
-    /// app calls this before each frame's snapshot.
+    /// app calls this before each frame's snapshot. Since issue #47
+    /// this always runs — the native path needs no prerequisites.
     pub fn ensure_requests(&mut self, blocks: &[Block]) {
-        if self.blocked.is_some() {
-            return;
-        }
         let mut sources = Vec::new();
         collect_plantuml(blocks, &mut sources);
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,18 +311,12 @@ impl PlantumlEngine {
         }
         let (jtx, jrx) = mpsc::channel();
         let (otx, orx) = mpsc::channel();
-        // Not blocked ⇒ both probes resolved (see `with_probes`).
-        let jar = self
-            .jar
-            .clone()
-            .expect("unblocked engine always has a jar");
-        let java = self
-            .java
-            .clone()
-            .expect("unblocked engine always has java");
+        // The worker renders natively first; the JVM config only tells
+        // it whether a fallback daemon is available (issue #47).
+        let jvm = self.jvm.clone();
         let config = self.config;
         let worker =
-            std::thread::spawn(move || worker_loop(jrx, otx, jar, java, config));
+            std::thread::spawn(move || worker_loop(jrx, otx, jvm, config));
         self.tx = Some(jtx);
         self.rx = Some(orx);
         self.worker = Some(worker);

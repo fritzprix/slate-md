@@ -15,7 +15,7 @@ Markdown source (editor buffer, GPUI editor state)
   │     │
   │     ├─► markdown_render/                → gpui elements (typography chips, syntect code highlight)
   │     │      │
-  │     │      ├─► plantuml/                → java -jar plantuml.jar -pipe (worker thread, SHA-256 cache)
+  │     │      ├─► plantuml/                → native plantuml-core+resvg render, JVM daemon fallback (worker thread, SHA-256 cache)
   │     │      └─► surfaces.rs              → merman + latex-rust → PNG (worker thread, SHA-256 cache)
   │     │             └─► PNG bytes → gpui `img` element (figure card / inline slot)
   │     │
@@ -26,7 +26,7 @@ Markdown source (editor buffer, GPUI editor state)
 
 - **UI layer**: `src/app.rs` + `src/app/` — GPUI views only, no business logic.
 - **Pure core (no GPUI)**: `doc`, `view_mode`, `workspace`, `close_flow`, `scroll_sync`, `rendered`, `markdown` — fully unit-testable.
-- **Render pipelines**: `plantuml/` (JVM daemon) and `surfaces.rs` (pure-Rust Mermaid/LaTeX engines); both cache by SHA-256 of (kind, source) and degrade gracefully.
+- **Render pipelines**: `plantuml/` (native renderer + JVM daemon fallback) and `surfaces.rs` (pure-Rust Mermaid/LaTeX engines); both cache by SHA-256 of (kind, source) and degrade gracefully.
 - **Persistence**: plain `.md`/`.markdown` files on disk. `Document` owns the path + text as last written; dirty state = live editor text ≠ on-disk text. No database.
 
 ---
@@ -69,7 +69,8 @@ slate-md/
 │   ├── plantuml.rs              # PlantUML daemon pipeline orchestrator (facade)
 │   └── plantuml/                # Submodules (split, issue #28)
 │       ├── cache.rs             # SHA-256-keyed render cache
-│       ├── daemon.rs            # `java -jar plantuml.jar -pipe` child process lifecycle
+│       ├── daemon.rs            # `java -jar plantuml.jar -pipe` fallback daemon lifecycle + worker loop
+│       ├── native.rs            # plantuml-core + resvg native render path (issue #47)
 │       ├── png.rs               # PNG stream framing (signature → IEND)
 │       ├── probe.rs             # One-shot Graphviz `dot` probe at engine construction
 │       ├── smetana.rs           # `!pragma layout smetana` injection when dot is absent
@@ -94,7 +95,7 @@ slate-md/
 | `src/surfaces.rs` | Math/Mermaid surfaces | merman + latex-rust on one worker thread; SHA-256 (kind, source) cache; no resubmit of failures |
 | `src/markdown.rs` | Parser facade | `parse` → `Block` tree; GFM = tables/strikethrough/task lists; alerts/footnotes/etc. skipped defensively |
 | `src/markdown_render.rs` | Renderer facade | Serif body probing, flex-wrap chips, syntect code runs, raw HTML dimmed, `[image: alt]` placeholder |
-| `src/plantuml.rs` | PlantUML pipeline | Persistent `-pipe` daemon, clean restart on crash, PNG caching, smetana fallback |
+| `src/plantuml.rs` | PlantUML pipeline | Native plantuml-core+resvg render with JVM daemon fallback, clean restart on crash, PNG caching, smetana fallback |
 | `Cargo.toml` | Dependency policy | Pinned versions + rationale comments tied to issues #1/#2/#4/#5/#9 |
 | `.github/workflows/ci.yml` | CI | `cargo check` + `cargo test` on `ubuntu-latest` + `windows-latest` for push/PR to `main` |
 
