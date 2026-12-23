@@ -63,3 +63,18 @@ merman = { version = "0.13", features = ["png", "bundled-fonts", "parity-svg"] }
 # font discovery and no network. Version-pinned to merman's own
 # dependency so the two unify on one crate instance.
 merman-export = { version = "0.13", features = ["bundled-fonts"] }
+
+# Issue #41: metadata for `cargo deb`, which packages the `.deb` in the
+# release pipeline. The crate has no `authors` field, so maintainer and
+# copyright are set explicitly. `depends` is deliberately absent: cargo-deb
+# computes the runtime dependency list automatically with dpkg-shlibdeps
+# against the built binary (wayland/x11/vulkan/fontconfig/libc/...).
+[package.metadata.deb]
+maintainer = "fritzprix <innocentevil0914@gmail.com>"
+copyright = "2026, fritzprix"
+section = "editors"
+priority = "optional"
+# Omit cargo-deb's default "-1" packaging revision so the .deb version
+# equals the release tag version exactly (v0.2.0 -> 0.2.0).
+revision = ""
+extended-description = "Lightweight native Markdown editor with live preview and offline Mermaid, PlantUML, and LaTeX rendering."

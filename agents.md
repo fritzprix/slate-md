@@ -33,7 +33,7 @@
 | **Check** | `cargo check` | Fast compile gate (mirrors CI) |
 | **Lint / Format** | `cargo fmt` · `cargo clippy` | fmt = rustfmt defaults; clippy not yet in CI |
 | **Validation** | `cargo check && cargo test` | What CI runs on ubuntu + windows |
-| **Release** | `git tag vX.Y.Z && git push origin vX.Y.Z` | GH Actions builds Win/mac/Linux + publishes the GitHub Release (workflows.md) |
+| **Release** | `git tag vX.Y.Z && git push origin vX.Y.Z` | GH Actions builds Win/mac/Linux archives + installers (exe/DMG/AppImage/deb) + publishes the GitHub Release (workflows.md) |
 
 ---
 
