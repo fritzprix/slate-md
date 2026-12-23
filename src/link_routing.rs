@@ -246,10 +246,18 @@ mod tests {
                 fragment: None,
             }
         );
+        // Absolute paths resolve as-is. `Path::is_absolute` is
+        // platform-dependent (a `/...` path carries no prefix on
+        // Windows), so use a platform-appropriate absolute root.
+        let abs = if cfg!(windows) {
+            "C:\\abs\\notes.MD"
+        } else {
+            "/abs/notes.MD"
+        };
         assert_eq!(
-            classify("/abs/notes.MD", None),
+            classify(abs, None),
             LinkTarget::LocalFile {
-                path: PathBuf::from("/abs/notes.MD"),
+                path: PathBuf::from(abs),
                 fragment: None,
             }
         );

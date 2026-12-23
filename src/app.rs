@@ -161,10 +161,14 @@ pub struct SlateApp {
     /// Issue #64: heading anchor store for the Full Rendered pane —
     /// wraps the `ScrollHandle` `#md-preview` tracks.
     rendered_store: markdown_render::AnchorStore,
-    /// Issue #64: a `#fragment` awaiting its heading — set when a local
-    /// file link with a fragment opens a document, consumed (scroll +
-    /// clear) in `render` once the new document's anchors exist.
-    pending_fragment: Option<String>,
+    /// Issue #64: a `#fragment` awaiting its heading, queued together
+    /// with the target document's path — set when a local file link
+    /// with a fragment is clicked, consumed (scroll + clear) in
+    /// `render` only once that exact document is current (the
+    /// dirty-close dialog may keep another document open in the
+    /// meantime), and dropped by `open_file` when a different document
+    /// is opened instead.
+    pending_fragment: Option<(PathBuf, String)>,
 }
 
 impl SlateApp {
@@ -394,7 +398,13 @@ impl SlateApp {
                 self.active_anchor_store().scroll_to(&id, window, cx);
             }
             LinkTarget::LocalFile { path, fragment } => {
-                self.pending_fragment = fragment;
+                // Queue the fragment with its target path: the
+                // dirty-close dialog may keep the old document open
+                // for a while, and `render` consumes the queue only
+                // once this exact document is current.
+                if let Some(fragment) = fragment {
+                    self.pending_fragment = Some((path.clone(), fragment));
+                }
                 self.request_open_file(path, window, cx);
             }
             LinkTarget::Ignored => {}
@@ -406,6 +416,17 @@ impl SlateApp {
         // (e.g. reached through the close dialog) is folded into the
         // buffer before the document is swapped.
         self.commit_block_edit(window, cx);
+        // Issue #64: opening a different document abandons a queued
+        // link fragment aimed at some other target — drop it so it
+        // cannot fire on a document the user did not reach through
+        // the link.
+        let stale_fragment = self
+            .pending_fragment
+            .as_ref()
+            .is_some_and(|(queued, _)| *queued != path);
+        if stale_fragment {
+            self.pending_fragment = None;
+        }
         // Issue #12: the diagram zoom viewer belongs to the document
         // being replaced; dismiss it before the swap.
         self.zoom_viewer = None;
@@ -599,14 +620,19 @@ impl Render for SlateApp {
             ViewMode::RawMarkdown => None,
         };
         // Issue #64: consume a fragment queued for a freshly opened
-        // local-file link. The panes above already built this
-        // document's heading anchors while constructing the preview, so
-        // a match scrolls here (ScrollAnchor defers the scroll to
-        // after this frame paints, when anchor origins are valid);
-        // a missing heading is a no-op and the queue is cleared either
-        // way so a stale fragment cannot leak into the next document.
-        if let Some(id) = self.pending_fragment.take() {
-            self.active_anchor_store().scroll_to(&id, window, cx);
+        // local-file link — but only once that exact document is the
+        // current one (while the dirty-close dialog holds the old
+        // document open, the queue must not fire against it). The
+        // panes above already built this document's heading anchors
+        // while constructing the preview, so a match scrolls here
+        // (ScrollAnchor defers the scroll to after this frame paints,
+        // when anchor origins are valid); a missing heading is a no-op
+        // and the queue entry is cleared either way.
+        if let Some((path, id)) = self.pending_fragment.clone() {
+            if self.document.as_ref().is_some_and(|doc| doc.path == path) {
+                self.pending_fragment = None;
+                self.active_anchor_store().scroll_to(&id, window, cx);
+            }
         }
         // Issue #31: one theme source (the app theme toggle, same as the
         // render palette) drives the explorer open-row tint.
