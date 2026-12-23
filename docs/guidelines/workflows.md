@@ -53,7 +53,7 @@ Precedents: issues #27 (`markdown`), #28 (`plantuml`), #29 (`markdown_render`), 
 - **Install (end users)**: Windows → run the setup `.exe`; macOS → open the `.dmg` and drag to Applications; Linux → run the `AppImage` directly or `sudo apt install ./slate-md_*.deb`.
 - **To release**: bump the `Cargo.toml` version → update `RELEASE_NOTES.md` (highlights + concrete asset names for the tag) → merge to `main` → `git tag vX.Y.Z && git push origin vX.Y.Z`.
 - **Caveats**: binaries and installers are unsigned (no certificates yet) — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings; PlantUML rendering needs a local JRE + `plantuml.jar` at runtime (graceful degradation without them). First cold tag build takes ~15–40 min per platform; rust-cache speeds up later runs.
-- Tag history: `v0.1.0`, `v0.2.0`.
+- Tag history: `v0.1.0`, `v0.2.0`, `v0.3.0`.
 
 ---
 
