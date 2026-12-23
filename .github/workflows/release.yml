@@ -168,6 +168,8 @@ jobs:
           OutputBaseFilename=slate-md-$version-windows-x86_64-setup
           WizardStyle=modern
           UninstallDisplayName={#MyAppName}
+          ; Issue #54: installer icon from the new logo in assets/.
+          SetupIconFile=assets\slate-md-icon.ico
 
           [Files]
           Source: "stage\slate-md.exe"; DestDir: "{app}"; Flags: ignoreversion

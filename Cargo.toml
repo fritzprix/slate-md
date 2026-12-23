@@ -83,6 +83,13 @@ resvg = { version = "0.49", default-features = false, features = ["text"] }
 # injected bundled-font database would be a different type.
 fontdb = "0.24"
 
+# Issue #54: build-time embedding of the Windows app icon (resource ID
+# 1, which gpui_platform_windows loads for the window icon). Build
+# dependency only — `build.rs` gates on `CARGO_CFG_TARGET_OS`, so
+# Linux and macOS builds never invoke a resource compiler.
+[build-dependencies]
+winresource = "0.1"
+
 # Issue #41: metadata for `cargo deb`, which packages the `.deb` in the
 # release pipeline. The crate has no `authors` field, so maintainer and
 # copyright are set explicitly. `depends` is deliberately absent: cargo-deb
