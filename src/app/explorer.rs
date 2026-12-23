@@ -384,6 +384,10 @@ fn recent_row(folder: PathBuf, entity: Entity<SlateApp>) -> AnyElement {
                     if let Some(config) = recent::config_dir() {
                         let _ = this.recent.save(&config);
                     }
+                    // Issue #63 (PR #73 review): the empty state renders
+                    // from `recent`, so notify now — otherwise the dropped
+                    // row lingers until an unrelated event redraws.
+                    cx.notify();
                 }
             })
         })
