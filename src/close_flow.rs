@@ -12,6 +12,9 @@ use std::path::PathBuf;
 /// link-style action; no card, illustration, or button (decision #9).
 pub const EXPLORER_EMPTY_HINT: &str = "No folder open.";
 pub const EXPLORER_EMPTY_ACTION: &str = "Open Folder…";
+/// Issue #63: heading above the recently-opened-folders rows in the
+/// explorer empty state (hidden when the list is empty).
+pub const EXPLORER_RECENT_HEADING: &str = "Recent";
 /// Document bar while no document is open (`empty-state-option-b`).
 pub const DOCBAR_NO_DOCUMENT: &str = "— no document —";
 /// Document-pane empty state (`empty-state-option-b`; §5.1 copy).
