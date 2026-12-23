@@ -390,7 +390,10 @@ impl SlateApp {
                         .h_full()
                         .border_r_1()
                         .border_color(rgb(HAIRLINE))
-                        .child(Editor::new(&self.editor_state)),
+                        // Issue #49: the multi-line `Input` defaults to
+                        // `h_auto` with a 2-row minimum; a relative height
+                        // lets the editor fill the pane.
+                        .child(Editor::new(&self.editor_state).h(relative(1.))),
                 )
                 .child(preview.expect("preview built for SplitEdit"))
                 .into_any_element(),
@@ -404,7 +407,8 @@ impl SlateApp {
                         .id("editor-raw")
                         .flex_1()
                         .h_full()
-                        .child(Editor::new(&self.editor_state)),
+                        // Issue #49: same fix as `#editor-half` above.
+                        .child(Editor::new(&self.editor_state).h(relative(1.))),
                 )
                 .into_any_element(),
             ViewMode::FullRendered => div()
