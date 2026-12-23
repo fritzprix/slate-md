@@ -220,10 +220,15 @@ pub(crate) fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
         surfaces: ctx.surfaces,
         tight: false,
     };
+    // Issue #59: `min_w_0` lifts the content column's automatic
+    // min-content minimum so long blockquote lines wrap inside the
+    // pane instead of clipping at the right edge (same technique as
+    // `Inline::Text` and the list-item content column).
     let mut column = div()
         .flex()
         .flex_col()
         .flex_1()
+        .min_w_0()
         .pl(px(16.0))
         .text_color(rgb(ctx.pal.quote_ink));
     for block in children {
@@ -279,7 +284,10 @@ pub(crate) fn list_item_row(
     index: usize,
     ctx: &Ctx,
 ) -> AnyElement {
-    let mut row = div().flex().flex_row().items_baseline();
+    // Issue #59: `items_baseline` aligns the marker to the *bottom* of
+    // a multi-line item in GPUI; `items_start` keeps the bullet (or
+    // task checkbox) on the item's first line.
+    let mut row = div().flex().flex_row().items_start();
     match item.task {
         Some(checked) => {
             row = row.child(task_checkbox(checked, ctx).mt(px(7.0)).mr(px(8.0)));

@@ -133,12 +133,16 @@ pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
     }
 }
 
-/// A non-wrapping inline container (emphasis / strong / strike / link)
-/// around its children. Issue #51: `min_w_0` lets the container shrink
-/// below its min-content width, so a long emphasized run wraps through
-/// its text children instead of overflowing the row.
+/// An inline container (emphasis / strong / strike / link) around its
+/// children. Issue #51: `min_w_0` lets the container shrink below its
+/// min-content width, so a long emphasized run wraps through its text
+/// children instead of overflowing the row. Issue #59: the container
+/// also wraps its own children (`.flex_wrap`) and drops the default
+/// cross-axis stretch for `.items_start` — without both, a wrapped
+/// multi-line text run stretched sibling `Inline::Code` chips to the
+/// full container height instead of keeping their single-line height.
 pub(crate) fn inline_container(children: &[Inline], ctx: &Ctx) -> Div {
-    let mut container = div().flex().flex_row().min_w_0();
+    let mut container = div().flex().flex_row().flex_wrap().items_start().min_w_0();
     for inline in children {
         container = container.child(inline_element(inline, ctx));
     }
