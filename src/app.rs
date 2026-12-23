@@ -45,6 +45,7 @@ use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
+use crate::editor_highlight;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
@@ -177,6 +178,14 @@ impl SlateApp {
         // (issue #9).
         let editor_state =
             cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
+        // Issue #72: the app-owned highlighter parses with the same scopes,
+        // names, and fold candidates as the built-in syntect backend, but
+        // runs the full parse as a debounced background task for every
+        // document size, so typing no longer reparses the document on the
+        // UI thread.
+        editor_state.update(cx, |state, cx| {
+            state.set_highlighter_factory(editor_highlight::factory(), cx);
+        });
         // `Editor` mutates `EditorState` as its own entity, so the shell view
         // is not re-rendered automatically while typing. Subscribe to the
         // state's change events and notify, which keeps the document bar's
@@ -206,6 +215,10 @@ impl SlateApp {
         // the edited block straight back into the source buffer.
         let block_editor =
             cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
+        // Issue #72: same background-parse highlighter as `editor_state`.
+        block_editor.update(cx, |state, cx| {
+            state.set_highlighter_factory(editor_highlight::factory(), cx);
+        });
         cx.subscribe_in(&block_editor, window, |this, _, ev: &InputEvent, window, cx| {
             let commits = match ev {
                 InputEvent::Blur => true,
