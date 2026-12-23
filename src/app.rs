@@ -123,6 +123,14 @@ pub struct SlateApp {
     /// Index of the block under the mouse — reveals the pencil
     /// affordance (issue #10).
     hovered_block: Option<usize>,
+    /// Issue #80: the 13 themed chrome colors resolved from the active
+    /// theme variant, refreshed at the top of every [`Render::render`]
+    /// — the chrome builders read this instead of the former light-only
+    /// `chrome.rs` constants. A variant switch through
+    /// `gpui_component::Theme::change` refreshes every window, so the
+    /// next frame repaints the chrome *and* the cached `PreviewView`
+    /// without a restart (a plain `SlateApp` notify cannot do that).
+    theme_colors: ThemeColors,
     /// Open diagram zoom viewer (issue #12), if any.
     zoom_viewer: Option<ZoomViewer>,
     /// Current document pane mode.
@@ -253,6 +261,10 @@ impl SlateApp {
             block_editor,
             editing_block: None,
             hovered_block: None,
+            // Issue #80: seed from the active variant (main.rs installs
+            // the gpui-component theme before the window opens); every
+            // `render` refreshes it from the one theme source.
+            theme_colors: ThemeColors::active(cx),
             zoom_viewer: None,
             mode: ViewMode::SplitEdit,
             workspace_root: None,
@@ -532,7 +544,7 @@ impl SlateApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
+            .bg(rgb(self.theme_colors.surface))
             .child(self.doc_bar(dirty))
             // Issue #57: a `flex_1` item defaults to `min-height: auto`
             // (CSS/Taffy semantics), which resolves to the content size —
@@ -574,7 +586,7 @@ impl SlateApp {
                         .flex_1()
                         .h_full()
                         .border_r_1()
-                        .border_color(rgb(HAIRLINE))
+                        .border_color(rgb(self.theme_colors.hairline))
                         // Issue #49: the multi-line `Input` defaults to
                         // `h_auto` with a 2-row minimum; a relative height
                         // lets the editor fill the pane.
@@ -649,6 +661,18 @@ impl Focusable for SlateApp {
 
 impl Render for SlateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Issue #80: refresh the resolved chrome colors before any
+        // builder reads them — every frame, from the one theme source
+        // (the gpui-component mode). Repaint contract: a variant switch
+        // goes through `Theme::change`/`Theme::update`, which refreshes
+        // every window; gpui then re-renders the cached `PreviewView`
+        // subtree (`window.refreshing` bypasses the view cache, gpui
+        // 0.3.0 `src/view.rs:550`) and this view re-resolves its colors
+        // below — no restart. A plain `cx.notify()` here would repaint
+        // the chrome but leave the cached preview stale, so nothing may
+        // rely on it for a variant switch (#82 owns the switcher).
+        self.theme_colors = ThemeColors::active(cx);
+        let c = self.theme_colors;
         let dirty = self.is_dirty(cx);
         let mode_bar = self.mode_bar();
         // The rendered preview (issue #2) is built once per frame for the
@@ -714,8 +738,8 @@ impl Render for SlateApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
-            .text_color(rgb(INK))
+            .bg(rgb(c.surface))
+            .text_color(rgb(c.ink))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_new_file))

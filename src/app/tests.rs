@@ -39,3 +39,82 @@ fn new_file_name_cancels_on_empty_input() {
     assert_eq!(resolve_new_file_name(""), None);
     assert_eq!(resolve_new_file_name("   \t "), None);
 }
+
+// ----- issue #80: chrome colors from the resolved theme -----
+
+#[test]
+fn builtin_light_theme_colors_match_the_former_chrome_constants() {
+    // Acceptance: built-in light renders byte-identical to the pre-change
+    // output — the resolved built-in light chrome maps to exactly the
+    // values the deleted `chrome.rs` constants carried (design doc §6).
+    use super::chrome::ThemeColors;
+    use crate::theme::{VariantKind, builtin_for};
+
+    let resolved = builtin_for(VariantKind::Light).resolve(VariantKind::Light);
+    let colors = ThemeColors::from_resolved(&resolved);
+
+    assert_eq!(
+        colors,
+        ThemeColors {
+            accent: 0x2563eb,
+            active_keycap_bg: 0x1d4ed8,
+            active_keycap_fg: 0xdbeafe,
+            active_keycap_border: 0x93c5fd,
+            panel_bg: 0xfafafa,
+            hairline: 0xe5e7eb,
+            control_border: 0xd1d5db,
+            surface: 0xffffff,
+            ink: 0x374151,
+            hover_wash: 0xf3f4f6,
+            keycap_bg: 0xf9fafb,
+            keycap_fg: 0x6b7280,
+            muted: 0x9ca3af,
+        }
+    );
+}
+
+#[test]
+fn user_theme_chrome_overrides_flow_into_theme_colors() {
+    // §3.3 through the render conversion: the user's dark chrome keys
+    // land as `u32`s; absent keys keep the built-in dark (§4.1) values.
+    use super::chrome::ThemeColors;
+    use crate::theme::{Theme, VariantKind, builtin_for};
+
+    let toml = r##"schema = 1
+id = "chrome-override"
+name = "Chrome Override"
+
+[dark.chrome]
+ink = "#ff0000"
+panel_bg = "#010203"
+"##;
+    let theme = Theme::from_toml(toml).expect("fixture validates");
+    let colors = ThemeColors::from_resolved(&theme.resolve(VariantKind::Dark));
+
+    assert_eq!(colors.ink, 0xff0000);
+    assert_eq!(colors.panel_bg, 0x010203);
+
+    let builtin =
+        ThemeColors::from_resolved(&builtin_for(VariantKind::Dark).resolve(VariantKind::Dark));
+    assert_eq!(colors.accent, builtin.accent);
+    assert_eq!(colors.hairline, builtin.hairline);
+    assert_eq!(colors.keycap_bg, builtin.keycap_bg);
+    assert_eq!(colors.muted, builtin.muted);
+}
+
+#[test]
+fn unparsable_chrome_color_falls_back_to_the_builtin() {
+    // Only reachable for a theme resolved without `validate`; the render
+    // path must degrade to the built-in value, never panic (issue #80).
+    use super::chrome::ThemeColors;
+    use crate::theme::{VariantKind, builtin_for};
+
+    let builtin =
+        ThemeColors::from_resolved(&builtin_for(VariantKind::Light).resolve(VariantKind::Light));
+    let mut resolved = builtin_for(VariantKind::Light).resolve(VariantKind::Light);
+    resolved.chrome.accent = Some("#notahex".to_string());
+    let colors = ThemeColors::from_resolved(&resolved);
+
+    assert_eq!(colors.accent, builtin.accent);
+    assert_eq!(colors.surface, builtin.surface);
+}

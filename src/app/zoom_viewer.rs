@@ -14,9 +14,11 @@ use super::*;
 // backdrop is deliberately not click-dismissed (mockup notes: "one
 // Escape/✕ to return").
 /// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
+/// Issue #80: stays built-in, like `BACKDROP` — not one of the 13 themed
+/// chrome keys. The modal bar's former `ZOOM_BAR_BG` constant is gone:
+/// the bar reads the resolved `keycap_bg` (the mockup `.mbar` gives both
+/// the same `#f9fafb` in light).
 pub(crate) const ZOOM_BACKDROP: u32 = 0x1118278C;
-/// Modal bar background (mockup `.mbar`: `#f9fafb`).
-pub(crate) const ZOOM_BAR_BG: u32 = 0xf9fafb;
 /// Modal panel: mockup `.modal` width 720px; the max height keeps the
 /// panel on-screen at 400% zoom (the body scrolls instead).
 pub(crate) const ZOOM_PANEL_W: f32 = 720.0;
@@ -169,6 +171,7 @@ impl SlateApp {
         let Some(viewer) = self.zoom_viewer.as_ref() else {
             return div().id("zoom-viewer-none").into_any_element();
         };
+        let c = self.theme_colors;
         let entity = self.entity.clone();
 
         let zoom_button = |id: &'static str, glyph: &'static str, dir: i32| {
@@ -179,12 +182,12 @@ impl SlateApp {
                 .py(px(1.))
                 .rounded_sm()
                 .border_1()
-                .border_color(rgb(CONTROL_BORDER))
-                .bg(rgb(SURFACE))
+                .border_color(rgb(c.control_border))
+                .bg(rgb(c.surface))
                 .text_sm()
-                .text_color(rgb(INK))
+                .text_color(rgb(c.ink))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER_WASH)))
+                .hover(|style| style.bg(rgb(c.hover_wash)))
                 .child(glyph)
                 .on_click(move |_, _, cx| {
                     e.update(cx, |this, cx| {
@@ -205,12 +208,12 @@ impl SlateApp {
                 .py(px(1.))
                 .rounded_sm()
                 .border_1()
-                .border_color(rgb(CONTROL_BORDER))
-                .bg(rgb(SURFACE))
+                .border_color(rgb(c.control_border))
+                .bg(rgb(c.surface))
                 .text_sm()
-                .text_color(rgb(INK))
+                .text_color(rgb(c.ink))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(HOVER_WASH)))
+                .hover(|style| style.bg(rgb(c.hover_wash)))
                 .child(ZOOM_CLOSE_GLYPH)
                 .on_click(move |_, _, cx| e.update(cx, |this, cx| this.close_zoom_viewer(cx)))
                 .into_any_element()
@@ -236,8 +239,8 @@ impl SlateApp {
                     .rounded(px(10.))
                     .shadow_2xl()
                     .border_1()
-                    .border_color(rgb(HAIRLINE))
-                    .bg(rgb(SURFACE))
+                    .border_color(rgb(c.hairline))
+                    .bg(rgb(c.surface))
                     .overflow_hidden()
                     .child(
                         div()
@@ -249,10 +252,14 @@ impl SlateApp {
                             .px(px(12.))
                             .py(px(8.))
                             .border_b_1()
-                            .border_color(rgb(HAIRLINE))
-                            .bg(rgb(ZOOM_BAR_BG))
+                            .border_color(rgb(c.hairline))
+                            // Issue #80: the modal bar reads the resolved
+                            // `keycap_bg` (the former light-only
+                            // `ZOOM_BAR_BG` constant is deleted; the
+                            // mockup gives bar and keycap the same value).
+                            .bg(rgb(c.keycap_bg))
                             .text_sm()
-                            .text_color(rgb(INK))
+                            .text_color(rgb(c.ink))
                             .child(div().id("zoom-label").child(viewer.label))
                             .child(zoom_button("zoom-out", ZOOM_OUT_GLYPH, -1))
                             .child(
@@ -272,7 +279,7 @@ impl SlateApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(rgb(SURFACE))
+                            .bg(rgb(c.surface))
                             .overflow_x_scroll()
                             .overflow_y_scroll()
                             .child(

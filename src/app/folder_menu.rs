@@ -191,6 +191,7 @@ impl SlateApp {
         };
         let entity = self.entity.clone();
         let catcher_entity = self.entity.clone();
+        let c = self.theme_colors;
         let dir = menu.dir.clone();
         let at = menu.at;
         div()
@@ -214,9 +215,9 @@ impl SlateApp {
                     .py_1()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(CONTROL_BORDER))
-                    .bg(rgb(SURFACE))
-                    .text_color(rgb(INK))
+                    .border_color(rgb(c.control_border))
+                    .bg(rgb(c.surface))
+                    .text_color(rgb(c.ink))
                     .child(
                         div()
                             .id("folder-menu-new-file")
@@ -224,7 +225,7 @@ impl SlateApp {
                             .py_1()
                             .text_sm()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(HOVER_WASH)))
+                            .hover(|style| style.bg(rgb(c.hover_wash)))
                             .child(MENU_NEW_FILE)
                             .on_click(move |_, window, cx| {
                                 entity.update(cx, |this, cx| {

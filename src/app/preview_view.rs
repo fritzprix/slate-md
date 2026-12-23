@@ -195,8 +195,13 @@ impl PreviewView {
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let blocks = self.preview_blocks(cx);
-        let dark = gpui_component::Theme::global(cx).mode.is_dark();
-        let palette = markdown_render::Palette::for_theme(dark);
+        // Issue #80: the palette is the resolved `preview` block of the
+        // active variant. This view reads the live theme mode every
+        // render; a variant switch through `Theme::change` refreshes
+        // every window, and gpui re-renders this cached subtree while
+        // `window.refreshing` — the new colors land without a restart
+        // (a plain `SlateApp` notify would leave them stale).
+        let palette = markdown_render::Palette::for_variant(active_variant(cx));
         // Issue #4: feed the local PlantUML daemon, fold finished
         // renders into the cache, and wake exactly one extra frame
         // when new images (or failures) landed.
