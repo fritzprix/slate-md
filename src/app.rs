@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::input::{Editor, EditorState, InputEvent};
+use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
@@ -136,6 +136,10 @@ pub struct SlateApp {
     pending_close: Option<PendingClose>,
     /// Open folder context menu (issue #7), if any.
     folder_menu: Option<FolderMenu>,
+    /// Issue #66: the inline new-file input pending in the explorer —
+    /// its target folder and single-line input state. `None` = no
+    /// input open; the OS new-path dialog is gone.
+    pending_new_file: Option<PendingNewFile>,
     /// Parse cache for the rendered preview (issue #2): the buffer text
     /// the cached blocks were parsed from, plus the parsed block tree.
     /// Live updates ride the existing `InputEvent` subscription; issue
@@ -255,6 +259,7 @@ impl SlateApp {
             document: None,
             pending_close: None,
             folder_menu: None,
+            pending_new_file: None,
             parse_cache: None,
             last_edit_at: None,
             // Issue #63: load the recent-folders list at startup; an
@@ -297,14 +302,19 @@ impl SlateApp {
         self.set_mode(ViewMode::FullRendered, window, cx);
     }
 
-    /// Escape closes the diagram zoom viewer when it is open
-    /// (issue #12 — the topmost overlay, and the document was never
-    /// touched), otherwise dismisses the folder context menu (issue #7,
-    /// decision #11) and commits an open inline block edit (issue #10:
-    /// "Blur / Escape / Ctrl-Cmd+Enter splices source back" — the hint
-    /// line's "cancel" names leaving edit mode; the splice is the
-    /// result).
+    /// Escape closes an open inline new-file input first (issue #66 —
+    /// the input is the most immediate UI element and Escape cancels
+    /// it without creating a file), then the diagram zoom viewer when
+    /// it is open (issue #12 — the topmost overlay, and the document
+    /// was never touched), otherwise dismisses the folder context menu
+    /// (issue #7, decision #11) and commits an open inline block edit
+    /// (issue #10: "Blur / Escape / Ctrl-Cmd+Enter splices source back"
+    /// — the hint line's "cancel" names leaving edit mode; the splice
+    /// is the result).
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_new_file(cx) {
+            return;
+        }
         if self.zoom_viewer.is_some() {
             self.close_zoom_viewer(cx);
             return;

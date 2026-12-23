@@ -2,6 +2,7 @@ use gpui::{
     div, px, rgb, AnyElement, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Styled, Window,
 };
+use gpui_component::input::Input;
 use super::*;
 
 /// Open-file row tint, light theme (design doc §6).
@@ -70,6 +71,9 @@ impl SlateApp {
         self.expanded = HashSet::from([dir]);
         self.selected_folder = None;
         self.folder_menu = None;
+        // Issue #66: a pending inline new-file input targets the old
+        // workspace's folder — it cannot survive the switch.
+        self.pending_new_file = None;
         cx.notify();
     }
 
@@ -232,8 +236,31 @@ impl SlateApp {
         dirty: bool,
     ) -> Vec<AnyElement> {
         let mut rows = Vec::new();
+        // Issue #66: the inline new-file input for the workspace root
+        // renders at the top of the tree, indented like the root's
+        // files. Subfolders get their input in the loop below, so the
+        // two cases never double-render.
+        if self.workspace_root.as_ref() == Some(&node.path)
+            && self
+                .pending_new_file
+                .as_ref()
+                .is_some_and(|pending| pending.target == node.path)
+        {
+            rows.push(self.new_file_input_row(depth));
+        }
         for sub in &node.subdirs {
             rows.push(self.folder_row(sub, depth));
+            // Issue #66: a subfolder's input sits directly under its
+            // row, indented like that folder's files — expanded or
+            // not, the input stays visible under the folder it
+            // targets.
+            if self
+                .pending_new_file
+                .as_ref()
+                .is_some_and(|pending| pending.target == sub.path)
+            {
+                rows.push(self.new_file_input_row(depth + 1));
+            }
             if self.expanded.contains(&sub.path) {
                 rows.extend(self.tree_rows(sub, depth + 1, tint, dirty));
             }
@@ -244,6 +271,29 @@ impl SlateApp {
             rows.push(self.file_row(file, depth, is_open, is_open && dirty, tint));
         }
         rows
+    }
+
+    /// Issue #66: the inline new-file input row — a single-line
+    /// [`Input`] under the target folder's tree row, indented exactly
+    /// like that folder's file rows (`ROW_PAD_LEFT + INDENT_STEP` per
+    /// level, one step below the folder). The input state and its
+    /// Enter/Blur subscriptions live in
+    /// [`SlateApp::prompt_new_file_in`]; this only renders it.
+    pub(crate) fn new_file_input_row(&self, depth: usize) -> AnyElement {
+        let Some(pending) = self.pending_new_file.as_ref() else {
+            return div().id("new-file-input-none").into_any_element();
+        };
+        let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);
+        div()
+            .id("explorer-new-file-input-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .py(px(2.))
+            .pl(px(indent))
+            .pr(px(ROW_PAD_LEFT))
+            .child(Input::new(&pending.input))
+            .into_any_element()
     }
 
     /// One folder row (`explorer-state-option-b`): chevron (▾ expanded /
