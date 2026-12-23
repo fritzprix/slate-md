@@ -123,7 +123,11 @@ impl SlateApp {
             .border_dashed()
             .border_color(rgb(c.accent))
             .bg(rgb(c.surface))
-            .child(div().min_h(px(48.)).child(Editor::new(&self.block_editor)))
+            .child(
+                div().min_h(px(48.)).child(
+                    Editor::new(&self.block_editor).gutter_style(self.editor_gutter.clone()),
+                ),
+            )
             .child(
                 div()
                     .id("inline-block-hint")
