@@ -26,12 +26,16 @@
 //! - Raw HTML renders as dimmed monospace source text; images render as
 //!   a `[image: alt]` chip (no image pipeline is in #2's scope).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::Theme;
 
+use crate::link_routing::AnchorIds;
 use crate::markdown::Block;
 use crate::plantuml::Diagrams;
 use crate::surfaces::Surfaces;
@@ -51,6 +55,56 @@ pub(crate) use code::*;
 pub(crate) use inlines::*;
 pub(crate) use palette::*;
 
+/// Issue #64: the link-click dispatcher handed to the render layer —
+/// one resolved destination, plus the window/app handles the dispatch
+/// needs. The app layer builds it per frame from a weak `SlateApp`
+/// handle; routing itself lives in `SlateApp::route_link_click`.
+pub type LinkDispatcher = Arc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Issue #64: per-mode heading anchor store for the rendered preview.
+/// The heading renderer registers one `ScrollAnchor` per heading each
+/// frame, keyed by its deduplicated anchor id; a `#fragment` link click
+/// looks the id up here and scrolls the tracked [`ScrollHandle`] to it.
+/// Split Edit wraps the synced preview pane's handle; Full Rendered
+/// wraps `#md-preview`'s.
+pub struct AnchorStore {
+    /// The scrollable container's handle (`track_scroll`-tracked).
+    pub handle: ScrollHandle,
+    /// Anchor id → this frame's anchor; re-registered every frame.
+    pub anchors: RefCell<HashMap<String, ScrollAnchor>>,
+    /// Per-frame heading-id dedup state (first `intro` → `intro`,
+    /// later duplicates → `intro-1`, `intro-2`, …).
+    pub ids: RefCell<AnchorIds>,
+}
+
+impl AnchorStore {
+    pub fn new(handle: ScrollHandle) -> Self {
+        Self {
+            handle,
+            anchors: RefCell::new(HashMap::new()),
+            ids: RefCell::new(AnchorIds::new()),
+        }
+    }
+
+    /// Clear the per-frame state. Callers invoke this exactly once per
+    /// frame, before the frame's blocks are rendered (the assignment
+    /// order is deterministic, so ids stay stable across frames for an
+    /// unchanged document).
+    pub fn reset_frame(&self) {
+        self.ids.borrow_mut().clear();
+        self.anchors.borrow_mut().clear();
+    }
+
+    /// Scroll to the heading with anchor `id`, if it rendered this
+    /// frame; a missing id (a fragment the document does not have)
+    /// does nothing (issue #64).
+    pub fn scroll_to(&self, id: &str, window: &mut Window, cx: &mut App) {
+        if let Some(anchor) = self.anchors.borrow().get(id) {
+            anchor.scroll_to(window, cx);
+        }
+    }
+}
+
 /// Builds the scrollable rendered-preview pane for `blocks`.
 ///
 /// The pane is a vertically scrolling surface holding the centered,
@@ -65,6 +119,8 @@ pub fn preview(
     palette: &Palette,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
+    on_link: &LinkDispatcher,
+    store: &AnchorStore,
     cx: &App,
 ) -> impl IntoElement {
     let root = div()
@@ -77,13 +133,17 @@ pub fn preview(
         .flex()
         .flex_col()
         .items_center();
-    root.child(column(blocks, palette, diagrams, surfaces, cx))
+    root.child(column(
+        blocks, palette, diagrams, surfaces, on_link, store, cx,
+    ))
 }
 
-/// Reset per-frame code-block ids. Call once before rendering a set of
-/// blocks individually (Full Rendered inline-edit rows, issue #10).
+/// Reset per-frame code-block and link ids. Call once before rendering
+/// a set of blocks individually (Full Rendered inline-edit rows,
+/// issue #10; issue #64 link ids).
 pub fn begin_render() {
     CODE_ID_SEQ.store(0, Ordering::Relaxed);
+    LINK_ID_SEQ.store(0, Ordering::Relaxed);
 }
 
 /// Empty measure-capped column with the confirmed body typography.
@@ -114,6 +174,8 @@ pub fn render_block(
     palette: &Palette,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
+    on_link: &LinkDispatcher,
+    store: &AnchorStore,
     cx: &App,
 ) -> AnyElement {
     let mono = Theme::global(cx).mono_font_family.clone();
@@ -123,6 +185,8 @@ pub fn render_block(
         diagrams,
         surfaces,
         tight: false,
+        on_link: on_link.clone(),
+        store,
     };
     block_element(block, &ctx)
 }
@@ -138,6 +202,8 @@ pub fn column(
     palette: &Palette,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
+    on_link: &LinkDispatcher,
+    store: &AnchorStore,
     cx: &App,
 ) -> AnyElement {
     // Code-block scroll containers need unique element ids within the
@@ -151,6 +217,8 @@ pub fn column(
         diagrams,
         surfaces,
         tight: false,
+        on_link: on_link.clone(),
+        store,
     };
 
     let mut column = measure_column(palette, cx);

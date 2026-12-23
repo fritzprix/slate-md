@@ -45,6 +45,7 @@ use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
+use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
 use crate::plantuml;
@@ -159,6 +160,20 @@ pub struct SlateApp {
     /// render worker, its SHA-256 cache, and the per-frame snapshot
     /// the rendered preview consumes.
     surfaces: surfaces::SurfaceEngine,
+    /// Issue #64: heading anchor store for the Split Edit preview —
+    /// wraps `preview_scroll`, the handle the synced pane tracks.
+    split_store: markdown_render::AnchorStore,
+    /// Issue #64: heading anchor store for the Full Rendered pane —
+    /// wraps the `ScrollHandle` `#md-preview` tracks.
+    rendered_store: markdown_render::AnchorStore,
+    /// Issue #64: a `#fragment` awaiting its heading, queued together
+    /// with the target document's path — set when a local file link
+    /// with a fragment is clicked, consumed (scroll + clear) in
+    /// `render` only once that exact document is current (the
+    /// dirty-close dialog may keep another document open in the
+    /// meantime), and dropped by `open_file` when a different document
+    /// is opened instead.
+    pending_fragment: Option<(PathBuf, String)>,
 }
 
 impl SlateApp {
@@ -221,6 +236,11 @@ impl SlateApp {
             focus_handle,
             resize_state,
             editor_state,
+            // Issue #64: the Split store shares `preview_scroll`'s state
+            // (ScrollHandle clones share the underlying Rc state, the
+            // same mechanism `track_scroll` uses). Declared before the
+            // field move below.
+            split_store: markdown_render::AnchorStore::new(preview_scroll.clone()),
             preview_scroll,
             seen_preview_y: 0.0,
             block_editor,
@@ -246,6 +266,8 @@ impl SlateApp {
             },
             plantuml: plantuml::PlantumlEngine::new(),
             surfaces: surfaces::SurfaceEngine::new(),
+            rendered_store: markdown_render::AnchorStore::new(ScrollHandle::new()),
+            pending_fragment: None,
         }
     }
 
@@ -307,6 +329,10 @@ impl SlateApp {
         // a mode switch — clear the debounce window so the next render
         // parses instead of reusing a stale tree.
         self.last_edit_at = None;
+        // Issue #64: a fragment queued for a document that never opened
+        // (the close dialog was dismissed, or the target has no
+        // heading) must not fire on the next document.
+        self.pending_fragment = None;
         cx.notify();
     }
 
@@ -354,11 +380,67 @@ impl SlateApp {
         }
     }
 
+    /// Issue #64: the anchor store the current mode's preview renders
+    /// its headings into — Split Edit uses the synced pane's handle,
+    /// Full Rendered the standalone `#md-preview` pane.
+    fn active_anchor_store(&self) -> &markdown_render::AnchorStore {
+        match self.mode {
+            ViewMode::FullRendered => &self.rendered_store,
+            _ => &self.split_store,
+        }
+    }
+
+    /// Issue #64: route one rendered-view link click. Pure
+    /// classification lives in [`link_routing::classify`]; this method
+    /// performs the side effect for each target kind:
+    /// - external `http(s)`/`mailto` → OS default handler;
+    /// - `#fragment` → scroll the active preview's matching heading
+    ///   (a missing heading does nothing);
+    /// - local Markdown file → open it (through the usual dirty check)
+    ///   and queue its `#fragment` for a scroll once the new document
+    ///   renders;
+    /// - anything else → do nothing.
+    fn route_link_click(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The document's *folder* (not its file path) is what relative
+        // links resolve against (issue #64 review G3).
+        let doc_folder = self.document.as_ref().and_then(|doc| doc.path.parent());
+        match link_routing::classify(&dest, doc_folder) {
+            LinkTarget::External(url) => {
+                cx.open_url(&url);
+            }
+            LinkTarget::Anchor(id) => {
+                self.active_anchor_store().scroll_to(&id, window, cx);
+            }
+            LinkTarget::LocalFile { path, fragment } => {
+                // Queue the fragment with its target path: the
+                // dirty-close dialog may keep the old document open
+                // for a while, and `render` consumes the queue only
+                // once this exact document is current.
+                if let Some(fragment) = fragment {
+                    self.pending_fragment = Some((path.clone(), fragment));
+                }
+                self.request_open_file(path, window, cx);
+            }
+            LinkTarget::Ignored => {}
+        }
+    }
+
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Issue #10: idempotent guard — an inline block edit left open
         // (e.g. reached through the close dialog) is folded into the
         // buffer before the document is swapped.
         self.commit_block_edit(window, cx);
+        // Issue #64: opening a different document abandons a queued
+        // link fragment aimed at some other target — drop it so it
+        // cannot fire on a document the user did not reach through
+        // the link.
+        let stale_fragment = self
+            .pending_fragment
+            .as_ref()
+            .is_some_and(|(queued, _)| *queued != path);
+        if stale_fragment {
+            self.pending_fragment = None;
+        }
         // Issue #12: the diagram zoom viewer belongs to the document
         // being replaced; dismiss it before the swap.
         self.zoom_viewer = None;
@@ -551,6 +633,21 @@ impl Render for SlateApp {
             ViewMode::FullRendered => Some(self.full_rendered_pane(cx)),
             ViewMode::RawMarkdown => None,
         };
+        // Issue #64: consume a fragment queued for a freshly opened
+        // local-file link — but only once that exact document is the
+        // current one (while the dirty-close dialog holds the old
+        // document open, the queue must not fire against it). The
+        // panes above already built this document's heading anchors
+        // while constructing the preview, so a match scrolls here
+        // (ScrollAnchor defers the scroll to after this frame paints,
+        // when anchor origins are valid); a missing heading is a no-op
+        // and the queue entry is cleared either way.
+        if let Some((path, id)) = self.pending_fragment.clone() {
+            if self.document.as_ref().is_some_and(|doc| doc.path == path) {
+                self.pending_fragment = None;
+                self.active_anchor_store().scroll_to(&id, window, cx);
+            }
+        }
         // Issue #31: one theme source (the app theme toggle, same as the
         // render palette) drives the explorer open-row tint.
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
