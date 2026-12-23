@@ -6235,6 +6235,7 @@ dependencies = [
  "resvg",
  "sha2 0.10.9",
  "syntect",
+ "two-face",
  "winresource",
 ]
 

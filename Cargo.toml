@@ -37,6 +37,16 @@ syntect = { version = "5.3", default-features = false, features = [
     "regex-fancy",
 ] }
 
+# Issue #72: syntax *definitions* for the app-side source-editor
+# highlighter (`src/editor_highlight.rs`). gpui-component's built-in
+# highlighter parses with two-face's `extra_newlines` set; pinning the
+# same version and features unifies on that one instance, so colors do
+# not change when the highlighter moves into the app. `syntect-fancy`
+# keeps it pure Rust (`regex-fancy`) — the toolchain-free rule holds.
+two-face = { version = "0.4.5", default-features = false, features = [
+    "syntect-fancy",
+] }
+
 # Issue #4: SHA-256 content-hash cache keys for the local PlantUML
 # daemon pipeline. Pure Rust (no C toolchain), same constraint as the
 # syntect pin above.

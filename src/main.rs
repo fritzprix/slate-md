@@ -17,6 +17,7 @@
 mod app;
 mod close_flow;
 mod doc;
+mod editor_highlight;
 mod link_routing;
 mod markdown;
 mod markdown_render;
