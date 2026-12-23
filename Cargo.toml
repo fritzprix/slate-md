@@ -5,7 +5,7 @@ edition = "2024"
 description = "Lightweight native Markdown editor built with GPUI (Mermaid, PlantUML, LaTeX)"
 license = "MIT"
 repository = "https://github.com/fritzprix/slate-md"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 # Pinned per issue #1: gpui 0.3.0 pairs exactly with gpui-component 1.0.0
@@ -63,6 +63,25 @@ merman = { version = "0.13", features = ["png", "bundled-fonts", "parity-svg"] }
 # font discovery and no network. Version-pinned to merman's own
 # dependency so the two unify on one crate instance.
 merman-export = { version = "0.13", features = ["bundled-fonts"] }
+
+# Issue #47: native PlantUML renderer (pure Rust). The default
+# `graphviz` feature pulls graphviz-pure, a C-free Graphviz port, so
+# `dot`-based layouts work without host Graphviz; the EPL-2.0 notice
+# lives in THIRD-PARTY-NOTICES.md.
+plantuml-core = "0.6"
+
+# Issue #47: rasterization of the native renderer's SVG output. The
+# `text` feature enables usvg's font-aware layout; the default features
+# also enable raster-images/svgz/system-fonts, which this path does not
+# need (merman may still unify them in — feature unification is cargo's
+# business, the direct choice stays minimal). Version aligned with the
+# resvg/usvg already in the tree via merman.
+resvg = { version = "0.49", default-features = false, features = ["text"] }
+
+# Issue #47: usvg's `Options.fontdb` is a `fontdb::Database`, so the
+# version here must be the exact one usvg resolves (0.24) or the
+# injected bundled-font database would be a different type.
+fontdb = "0.24"
 
 # Issue #41: metadata for `cargo deb`, which packages the `.deb` in the
 # release pipeline. The crate has no `authors` field, so maintainer and

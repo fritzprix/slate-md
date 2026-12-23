@@ -9,7 +9,7 @@
 ## 📌 Project Overview
 - **Name**: `slate-md`
 - **Purpose**: Lightweight native Markdown editor with live preview and local Mermaid / PlantUML / LaTeX rendering — offline-first, no network, toolchain-free build.
-- **Tech Stack**: Rust (edition 2024; effective MSRV 1.99 via latex-rust 3.0.3) · GPUI 0.3.0 + gpui-component 1.0.0 (pinned pair, issue #1) · pulldown-cmark 0.13 · syntect 5.3 (`regex-fancy`) · merman 0.13 + merman-export · latex-rust 3.0 · sha2 0.10 · PlantUML via local JVM daemon.
+- **Tech Stack**: Rust (edition 2024; effective MSRV 1.99 via latex-rust 3.0.3) · GPUI 0.3.0 + gpui-component 1.0.0 (pinned pair, issue #1) · pulldown-cmark 0.13 · syntect 5.3 (`regex-fancy`) · merman 0.13 + merman-export · latex-rust 3.0 · sha2 0.10 · PlantUML via native plantuml-core + resvg (JVM daemon fallback).
 
 ---
 

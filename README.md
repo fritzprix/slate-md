@@ -13,7 +13,7 @@ Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), feat
 - **100% offline diagrams & math** — all rendering runs locally on background worker threads with SHA-256 content-hash caching (no network requests):
   - **Mermaid** (` ```mermaid `) — pure-Rust headless rendering via `merman` + `merman-export` with bundled fonts.
   - **LaTeX math** (`$...$` inline and `$$...$$` display) — pure-Rust rendering via `latex-rust` with embedded STIX Two Math font.
-  - **PlantUML** (` ```plantuml `) — persistent local JVM daemon (`java -jar plantuml.jar -pipe -tpng`) with automatic pure-Java Smetana layout fallback when Graphviz `dot` is absent, and graceful degradation when Java or `plantuml.jar` is unavailable.
+  - **PlantUML** (` ```plantuml `) — rendered natively in-process (`plantuml-core` + `resvg`, no JVM or `plantuml.jar` needed for the common diagram families), with a persistent local JVM daemon (`java -jar plantuml.jar -pipe -tpng`) as fallback for diagram types the native renderer lacks, and graceful degradation with a one-line hint when neither is available.
 - **Diagram zoom viewer** — click any rendered Mermaid or PlantUML diagram to inspect it in a modal overlay with 25%–400% zoom controls (`Escape` or `✕` to close).
 
 ## Keyboard Shortcuts
@@ -31,7 +31,11 @@ Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), feat
 
 ## Optional: PlantUML Setup
 
-Mermaid and LaTeX math work out of the box with no external dependencies. To render `plantuml` code blocks locally:
+Mermaid, LaTeX math, and the common PlantUML diagram families (sequence,
+class, component, activity, and more) work out of the box with no external
+dependencies — they render natively in-process. A few diagram types (for
+example `timing`, `pie`, `nwdiag`) still use the JVM daemon fallback; to
+enable them locally:
 
 1. Install a Java Runtime (`java` available on `PATH`).
 2. Download `plantuml.jar` from the [PlantUML Releases](https://github.com/plantuml/plantuml/releases) page.
@@ -43,7 +47,7 @@ Mermaid and LaTeX math work out of the box with no external dependencies. To ren
 | macOS | `~/Library/Application Support/slate-md/plantuml.jar` |
 | Linux | `$XDG_DATA_HOME/slate-md/plantuml.jar` (default: `~/.local/share/slate-md/plantuml.jar`) |
 
-Graphviz (`dot`) is optional — when absent from `PATH`, `slate-md` automatically injects `!pragma layout smetana` so PlantUML renders with its built-in pure-Java layout engine. If Java or `plantuml.jar` is missing, `slate-md` keeps the diagram source visible with a non-blocking hint.
+Graphviz (`dot`) is optional on both paths: the native renderer uses a pure-Rust Graphviz port, and the JVM fallback injects `!pragma layout smetana` when `dot` is absent from `PATH` so PlantUML renders with its built-in pure-Java layout engine. If Java or `plantuml.jar` is missing, diagrams the native renderer cannot handle keep their source visible with a non-blocking hint.
 
 ## Installation
 

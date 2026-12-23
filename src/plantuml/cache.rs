@@ -30,7 +30,6 @@ impl PlantumlEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        diagrams.blocked = self.blocked.clone();
         diagrams
     }
 

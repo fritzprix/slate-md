@@ -1,24 +1,33 @@
-//! Local PlantUML rendering pipeline (issue #4).
+//! Local PlantUML rendering pipeline (issues #4, #47).
 //!
-//! Fenced ```plantuml blocks are rendered 100% locally: one persistent
-//! `java -jar <app-data>/plantuml.jar -pipe -tpng` child process turns
-//! diagram source into PNG bytes, results are cached by the SHA-256 of
-//! the source, and the renderer shows cached images through gpui's `img`
-//! element. Diagram source never leaves the machine — there is no
-//! remote rendering path (Kroki or otherwise) in this module.
+//! Fenced ```plantuml blocks are rendered 100% locally: `plantuml-core`
+//! (pure Rust, default `graphviz` feature) turns diagram source into
+//! SVG in-process and `resvg` rasterizes it to PNG through the bundled
+//! Cousine faces — no JVM, no `plantuml.jar`, and no network for the
+//! diagram families the native renderer implements. Results are cached
+//! by the SHA-256 of the source, and the renderer shows cached images
+//! through gpui's `img` element. Diagram source never leaves the
+//! machine — there is no remote rendering path (Kroki or otherwise) in
+//! this module.
 //!
-//! Degradation is part of the design (issue #4 acceptance): when the
-//! JRE or the jar is missing, or the daemon fails for a diagram, the
-//! block keeps its source visible with a one-line hint instead of
-//! crashing or blocking the editor. All JVM work runs on a dedicated
-//! worker thread; the UI thread only submits requests and polls
-//! completed renders once per frame.
+//! The JVM daemon is the fallback, not the default (issue #47): diagram
+//! types `plantuml-core` does not implement yet go to a persistent
+//! `java -jar <app-data>/plantuml.jar -pipe -tpng` child process when
+//! both `java` and the jar are present, and keep their source visible
+//! with a one-line hint otherwise. Degradation is still part of the
+//! design (issue #4 acceptance): a failing diagram never crashes or
+//! blocks the editor. All render work runs on a dedicated worker
+//! thread; the UI thread only submits requests and polls completed
+//! renders once per frame.
 //!
-//! Graphviz note: PlantUML's `dot`-based layouts need Graphviz; when
-//! `dot` is absent from `PATH`, `!pragma layout smetana` is injected so
-//! PlantUML's bundled pure-Java layout engine takes over (issue #4
-//! change 3). The probe runs once at engine construction, so the render
-//! config (and therefore every cache key) is stable for the session.
+//! Graphviz note: the native path lays out `dot`-based diagrams with
+//! `graphviz-pure` (a pure-Rust Graphviz port), so host Graphviz is
+//! not needed there. The JVM fallback keeps the issue #4 behavior: when
+//! `dot` is absent from `PATH`, `!pragma layout smetana` is injected
+//! into the daemon's input so PlantUML's bundled pure-Java layout
+//! engine takes over. The probe runs once at engine construction, so
+//! the render config (and therefore every cache key) is stable for the
+//! session.
 //!
 //! Pipe framing: each request writes one `@start…@enduml` diagram to
 //! the daemon's stdin and reads stdout until a complete PNG (signature
@@ -39,6 +48,7 @@ use std::thread::JoinHandle;
 
 mod cache;
 mod daemon;
+mod native;
 mod png;
 mod probe;
 mod smetana;
@@ -47,8 +57,8 @@ mod tests;
 
 pub use smetana::is_plantuml;
 use cache::cache_key;
-use daemon::{Job, Outcome};
-use probe::{app_data_base, find_on_path, jar_path, PLANTUML_RELEASES_URL, Probes};
+use daemon::{Job, Jvm, Outcome};
+use probe::{app_data_base, find_on_path, jar_path, Probes};
 
 /// Settings that change the bytes the daemon produces. Frozen once at
 /// engine construction (the `dot` probe does not flip mid-session).
@@ -69,13 +79,12 @@ impl RenderConfig {
 
 /// Why a diagram cannot be rendered locally right now. The renderer
 /// keeps the source block visible and shows [`Unavailable::hint`].
+/// Since issue #47 the common families render natively without a JVM,
+/// so the only remaining failure is a render error whose message
+/// carries the actionable detail (install hints included).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unavailable {
-    /// No `java` executable on `PATH`.
-    JavaMissing,
-    /// No `plantuml.jar` at the expected app-data path.
-    JarMissing { path: PathBuf },
-    /// The daemon or the JVM failed for this diagram.
+    /// The renderer (native or JVM fallback) failed for this diagram.
     RenderFailed(String),
 }
 
@@ -83,12 +92,6 @@ impl Unavailable {
     /// One-line, non-blocking hint shown under the preserved source.
     pub fn hint(&self) -> String {
         match self {
-            Self::JavaMissing => "PlantUML: no Java runtime found on PATH — install a JRE to render diagrams locally; the source above is kept.".to_string(),
-            Self::JarMissing { path } => format!(
-                "PlantUML: plantuml.jar not found at {} — download it from {} and place it there; the source above is kept.",
-                path.display(),
-                PLANTUML_RELEASES_URL
-            ),
             Self::RenderFailed(msg) => {
                 format!("PlantUML render failed: {msg} — the source above is kept.")
             }
@@ -116,7 +119,6 @@ pub struct Diagrams {
     config: RenderConfig,
     entries: HashMap<[u8; 32], Arc<[u8]>>,
     failed: HashMap<[u8; 32], Unavailable>,
-    blocked: Option<Unavailable>,
 }
 
 impl Diagrams {
@@ -125,7 +127,6 @@ impl Diagrams {
             config,
             entries: HashMap::new(),
             failed: HashMap::new(),
-            blocked: None,
         }
     }
 
@@ -147,9 +148,6 @@ impl Diagrams {
         if let Some(fail) = self.failed.get(&key) {
             return DiagramView::Unavailable(fail.clone());
         }
-        if let Some(blocked) = &self.blocked {
-            return DiagramView::Unavailable(blocked.clone());
-        }
         DiagramView::Pending
     }
 }
@@ -162,11 +160,9 @@ impl Diagrams {
 /// and [`PlantumlEngine::snapshot`] — all non-blocking.
 pub struct PlantumlEngine {
     config: RenderConfig,
-    java: Option<PathBuf>,
-    jar: Option<PathBuf>,
-    /// `Some` when a local prerequisite is missing for every diagram
-    /// (probed once at construction; neither flips mid-session).
-    blocked: Option<Unavailable>,
+    /// JVM fallback availability, probed once at construction (issue
+    /// #47): the native render path needs neither entry.
+    jvm: Jvm,
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Outcome>>,
     worker: Option<JoinHandle<()>>,
