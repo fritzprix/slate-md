@@ -7,7 +7,9 @@ use super::*;
 /// One highlighted run of a code block. `text` is verbatim source —
 /// the runs concatenate back to the block's text, with line breaks as
 /// their own `"\n"` runs so callers can rebuild per-line rows.
-#[derive(Debug, PartialEq, Eq)]
+/// Issue #58 derives `Clone` so [`super::code::highlighted_runs`] can
+/// cache and hand out runs without re-highlighting.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// Hex color for the monospace chips (via [`gpui::rgb`]).
     pub color: u32,

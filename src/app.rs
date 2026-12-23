@@ -37,6 +37,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::*;
@@ -75,6 +76,15 @@ pub(crate) use explorer::*;
 pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
 pub(crate) use zoom_viewer::*;
+
+/// Issue #58: trailing debounce for the rendered preview. While editor
+/// events keep arriving (each stamping `last_edit_at`), `preview_blocks`
+/// reuses the cached parse tree instead of re-running `markdown::parse`
+/// per keystroke; a timer wake scheduled per event re-renders once
+/// editing has paused for at least this long. 180 ms sits inside the
+/// issue's 150–200 ms window — long enough to swallow a typing burst,
+/// short enough that the settle is imperceptible.
+pub(crate) const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 
 /// The root application view.
 pub struct SlateApp {
@@ -126,10 +136,16 @@ pub struct SlateApp {
     folder_menu: Option<FolderMenu>,
     /// Parse cache for the rendered preview (issue #2): the buffer text
     /// the cached blocks were parsed from, plus the parsed block tree.
-    /// Live updates ride the existing `InputEvent` subscription — the
-    /// preview re-parses whenever the text changes (frame-aligned; a
-    /// separate debounce timer is not needed at editor scale).
+    /// Live updates ride the existing `InputEvent` subscription; issue
+    /// #58 debounces the re-parse while edits flow (see
+    /// [`PREVIEW_DEBOUNCE`] and [`Self::mark_preview_edit`]).
     parse_cache: Option<(String, Vec<Block>)>,
+    /// Issue #58: timestamp of the last editor event feeding the
+    /// preview. `Some(t)` = edits are flowing: `preview_blocks` keeps
+    /// the stale cached tree while `t.elapsed() < PREVIEW_DEBOUNCE`.
+    /// `None` = the next preview refresh must parse immediately (set
+    /// by mode switches, file open, and save).
+    last_edit_at: Option<Instant>,
     /// Local PlantUML pipeline (issue #4): the persistent
     /// `plantuml.jar -pipe` daemon, its SHA-256 cache, and the
     /// per-frame snapshot the rendered preview consumes.
@@ -157,9 +173,14 @@ impl SlateApp {
         // is not re-rendered automatically while typing. Subscribe to the
         // state's change events and notify, which keeps the document bar's
         // dirty dot — and the explorer's per-row dirty dot (issue #7) —
-        // live as the buffer changes.
-        cx.subscribe(&editor_state, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        // live as the buffer changes. Issue #58 also stamps the edit time
+        // and schedules the trailing preview wake, so the expensive
+        // re-parse waits for a pause instead of running per keystroke.
+        cx.subscribe(&editor_state, |this, _, _: &InputEvent, cx| {
+            this.mark_preview_edit(cx);
+            cx.notify();
+        })
+        .detach();
         // Issue #8: proportional scroll sync (decision #10). The editor
         // state notifies on every wheel scroll (and on our own
         // programmatic writes), so observing it is the editor→preview
@@ -210,6 +231,7 @@ impl SlateApp {
             pending_close: None,
             folder_menu: None,
             parse_cache: None,
+            last_edit_at: None,
             plantuml: plantuml::PlantumlEngine::new(),
             surfaces: surfaces::SurfaceEngine::new(),
         }
@@ -269,7 +291,31 @@ impl SlateApp {
         self.zoom_viewer = None;
         self.hovered_block = None;
         self.mode = mode;
+        // Issue #58: the preview must reflect the buffer immediately on
+        // a mode switch — clear the debounce window so the next render
+        // parses instead of reusing a stale tree.
+        self.last_edit_at = None;
         cx.notify();
+    }
+
+    /// Issue #58: trailing debounce for the rendered preview. `preview_blocks`
+    /// keeps reusing the cached parse tree while edits flow (last editor
+    /// event less than [`PREVIEW_DEBOUNCE`] ago); this method stamps the
+    /// event time and schedules a wake that re-renders once editing pauses.
+    /// Wakes fired mid-burst are harmless: they only notify, and the debounce
+    /// window in `preview_blocks` still suppresses the parse. The final wake
+    /// lands `PREVIEW_DEBOUNCE` after the *last* event and triggers the fresh
+    /// parse, so the preview settles as soon as typing stops.
+    fn mark_preview_edit(&mut self, cx: &mut Context<Self>) {
+        self.last_edit_at = Some(Instant::now());
+        let entity = self.entity.clone();
+        cx.spawn(async move |_entity, cx| {
+            cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
+            cx.update(|cx| {
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            });
+        })
+        .detach();
     }
 
     /// Explorer click: a dirty document confirms before being replaced
@@ -320,6 +366,10 @@ impl SlateApp {
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(text, window, state_cx);
         });
+        // Issue #58: the programmatic `set_value` above fires editor
+        // events; clear the debounce window afterwards so the freshly
+        // opened file renders without waiting for a pause.
+        self.last_edit_at = None;
         cx.notify();
     }
 
@@ -337,6 +387,9 @@ impl SlateApp {
                 // Clearing the dirty flag does not change the buffer, so no
                 // editor change event fires; notify explicitly so the dirty
                 // dot disappears right after a successful save.
+                // Issue #58: also clear the debounce window — the issue
+                // asks for an immediate preview refresh on save.
+                self.last_edit_at = None;
                 cx.notify();
                 Ok(())
             }
