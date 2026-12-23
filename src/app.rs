@@ -48,6 +48,7 @@ use crate::doc::Document;
 use crate::markdown::{self, Block};
 use crate::markdown_render;
 use crate::plantuml;
+use crate::recent;
 use crate::rendered;
 use crate::scroll_sync;
 use crate::surfaces;
@@ -59,7 +60,7 @@ use crate::close_flow::{
     decide_close, dialog_title, CloseDecision, CloseIntent, DialogChoice, PendingClose,
     DOCBAR_NO_DOCUMENT, DOC_EMPTY_KEYCAP, DOC_EMPTY_PREFIX, DOC_EMPTY_SECOND_LINE,
     DOC_EMPTY_SUFFIX, DIALOG_CANCEL, DIALOG_DISCARD, DIALOG_SAVE, EXPLORER_EMPTY_ACTION,
-    EXPLORER_EMPTY_HINT,
+    EXPLORER_EMPTY_HINT, EXPLORER_RECENT_HEADING,
 };
 
 mod block_edit;
@@ -146,6 +147,10 @@ pub struct SlateApp {
     /// `None` = the next preview refresh must parse immediately (set
     /// by mode switches, file open, and save).
     last_edit_at: Option<Instant>,
+    /// Issue #63: recently opened folders, most recent first — shown
+    /// in the explorer empty state and persisted best-effort to the
+    /// platform config directory.
+    recent: recent::RecentFolders,
     /// Local PlantUML pipeline (issue #4): the persistent
     /// `plantuml.jar -pipe` daemon, its SHA-256 cache, and the
     /// per-frame snapshot the rendered preview consumes.
@@ -232,6 +237,13 @@ impl SlateApp {
             folder_menu: None,
             parse_cache: None,
             last_edit_at: None,
+            // Issue #63: load the recent-folders list at startup; an
+            // unresolvable config dir (or missing/invalid file) leaves
+            // the list empty.
+            recent: match recent::config_dir() {
+                Some(dir) => recent::RecentFolders::load(&dir),
+                None => recent::RecentFolders::default(),
+            },
             plantuml: plantuml::PlantumlEngine::new(),
             surfaces: surfaces::SurfaceEngine::new(),
         }

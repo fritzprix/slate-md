@@ -20,6 +20,7 @@ mod doc;
 mod markdown;
 mod markdown_render;
 mod plantuml;
+mod recent;
 mod rendered;
 mod scroll_sync;
 mod surfaces;

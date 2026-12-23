@@ -57,6 +57,13 @@ impl SlateApp {
     pub(crate) fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.tree = Some(workspace::scan_tree(&dir));
         self.workspace_root = Some(dir.clone());
+        // Issue #63: move the opened folder to the top of the recent
+        // list and persist best-effort — a failed save never blocks
+        // opening the folder.
+        self.recent.record(&dir);
+        if let Some(config) = recent::config_dir() {
+            let _ = self.recent.save(&config);
+        }
         // The root starts expanded; the selection resets to "root" so the
         // header [+ New File] button targets it until another folder is
         // clicked (issue #7).
@@ -105,10 +112,12 @@ impl SlateApp {
 
     /// Quiet explorer empty state (`empty-state-option-b`): muted
     /// one-line hint plus a link-style "Open Folder…" action; no card,
-    /// illustration, or button (decision #9).
+    /// illustration, or button (decision #9). Issue #63 adds a "Recent"
+    /// section below the link — one row per recently opened folder —
+    /// hidden entirely when the list is empty.
     pub(crate) fn explorer_empty(&self) -> AnyElement {
         let entity = self.entity.clone();
-        div()
+        let mut pane = div()
             .id("explorer-empty")
             .flex()
             .flex_col()
@@ -126,8 +135,24 @@ impl SlateApp {
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |this, cx| this.prompt_open_folder(cx))
                     }),
-            )
-            .into_any_element()
+            );
+        if !self.recent.is_empty() {
+            pane = pane
+                .child(
+                    div()
+                        .id("explorer-recent-heading")
+                        .mt(px(6.))
+                        .text_color(rgb(MUTED))
+                        .child(EXPLORER_RECENT_HEADING),
+                )
+                .children(self.recent.folders().iter().cloned().map(|folder| {
+                    // The "Open Folder…" closure above already moved
+                    // its own entity clone; each row takes a fresh one.
+                    let entity = self.entity.clone();
+                    recent_row(folder, entity)
+                }));
+        }
+        pane.into_any_element()
     }
 
     /// Explorer header: the workspace folder's name plus the persistent
@@ -332,4 +357,37 @@ impl SlateApp {
             .into_any_element()
     }
 
+}
+
+/// One "Recent" row (issue #63): the folder name with its full path as
+/// secondary text. Clicking opens the folder when it still exists on
+/// disk; a folder that vanished is dropped from the recent list and
+/// the list is persisted (best-effort).
+fn recent_row(folder: PathBuf, entity: Entity<SlateApp>) -> AnyElement {
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+    let path = folder.to_string_lossy().into_owned();
+    div()
+        .id(format!("recent-row-{}", folder.display()))
+        .flex()
+        .flex_col()
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            entity.update(cx, |this, cx| {
+                if folder.is_dir() {
+                    this.set_workspace_root(folder.clone(), cx);
+                } else {
+                    // Issue #63: gone from disk — drop it and persist.
+                    this.recent.remove(&folder);
+                    if let Some(config) = recent::config_dir() {
+                        let _ = this.recent.save(&config);
+                    }
+                }
+            })
+        })
+        .child(div().child(name))
+        .child(div().text_color(rgb(MUTED)).child(path))
+        .into_any_element()
 }
