@@ -5,12 +5,18 @@
 //! mirrors [`Document::is_dirty`], and a dirty document gates replacement
 //! or quit behind the confirmation dialog (decision #12, option A).
 //!
-//! Pure logic: no GPUI dependency, fully unit-testable. The editor's live
-//! text lives in the GPUI editor state; [`Document`] owns the path and the
-//! text as last written to disk, and dirty state is derived by comparing
-//! the two.
+//! Pure logic: fully unit-testable. The editor's live text lives in the
+//! GPUI editor state; [`Document`] owns the path and the text as last
+//! written to disk, and dirty state is derived by comparing the two.
+//! Issue #71: [`Document::is_dirty`] takes the editor's rope type
+//! (re-exported by `gpui_component::input` — no new dependency) and
+//! compares it against the saved text without materializing the buffer
+//! as a `String`, so the per-frame dirty check copies nothing; the
+//! comparison itself stays pure logic, unit-tested below.
 
 use std::path::{Path, PathBuf};
+
+use gpui_component::input::Rope;
 
 /// An open Markdown file: its path plus the text it was last saved with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +39,10 @@ impl Document {
     }
 
     /// Whether the editor's current text differs from the saved text.
-    pub fn is_dirty(&self, current_text: &str) -> bool {
-        current_text != self.saved_text
+    /// Issue #71: compares the editor's rope against the saved text
+    /// directly — no buffer copy per frame.
+    pub fn is_dirty(&self, current: &Rope) -> bool {
+        *current != self.saved_text
     }
 
     /// Record that `current_text` has been written to disk, clearing the
@@ -76,10 +84,16 @@ pub fn display_name(root: Option<&Path>, path: &Path) -> String {
 mod tests {
     use super::*;
 
+    // Issue #71: `is_dirty` takes the editor's rope; the tests build
+    // the same ropes from string literals.
+    fn rope(text: &str) -> Rope {
+        Rope::from(text)
+    }
+
     #[test]
     fn freshly_opened_document_is_clean() {
         let doc = Document::open("/w/notes.md", "# hello");
-        assert!(!doc.is_dirty("# hello"));
+        assert!(!doc.is_dirty(&rope("# hello")));
         assert_eq!(doc.saved_text, "# hello");
         assert_eq!(doc.file_name(), "notes.md");
     }
@@ -87,39 +101,51 @@ mod tests {
     #[test]
     fn editing_makes_the_document_dirty() {
         let doc = Document::open("/w/notes.md", "# hello");
-        assert!(doc.is_dirty("# hello world"));
-        assert!(doc.is_dirty("")); // cleared buffer is still dirty
-        assert!(!doc.is_dirty("# hello")); // unchanged
+        assert!(doc.is_dirty(&rope("# hello world")));
+        assert!(doc.is_dirty(&rope(""))); // cleared buffer is still dirty
+        assert!(!doc.is_dirty(&rope("# hello"))); // unchanged
     }
 
     #[test]
     fn saving_clears_the_dirty_flag() {
         let mut doc = Document::open("/w/notes.md", "# hello");
-        assert!(doc.is_dirty("# hello v2"));
+        assert!(doc.is_dirty(&rope("# hello v2")));
         doc.mark_saved("# hello v2");
-        assert!(!doc.is_dirty("# hello v2"));
+        assert!(!doc.is_dirty(&rope("# hello v2")));
         assert_eq!(doc.saved_text, "# hello v2");
     }
 
     #[test]
     fn reverting_to_the_saved_text_is_clean_again() {
         let mut doc = Document::open("/w/notes.md", "base");
-        assert!(doc.is_dirty("edited"));
+        assert!(doc.is_dirty(&rope("edited")));
         doc.mark_saved("edited");
-        assert!(!doc.is_dirty("edited"));
+        assert!(!doc.is_dirty(&rope("edited")));
         // User edits again, then types back to the saved text.
-        assert!(doc.is_dirty("something else"));
-        assert!(!doc.is_dirty("edited"));
+        assert!(doc.is_dirty(&rope("something else")));
+        assert!(!doc.is_dirty(&rope("edited")));
     }
 
     #[test]
     fn empty_document_lifecycle() {
         let mut doc = Document::open(Path::new("/w/new.md"), "");
-        assert!(!doc.is_dirty(""));
-        assert!(doc.is_dirty("x"));
+        assert!(!doc.is_dirty(&rope("")));
+        assert!(doc.is_dirty(&rope("x")));
         doc.mark_saved("x");
-        assert!(!doc.is_dirty("x"));
+        assert!(!doc.is_dirty(&rope("x")));
         assert_eq!(doc.path, Path::new("/w/new.md"));
+    }
+
+    #[test]
+    fn dirty_check_sees_ropes_and_saved_strings_as_equal_content() {
+        // Issue #71: the rope comparison must agree with the old
+        // `&str` comparison — equal content (even when the saved text
+        // came from a different producer) is clean.
+        let mut doc = Document::open("/w/notes.md", "line one\nline two\n");
+        assert!(!doc.is_dirty(&rope("line one\nline two\n")));
+        doc.mark_saved("line one\nline two\n");
+        assert!(!doc.is_dirty(&rope("line one\nline two\n")));
+        assert!(doc.is_dirty(&rope("line one\nline TWO\n")));
     }
 
     #[test]
