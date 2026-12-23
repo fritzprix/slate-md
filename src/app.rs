@@ -360,7 +360,18 @@ impl SlateApp {
             .flex_col()
             .bg(rgb(SURFACE))
             .child(self.doc_bar(dirty))
-            .child(div().id("doc-body").flex_1().child(self.document_body(preview)));
+            // Issue #57: a `flex_1` item defaults to `min-height: auto`
+            // (CSS/Taffy semantics), which resolves to the content size —
+            // without a floor of 0 the body grows to the full document
+            // height and the inner `overflow_y_scroll` panes get zero
+            // scroll distance. `min_h_0` keeps it bounded by the column.
+            .child(
+                div()
+                    .id("doc-body")
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.document_body(preview)),
+            );
         if self.zoom_viewer.is_some() {
             column = column.child(self.zoom_viewer_overlay());
         }
