@@ -1,10 +1,11 @@
 # Theme Plugin System — Design Document
 
-- status: confirmed
-- version: 0.4
+- status: confirmed (v0.6 minimal-spec rework)
+- version: 0.6
 - feature-slug: theme-plugin
 - created: 2026-12-23
-- updated: 2026-12-23
+- updated: 2026-12-24
+- verified-against: main `68b21dd`
 - source-issue: user task text (2026-12-23, no GitHub issue yet): "사용자 theme plugin이 가능하도록 theme을 정의하는 타입을 정의하고 이를 추출 공유 적용할 수 있도록"
 
 ## 1. Requirement Summary
@@ -12,184 +13,297 @@
 User request: define a **theme definition type** that makes **user theme plugins** possible, so themes can be
 **extracted (exported), shared (imported/distributed), and applied**.
 
-Codebase survey (main `174f277`, 2026-12-23) — current theme model:
+Codebase survey (main `68b21dd`, 2026-12-24 — supersedes the v0.5 survey at `174f277`) — current theme model:
 
-- Theme = two hardcoded variants only: `markdown_render/palette.rs` `Palette` (13 hex `u32` color fields +
-  `dark: bool`; `light()` / `dark()` / `for_theme(dark)`).
-- App chrome colors are hardcoded constants (`app/chrome.rs`); explorer open-row tints hardcoded (`app/explorer.rs`).
-- Syntax highlighting: syntect `ThemeSet::load_defaults()`, theme chosen by the `dark` bool (`markdown_render/code.rs`).
-- gpui-component design system initialized at startup (`main.rs`); light is default (slate-md design doc decision #7).
-- No serialization, no user-theme storage, no theme picker beyond the light/dark toggle.
+- Preview theme = two hardcoded variants: `src/markdown_render/palette.rs` `Palette` (13 hex `u32` color fields +
+  `dark: bool`; struct `:10-32`, `light()` `:39`, `dark()` `:59`, `for_theme(dark)` `:78`).
+- App chrome colors are **light-only** constants (`src/app/chrome.rs:9-38` — 14 constants, no dark values).
+- Explorer open-row tint: built-in pair (`src/app/explorer.rs:9` `OPEN_ROW_TINT` `#dbeafe`, `:17` `OPEN_ROW_TINT_DARK`
+  `#1e3a5f`, selected `:99-109`).
+- Editor syntax: app-side semantic highlighter (`src/editor_highlight.rs`, issue #72 — module doc `:1-26`, factory
+  `:66-70`) resolving highlight names through gpui-component's `HighlightStyleResolver` (`resolve_styles`
+  `:308-336`); colors come from the gpui-component semantic `HighlightTheme`/`HighlightThemeStyle`
+  (gpui-component-1.0.0 `src/highlighter/registry.rs:468-530`), **not** from a syntect theme name.
+- Preview fenced code: syntect `ThemeSet` (`src/markdown_render/code.rs:49-53`), base16-ocean pair selected by the
+  `dark` flag (`:144-152`), memoized runs keyed by (token, ink, dark, content hash) (`:76-86`, `highlighted_runs`
+  `:106-131`).
+- Figure cards: fixed white card + theme-aware 1px border (`src/markdown_render/blocks.rs:186-204`).
+- Single theme source (issue #31): `Theme::global(cx).mode.is_dark()` (`src/app.rs:694-697`; also
+  `src/app/panes.rs:36`, `src/app/preview_view.rs:198`).
+- Startup pins light: `Theme::change(ThemeMode::Light, None, cx)` (`src/main.rs:47-54`, decision #7). **No runtime
+  toggle exists** — `ThemeMode::Dark` is never set anywhere in `src/`; the dark values are plumbed but unreachable.
+- gpui-component already ships theme machinery the app does not use yet: `ThemeRegistry` with directory watching
+  (`watch_dir`, gpui-component-1.0.0 `src/theme/registry.rs:112`; `*.json` scan `:282`; `load_themes_from_str`
+  `:178`), the serde-JSON `ThemeConfig` schema (`src/theme/schema.rs:40`, `highlight` field `:86`), and
+  `Theme.highlight_theme` (`src/theme/mod.rs:162-174`, field `:170`; `Theme::change` `:419`).
+- Config-dir helper exists (issue #63): `src/recent.rs:104` `config_dir()`, used for recent folders
+  (`src/app.rs:269`).
+- No serialization, no user-theme storage, no theme picker beyond the (unwired) light/dark flag.
 
-Implication: introduce a serializable, schema-versioned `Theme` type as the single source of truth; migrate the
-built-in light/dark themes to instances of it; add extract (export), share (import / drop-in), and apply (settings view).
+Implication: introduce a serializable, schema-versioned, **minimal** `Theme` type as the single source of truth for
+the preview + chrome + editor surfaces; migrate the built-in light/dark themes to instances of it — defining the
+missing built-in **dark** chrome/editor values — add a lightweight mode-bar variant switcher with persistence, and
+defer import/export/typography to phase 2 (§7).
 
-## 2. Goals and Non-Goals
+## 2. v0.6 Minimal Scope
 
-### Goals
+Rework trigger (Appendix A): "after #63, #71, #72 merge → v0.6 minimal spec (built-in dark + simple schema +
+lightweight switcher), import/export/fonts as phase 2. Supersede or reissue #67–#70 then." All three issues merged
+(2026-12-24) — this rework lands that spec.
 
-- Data theme schema (Rust type + **TOML** file format, `.slate-theme.toml`), schema-versioned, validated with
-  clear per-field errors (decision #3).
-- **Full-surface** scope: a theme defines editor colors, syntax-highlight choice, preview palette, app chrome
-  colors, and typography (decision #1).
-- **Light+dark pair per theme**; the existing app dark toggle (and OS dark mode) picks the variant of the active
-  theme (decision #2). Built-in light/dark migrate to schema instances (one source of truth).
-- **Plugin = theme folder bundle**: `themes/<id>/<name>.slate-theme.toml` + optional font assets referenced by
-  the TOML; no executable code (decision #4).
-- **Dedicated settings view** (full page, section nav) is the home for theme management and all theme settings
-  (decisions #5, #6).
-- Install/share = **both** paths: in-app import/export dialogs and app-data `themes/` folder drop-in with rescan
-  (decision #7).
-- Validation = **structural checks + WCAG-style contrast warnings** (warnings only; applying a low-contrast theme
-  is allowed) (decision #9).
-- **Global scope only**: one active theme at app level (decision #8).
-- Extract: **export the active theme only** (decision #10) to a bundle folder (TOML + referenced font assets).
-- Apply: theme selection in the settings view; applying updates every themed surface immediately and persists.
-- Offline-first: no network access anywhere in the theme pipeline (consistent with project rules).
+### Goals (v0.6)
 
-### Non-Goals
+- **Simple schema** (decision #11): `Theme { schema, id, name, light, dark? }`; each variant carries four optional
+  surface blocks — **preview palette** (13 keys mirroring `Palette`), **chrome** (12 themed keys mirroring the
+  `chrome.rs` constants), **minimal editor colors** (gpui-component `HighlightThemeStyle` `editor.*` keys), and the
+  **editor syntax semantic color table** (gpui-component syntax names).
+- **Optional dark variant with built-in fallback** (decision #12): a missing block resolves to the built-in value
+  for the active variant, so single-mood (light-only) themes still render a complete built-in dark.
+- TOML `.slate-theme.toml`, **single file, no font assets** (decision #11; amends v0.5 decision #4's font bundle).
+- **Built-in dark value pass** (decision #14): concrete dark chrome values (§4.1, derived from `Palette::dark()`);
+  built-in dark editor/syntax = gpui-component default dark (§4.2); built-in dark preview = existing
+  `Palette::dark()` (§4.3).
+- **Editor syntax as a semantic color table, separate from preview syntect names** (decision #13, §5).
+- **Lightweight mode-bar switcher**: a single Light|Dark variant segment (decision #16, §6.1) — replaces v0.5's
+  full-page settings view (decisions #5/#6 superseded).
+- **Persistence**: active theme id + variant in the config dir (issue #63 helper, §6.3).
+- Structural validation + WCAG-style contrast warnings, warnings only (decision #9 carried).
+- **Global scope**: one active theme (decision #8 carried).
+- Offline-first: no network access anywhere in the theme pipeline.
 
-- Executable/code plugins (WASM, scripting) — confirmed out by decision #4 (data folder bundles only).
-- Remote theme gallery or any download/fetch of themes.
-- Per-document themes — confirmed out by decision #8 (global only).
-- Exporting built-in themes as user bundles — confirmed out by decision #10 (active theme only).
+### Non-Goals (v0.6 → phase 2, §7)
 
-## 3. Users and Flows
+- Import/export dialogs, themes-folder rescan, and the management flows (export any card, duplicate built-in,
+  delete, reload, pre-apply preview, import copy with ID-collision suffix) — tracked as #83.
+- Typography: font families, `body_size`, font assets (decisions #11, #17).
+- User preview-fence syntax names (syntect) — preview keeps the built-in base16-ocean pair (decision #13).
+- Full-page settings view (superseded by the mode-bar segment, decision #16).
+- Executable/code plugins, remote theme gallery, per-document themes (carried from v0.5).
+- Theming the explorer open-row tint or the figure-card fill (documented exceptions, §4.4).
 
-Primary users: slate-md users wanting a personal/branded look; theme authors distributing theme bundles.
+## 3. Theme Schema (Minimal)
 
-Flows (confirmed after rounds 1–3):
-
-1. **Apply** — open Settings → Appearance → choose theme (card + variant segment) → all themed surfaces update
-   live → choice persists. Global scope: one active theme.
-2. **Extract** — Settings → Appearance → Export active… → save dialog writes a bundle folder
-   (`<name>.slate-theme.toml` + copied font assets) next to the chosen location. Active theme only.
-3. **Share** — author exports/edits a bundle and distributes it through any channel (git, chat, gist).
-4. **Import** — Settings → Appearance → Import… → file dialog picks a bundle or lone `.toml` → validate
-   (structural + contrast warnings) → theme appears in the list → apply.
-5. **Drop-in** — place a bundle into app-data `themes/` → rescan on startup and when Settings opens; status line
-   reports additions/removals/invalid bundles.
-6. **Error** — invalid/incompatible bundle → validation report listing field errors (+ contrast warnings); theme
-   not applied; app unaffected; bad drop-ins listed with the same report.
-
-## 4. Screen Inventory
-
-| # | Screen | Purpose | New/Modified | Issues |
-|---|--------|---------|--------------|--------|
-| 1 | Settings view — Appearance section | theme list / apply / variant / import / export / folder status | New | #69 |
-| 2 | Import & export dialogs + validation report | bundle in/out + field-level errors + contrast warnings | New | #70 |
-| 3 | All themed surfaces | editor / preview / chrome consume the Theme type | Modified | #68 |
-
-## 5. Per-Screen Design
-
-### 5.0 Theme type & file format (schema sketch)
+### 3.1 File format (TOML)
 
 ```toml
-# themes/<id>/<name>.slate-theme.toml  (+ optional font files next to it)
-schema = 1                      # schema-version integer for forward migrations
-
-[theme]
-id   = "nord"                   # stable id used for persistence + bundle dir name
+# <id>.slate-theme.toml — v0.6 minimal theme; single file, no font assets
+schema = 1
+id   = "nord"
 name = "Nord"
 
-[theme.light]                   # variant block; mirrors today's Palette + new surfaces
+[light]                  # required mood
+[light.preview]          # optional; absent → built-in light preview (Palette::light())
 bg = "#ffffff"  ink = "#1f2937"  ink_dim = "#6b7280"  accent = "#2563eb"
 code_bg = "#f3f4f6"  code_ink = "#111827"
 pre_bg = "#f8f5f0"  pre_border = "#e7e0d6"
 quote_bar = "#d1d5db"  quote_ink = "#4b5563"
 border = "#e5e7eb"  table_head_bg = "#f9fafb"
 
-[theme.light.editor]            # editor pane (full-surface scope)
-bg = "#…"  fg = "#…"  gutter = "#…"  selection = "#…"  caret = "#…"
+[light.chrome]           # optional; absent → built-in light chrome (§4.1)
+panel_bg = "#fafafa"  surface = "#ffffff"  hairline = "#e5e7eb"
+control_border = "#d1d5db"  ink = "#374151"  muted = "#9ca3af"
+hover_wash = "#f3f4f6"  keycap_bg = "#f9fafb"  keycap_fg = "#6b7280"
+accent = "#2563eb"  active_keycap_bg = "#1d4ed8"
+active_keycap_fg = "#dbeafe"  active_keycap_border = "#93c5fd"
 
-[theme.light.chrome]            # app chrome (top bar / explorer / status bar / borders)
-bar_bg = "#…"  bar_fg = "#…"  row_hover = "#…"  row_active = "#…"
+[light.editor]           # optional; gpui-component HighlightThemeStyle editor.* keys
+background = "#ffffff"  foreground = "#1f2937"
+active_line = "#f3f4f6"  line_number = "#9ca3af"
+gutter_background = "#fafafa"
 
-[theme.light.syntax]            # syntect theme name; falls back to built-in pair if absent
-name = "base16-ocean.light"
+[light.syntax]           # optional; EDITOR-only semantic color table (§5)
+comment = "#6b7280"  keyword = "#2563eb"  string = "#059669"
+number = "#b45309"  type = "#7c3aed"  function = "#2563eb"
+# full key list = gpui-component syntax names (syntect_backend.rs:148-265):
+# comment, comment.doc, string, string.escape, string.regex, number, boolean,
+# constant, operator, preproc, keyword, type, function, tag, attribute, label,
+# title, variable, variable.special, property, emphasis, emphasis.strong,
+# link_uri, text.literal, punctuation.list_marker, punctuation.bracket,
+# punctuation.delimiter, punctuation
 
-[theme.light.typography]        # optional; absent = app defaults
-body_family = "…"  body_size = 16  mono_family = "…"
-
-[theme.dark]                    # second variant; same keys as [theme.light]
-bg = "#1a1c22"  # …
-
-[fonts]                         # optional assets, paths relative to the bundle dir
-body = "fonts/Inter-Regular.ttf"
-mono = "fonts/JetBrainsMono-Regular.ttf"
+[dark]                   # optional — absent or partial → built-in dark fallback (decision #12)
+[dark.preview]
+bg = "#1a1c22"  # ... same keys as [light.preview]
 ```
 
-Rust side: `Theme { schema, id, name, light: Variant, dark: Variant }`, `Variant { palette, editor, chrome, syntax, typography }`;
-serde with strict validation + per-field error paths; contrast warnings computed post-parse (WCAG-style ratios on
-key pairs: ink/bg, code_ink/code_bg, accent/bg). Built-ins compiled in as `Theme` constants (no parallel constants
-remain).
+Rules:
 
-### 5.1 Settings view — Appearance section (decisions #5, #6, #8)
+- `schema` is a required version integer; unknown or missing → reject with a clear message.
+- `[light]` is required; `[dark]` is optional. Within a variant, **all four surface blocks are optional** — a
+  missing block falls back to the built-in value *for the active variant* (per-block fallback, decision #12).
+- Colors are `#rrggbb`; validation reports per-field error paths; WCAG-style contrast warnings (ink/bg,
+  code_ink/code_bg, accent/bg) are warnings, never blockers (decision #9 carried).
+- **No typography, font, or `body_size` keys in v0.6** (phase 2, §7; decision #11).
 
-- Purpose: single home for theme management: list, apply, variant switch, import/export, themes-folder status.
-- Layout: full-page settings view with left section nav (General / Appearance / Editor / Diagrams / About);
-  Appearance holds: Theme cards grid (pair thumbnails + Light/Dark segment per card), action row
-  (Import… / Export active… / Open themes folder), folder status line (path · N user themes · last scan),
-  Dark-mode section (follow OS toggle + variant override), Typography section.
-- Components and behavior: cards show both variants; selecting a card applies immediately (live repaint of all
-  surfaces); segment picks variant; one active theme globally (decision #8); invalid bundles never become cards —
-  they appear in the validation report; Export exports the active theme only (decision #10).
-- States (empty/loading/error/success): empty = built-ins only + hint to import; error = validation report block
-  listing bundle path + field errors + contrast warnings; success = card highlight + status line refresh after scan.
-- Interaction notes: theme choice persists to app state; OS dark switch flips variant of the active theme without
-  changing the chosen theme.
-- Mockups: `mockups/theme-settings-view-option-a.html` (chosen), `mockups/theme-picker-option-a.html` (rejected B),
-  `mockups/theme-settings-view-option-c.html` (rejected C)
+### 3.2 Rust types
 
-### 5.2 Import & export dialogs + validation report (decisions #7, #9, #10)
+`Theme { schema, id, name, light: Variant, dark: Option<Variant> }`;
+`Variant { preview: Option<Preview>, chrome: Option<Chrome>, editor: Option<Editor>, syntax: Option<Syntax> }`;
+serde with strict validation. Built-in light **and** dark compile as `Theme` constants (including the built-in dark
+chrome values, §4.1) — after migration no parallel color constants remain.
 
-- Purpose: guided bundle in/out (dialogs) plus folder drop-in with shared validation and rescan.
-- Layout: Import = file dialog scoped to bundles/lone `.toml`; Export = save dialog choosing a destination for the
-  bundle folder (active theme only); drop-in = `themes/` folder rescanned at startup and on Settings open; status
-  line + report list results.
-- Components and behavior: one shared validation routine for both paths — schema version, required fields, color
-  format, font paths exist inside bundle — plus WCAG-style contrast warnings (ink/bg, code_ink/code_bg, accent/bg)
-  shown as warnings, not blockers (decision #9); report lists per-field errors with paths.
-- States (empty/loading/error/success): error = report block (bundle, field, message, warning flag) with
-  "Dismiss" and "Re-scan"; success = theme card appears / status line update.
-- Interaction notes: export copies referenced font assets into the bundle; import of a lone `.toml` without fonts
-  falls back to app-default fonts.
-- Mockups: `mockups/theme-install-option-{a,b,c}.html`
+### 3.3 Resolution rules (apply time, active variant `v ∈ {light, dark}`)
 
-## 6. Visual Guidelines
+- preview: `theme.v.preview` else built-in `Palette::light()` / `Palette::dark()` (`palette.rs:39,59`)
+- chrome: `theme.v.chrome` else built-in light chrome (`chrome.rs:9-38`) / built-in dark chrome table (§4.1)
+- editor + syntax: start from the gpui-component default `HighlightTheme` for `v`
+  (`HighlightTheme::default_light/dark()`, gpui-component-1.0.0 `src/highlighter/registry.rs:513-527`), then
+  override **key-by-key** from `theme.v.editor` / `theme.v.syntax`
+- explorer open-row tint: built-in pair (exception, §4.4)
+- figure cards: fixed white + themed border (policy, §4.4)
+- preview fence syntax: built-in base16-ocean pair by `v` (`code.rs:144-152`) — **never** themed in v0.6
 
-Built-in light/dark hex values in `markdown_render/palette.rs` are the reference baseline for the schema and for
-picker thumbnails (the TOML sketch above reuses them verbatim for the light variant). Theme UI chrome follows the
-existing slate-md design doc §6 tokens (light default, blue accent `#2563eb`). Contrast warnings reuse the built-in
-palette pairs as the reference sanity baseline.
+## 4. Built-in Dark Value Pass
 
-## 7. Decision Log
+v0.5 left built-in dark chrome/editor undefined (Appendix A finding 3). v0.6 closes the pass:
 
-| # | Decision | Options | Choice | Rationale | Mockups | Date |
-|---|----------|---------|--------|-----------|---------|------|
-| 1 | Themed surface scope | A full surface / B document-only / C colors-only | A — full surface (editor+syntax+preview+chrome+typography) | user: coherent branding everywhere; accepts wider schema | theme-surface-option-{a,b,c}.html | 2026-12-23 |
-| 2 | Dark mode model | A light+dark pair per theme / B flat variants + dark flag | A — pair per theme; app toggle & OS dark pick the variant | variant coherence; existing toggle semantics preserved | theme-pairing-option-{a,b}.html | 2026-12-23 |
-| 3 | Theme file format | JSON / TOML / JSONC | TOML (`.slate-theme.toml`) | comments allowed; human-author friendly | — | 2026-12-23 |
-| 4 | Plugin boundary | data-only / data+font folder bundle / code API (WASM) | data + font assets folder bundle | no executable code (offline-first, security); fonts optional per theme | — | 2026-12-23 |
-| 5 | Settings view for theme config | none / side panel / dedicated settings view | a settings view for theme configuration must exist (shape in #6) | user directive 2026-12-23: "이것을 설정하기 위한 settings view가 있어야 될듯" | round-2 mockups | 2026-12-23 |
-| 6 | Settings view shape | A dedicated full page + section nav / B side panel / C modal + status-bar chip | A — dedicated settings view | room for theme management + future sections; management shouldn't crowd editor | theme-settings-view-option-a.html | 2026-12-23 |
-| 7 | Install/share flow | A dialogs only / B folder drop-in only / C both | C — both | guided flow for casual users + zero-click drop-in for power users; one shared validation | theme-install-option-{a,b,c}.html | 2026-12-23 |
-| 8 | Theme scope | global only / per-document override | global only — one active theme | matches current toggle level; simplest persistence | — | 2026-12-23 |
-| 9 | Validation strictness | structural only / structural + contrast warnings / structural + hard block | structural + WCAG-style contrast warnings (apply allowed) | catches unreadable themes without rejecting author intent | — | 2026-12-23 |
-| 10 | Export scope | active only / active + built-ins | active theme only | built-ins ship with the app; exporting them adds little | — | 2026-12-23 |
+### 4.1 Chrome dark values (derived from `Palette::dark()`, `palette.rs:59-72`)
 
-## 8. Open Questions
+| chrome key | light (`chrome.rs`) | built-in dark | source |
+|---|---|---|---|
+| panel_bg | `#fafafa` (`:19`) | `#1a1c22` | `dark().bg` |
+| surface | `#ffffff` (`:25`) | `#22262e` | `dark().table_head_bg` (elevated surface) |
+| ink | `#374151` (`:27`) | `#e5e7eb` | `dark().ink` |
+| muted | `#9ca3af` (`:35`) | `#9ca3af` | `dark().ink_dim` (identical) |
+| hairline | `#e5e7eb` (`:21`) | `#2e3340` | `dark().border` |
+| control_border | `#d1d5db` (`:23`) | `#4b5563` | `dark().quote_bar` |
+| hover_wash | `#f3f4f6` (`:29`) | `#262a33` | `dark().code_bg` |
+| keycap_bg | `#f9fafb` (`:31`) | `#262a33` | `dark().code_bg` |
+| keycap_fg | `#6b7280` (`:33`) | `#9ca3af` | `dark().ink_dim` |
+| accent | `#2563eb` (`:9`) | `#2563eb` | **unchanged** — chrome accent sits behind white text (mode-button active fill, `chrome.rs:173-175`); `#60a5fa` would fail contrast. Preview links use `preview.accent` (`#60a5fa` dark) instead |
+| active_keycap_bg | `#1d4ed8` (`:11`) | `#1d4ed8` | unchanged (keeps `#dbeafe` fg contrast) |
+| active_keycap_fg | `#dbeafe` (`:13`) | `#dbeafe` | unchanged |
+| active_keycap_border | `#93c5fd` (`:15`) | `#60a5fa` | `dark().accent` |
 
-- None — all resolved in interview rounds 1–3 (2026-12-23).
+Built-in, **not** themed in v0.6: `DIRTY_AMBER` `#f59e0b` (`:17`), `BACKDROP` `0x00000066` (`:38`).
 
-## 9. Registered Issues
+### 4.2 Editor dark values
 
-| # | Issue | Title | URL |
-|---|-------|-------|-----|
-| 1 | #67 | feat(theme): Theme type + TOML schema + validation | https://github.com/fritzprix/slate-md/issues/67 |
-| 2 | #68 | feat(theme): apply Theme type to all surfaces | https://github.com/fritzprix/slate-md/issues/68 |
-| 3 | #69 | feat(ui): settings view with Appearance section | https://github.com/fritzprix/slate-md/issues/69 |
-| 4 | #70 | feat(theme): import/export dialogs + themes-folder rescan + validation report | https://github.com/fritzprix/slate-md/issues/70 |
+Built-in dark editor + syntax = the gpui-component default dark theme (`HighlightTheme::default_dark()`,
+gpui-component-1.0.0 `src/highlighter/registry.rs:521-524`, plus the `ThemeConfig` dark defaults). No new
+slate-side values: the component already ships a complete dark set; a theme's `editor`/`syntax` blocks override it
+per key (§3.3).
+
+### 4.3 Preview dark values
+
+The existing `Palette::dark()` (`palette.rs:59-72`) — already complete; migrates into the built-in dark `Theme`
+constant byte-identically.
+
+### 4.4 Figure-card policy (decision #15)
+
+Figure cards (Mermaid, PlantUML, display-math PNGs) stay on a **fixed white card on both variants**, with the
+theme-aware 1px border:
+
+- Rationale (code comment, `src/markdown_render/blocks.rs:186-189`): the render engines emit dark-ink PNGs with
+  transparent backgrounds, so the white card keeps them readable on both themes **and** keeps the render cache
+  theme-independent.
+- Implementation: white fill `:200`, border via `ctx.pal.border` `:197` (already theme-aware).
+- v0.6 exception: the figure-card fill is **not** themed; revisit in phase 2 (§7).
+- The explorer open-row tint is likewise a built-in pair, not themed in v0.6 (`src/app/explorer.rs:9,17,99-109`).
+
+## 5. Two Syntax Systems (Editor vs Preview)
+
+Appendix A finding 2: editor syntax coloring is gpui-component semantic `HighlightTheme`, not syntect. v0.6 keeps
+the two systems strictly separate (decision #13):
+
+| | Editor (source pane) | Preview (fenced code) |
+|---|---|---|
+| Engine | app-side highlighter (`src/editor_highlight.rs`, issue #72): syntect parse → semantic highlight names | syntect `ThemeSet` styling (`src/markdown_render/code.rs:49-53`) |
+| Colors | gpui-component semantic table `HighlightThemeStyle.syntax` (Zed-compatible names — `keyword`, `string`, `comment`, `type`, `function`, `property`, …; mapping `syntect_backend.rs:148-265`) resolved via `HighlightStyleResolver` (`src/editor_highlight.rs:308-336`) | syntect theme name — built-in `base16-ocean.light` / `base16-ocean.dark` pair selected by the variant (`code.rs:144-152`) |
+| Themed by | the theme's `[*.syntax]` semantic table (v0.6) | **never** in v0.6 (built-in pair only); user syntect names → phase 2 (§7) |
+| Cache | editor highlight runs, invalidated on theme switch (issue #81) | memoized runs keyed by (token, ink, dark, content hash) — `code.rs:76-86,106-131` |
+
+Schema consequence: `[syntax]` keys are gpui-component **semantic names**, never syntect theme names; the two
+systems share no keys and no resolution path.
+
+## 6. Switcher, Persistence, Repaint
+
+### 6.1 Mode-bar variant segment (decision #16)
+
+- The mode bar (`src/app/chrome.rs:130-156` — 46px bar, centered ViewMode buttons) gains a **Light|Dark variant
+  segment on the right**: the decided, lightweight entry point that replaces v0.5's full-page settings view
+  (decisions #5/#6 superseded; Appendix A finding 5).
+- The ViewMode buttons (`src/view_mode.rs`, `src/app/chrome.rs:158-186`) stay untouched; the segment is visually
+  distinct (a variant control, not a view mode).
+- The segment sets the gpui-component `ThemeMode` — preserving issue #31's single theme source
+  (`src/app.rs:694-697`).
+
+### 6.2 Single-control precedence
+
+- The segment is the **only** dark-mode control in v0.6: no follow-OS (issue #31 invariant —
+  `src/app/explorer.rs:103-104`), no settings-view toggle, no per-theme override control.
+- A theme without a dark block + Dark selected → built-in dark values (decision #12 fallback); the control never
+  disables itself.
+
+### 6.3 Persistence
+
+- Active theme id + variant persist to the config dir (`src/recent.rs:104` `config_dir()`; precedent: recent
+  folders `src/app.rs:269`, issue #63), e.g. `<config>/theme-state.toml`.
+- Startup: restore the persisted state; with no state present, keep the current Light pin (`src/main.rs:47-54`).
+
+### 6.4 Repaint wiring
+
+- A switch notifies the app + `PreviewView` (issue #71 machinery — `src/app/preview_view.rs:198` reads the variant
+  per render).
+- The preview fence highlight cache already keys on the variant (`code.rs:76-86`); user-theme switches must add
+  theme identity to the cache key (implementation requirement — issues #80/#81).
+- Editor highlight runs invalidate on theme switch (issue #81).
+- Chrome reads per frame → repaint follows the notify.
+
+## 7. Phase 2 Backlog (Out of v0.6 Scope)
+
+Tracked as **#83** (reissue of #70). Flows + constraints carried from Appendix A findings 4–5:
+
+**Management**: export **any** theme card (amends decision #10 "active only"); duplicate built-in → editable user
+copy; delete user themes; reload/rescan (candidate ride: gpui-component `ThemeRegistry::watch_dir`,
+gpui-component-1.0.0 `src/theme/registry.rs:112`, `*.json` scan `:282` — a format bridge is needed since slate
+themes are TOML); import as **copy** into the themes dir with ID-collision suffix (`nord` → `nord-2`),
+reference-vs-copy resolved as copy; pre-apply preview (hover/preview before commit).
+
+**Typography** (decisions #11, #17): `body_size` must scale the heading ladder **and** `COL_MAX`
+(`src/markdown_render/palette.rs:90`) or be rejected. Font embedding is blocked by: gpui `add_fonts` has **no
+unload** counterpart (gpui-0.3.0 `src/text_system.rs:303-310`); the `OnceLock` serif (`src/markdown_render/code.rs:17`)
+blocks runtime family swap. `ThemeConfig` already declares `font.size` / `font.family` / `mono_font.*` fields for
+the future bridge (gpui-component-1.0.0 `src/theme/schema.rs:48-66`).
+
+**Platform**: Windows file dialog file-vs-folder pick for bundle import. **Preview fences**: user syntect theme
+names (separate from the editor semantic table — decision #13). **Figure cards**: policy revisit (§4.4).
+
+## 8. Decision Log
+
+| # | Decision | Options | Choice | Rationale | Date | v0.6 status |
+|---|----------|---------|--------|-----------|------|-------------|
+| 1 | Themed surface scope | A full surface / B document-only / C colors-only | A — full surface | user: coherent branding everywhere | 2026-12-23 | amended → #11 |
+| 2 | Dark mode model | A light+dark pair / B flat variants + dark flag | A — pair per theme | variant coherence | 2026-12-23 | amended → #12 |
+| 3 | Theme file format | JSON / TOML / JSONC | TOML (`.slate-theme.toml`) | comments allowed; human-author friendly | 2026-12-23 | kept |
+| 4 | Plugin boundary | data-only / data+font bundle / code API | data + font assets folder bundle | no executable code | 2026-12-23 | amended → #11 (single file; fonts phase 2) |
+| 5 | Settings view for theme config | none / side panel / dedicated settings view | a settings view must exist | user directive 2026-12-23 | 2026-12-23 | superseded → #16 |
+| 6 | Settings view shape | A dedicated page + nav / B side panel / C modal | A — dedicated settings view | room for management | 2026-12-23 | superseded → #16 |
+| 7 | Install/share flow | A dialogs / B drop-in / C both | C — both | casual + power users | 2026-12-23 | deferred → phase 2 (#83) |
+| 8 | Theme scope | global / per-document | global only — one active theme | simplest persistence | 2026-12-23 | kept |
+| 9 | Validation strictness | structural / + contrast warnings / hard block | structural + WCAG-style warnings (apply allowed) | catch unreadable themes without rejecting author intent | 2026-12-23 | kept |
+| 10 | Export scope | active only / active + built-ins | active theme only | built-ins ship with the app | 2026-12-23 | amended → phase 2: export any |
+| 11 | v0.6 minimal surface | full v0.5 scope / minimal | preview + chrome + editor + editor-syntax; typography/fonts/body_size → phase 2 | Appendix A rework trigger | 2026-12-24 | new |
+| 12 | Dark variant model | required pair / optional + fallback | optional dark; per-block built-in fallback | single-mood themes; Dark always renders something complete | 2026-12-24 | new |
+| 13 | Editor syntax model | syntect theme name / semantic color table | semantic color table (gpui-component `HighlightThemeStyle.syntax`), separate from preview syntect names | editor is semantic, not syntect (Appendix A #2); preview keeps the base16-ocean pair | 2026-12-24 | new |
+| 14 | Built-in dark values | undefined / derived pass | chrome dark derived from `Palette::dark()` (§4.1); editor dark = component default (§4.2) | closes Appendix A #3; chrome accent stays `#2563eb` for white-text contrast | 2026-12-24 | new |
+| 15 | Figure-card policy | themed / fixed white | fixed white card + themed border on both variants; phase-2 revisit | dark-ink transparent PNGs; theme-independent render cache | 2026-12-24 | new |
+| 16 | Theme control | full settings view / mode-bar segment | mode-bar Light\|Dark variant segment — the single control; OS-follow stays off (#31) | Appendix A #5: lighter switcher with a decided entry point | 2026-12-24 | new |
+| 17 | gpui-component integration | parallel system / build on component | build on component: `HighlightThemeStyle` per-key overrides; `ThemeRegistry` reserved for phase 2 | no parallel editor-color system; future drop-in theme dir | 2026-12-24 | new |
+
+## 9. Issue Map (v0.6 Reissues)
+
+| New | Title | Replaces | Blocked by (native) |
+|-----|-------|----------|---------------------|
+| #79 | feat(theme): minimal Theme type + TOML schema + validation + built-in dark values | #67 | — |
+| #80 | feat(theme): apply active theme to preview palette + chrome | #68 (1/3) | #79 |
+| #81 | feat(theme): apply editor colors + semantic syntax table via HighlightTheme | #68 (2/3) | #79 |
+| #82 | feat(ui): mode-bar Light/Dark variant segment + theme persistence + repaint wiring | #68 (3/3), #69 | #80, #81 |
+| #83 | feat(theme) [phase 2]: import/export + theme management flows | #70 | #79–#82 |
+
+Old issues #67–#70 were closed (not planned) with supersede comments on 2026-12-24. Blocked-by links are native
+GitHub issue dependencies. None of #79–#83 carries `approved` yet — maintainer approval gates the devloops worker
+(Appendix A held the old issues until this rework landed; the rework has now landed).
 
 ## Change Log
 
@@ -198,6 +312,7 @@ palette pairs as the reference sanity baseline.
 - v0.3 2026-12-23 — round 2 decisions recorded (#5 settings view required, #6 dedicated view, #7 both install paths); §5.1/§5.2 drafted
 - v0.4 2026-12-23 — round 3 decisions recorded (#8 global scope, #9 contrast warnings, #10 export active only); open questions cleared; §5 finalized
 - v0.5 2026-12-23 — document confirmed by user; implementation issues #67–#70 registered (§9)
+- v0.6 2026-12-24 — minimal-spec rework per Appendix A (trigger met: #63/#71/#72 merged): scope reduced to preview + chrome + editor + editor-syntax (§2, decision #11); optional dark variant with per-block built-in fallback (§3, #12); built-in dark value pass incl. chrome dark table + figure-card policy (§4, #14, #15); editor-vs-preview syntax separation (§5, #13); mode-bar Light|Dark segment replaces the settings view (§6, #16); gpui-component integration strategy (#17); typography/fonts/import-export/management → phase 2 (§7); #67–#70 superseded by #79–#83 with native blocked_by (§9); Appendix B resolution map added; survey re-verified against main `68b21dd`
 
 ## Appendix A — Maintainer review findings (2026-12-23, issues held)
 
@@ -219,3 +334,13 @@ Issues #67–#70 are NOT to be approved until a minimal-spec rework lands (verif
 
 Rework trigger: after #63, #71, #72 merge → v0.6 minimal spec (built-in dark + simple schema + lightweight
 switcher), import/export/fonts as phase 2. Supersede or reissue #67–#70 then.
+
+## Appendix B — v0.6 rework resolution (2026-12-24)
+
+| Appendix A finding | Resolution |
+|---|---|
+| 1. `designs/` untracked — issue references do not resolve on GitHub | Resolved upstream: `designs/theme-plugin/` (doc + 12 mockups) is tracked on main since `b3c8294`. All issue citations re-verified against main `68b21dd` and point at tracked `src/` files |
+| 2. Editor syntax is semantic `HighlightTheme`, not syntect | Decision #13 + §5: editor = semantic color table (`HighlightThemeStyle.syntax`, `src/editor_highlight.rs`), preview = syntect base16-ocean pair (`code.rs:144-152`); the schema keeps the two systems separate (`[syntax]` keys are semantic names only) |
+| 3. Built-in dark chrome/editor undefined; figure cards fixed white | §4 value pass: chrome dark table (§4.1, derived from `Palette::dark()`, chrome accent kept `#2563eb` for white-text contrast `chrome.rs:173-175`); editor dark = gpui-component default dark (§4.2); figure-card policy documented (§4.4, decision #15); OS-follow stays off (#31 invariant, §6.2) |
+| 4. #68 too large; missing #71/#63 integrations; platform gaps | #68 split 3-way → #80/#81/#82; #71 `PreviewView` notify + #63 `config_dir()` integrated in §6.3/§6.4 (both merged before this rework); platform gaps (Windows dialog file-vs-folder, font-unload `text_system.rs:303-310`, OnceLock serif `code.rs:17`) recorded in §7 for phase 2 (#83) |
+| 5. UX: optional dark + fallback; lighter switcher; single dark control; duplication; import collisions; delete/reload + pre-apply preview; body_size scaling | §3 + decision #12: optional dark, per-block built-in fallback; §6.1 + decision #16: mode-bar Light\|Dark segment (decided entry point) replaces the settings view; §6.2: single control, no OS-follow; §7 (decision #11/#17, #83): export any card, duplicate built-in, delete, reload (`ThemeRegistry::watch_dir` candidate), import copy with ID-collision suffix, pre-apply preview; body_size must scale heading ladder + `COL_MAX` (`palette.rs:90`) or be rejected |
