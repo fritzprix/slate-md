@@ -33,7 +33,16 @@ pub(crate) fn inline_runs(children: &[Inline], ctx: &Ctx, fill: bool) -> Div {
 /// One inline run as a flex chip.
 pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
     match inline {
-        Inline::Text(text) => div().child(text.clone()).into_any_element(),
+        // Issue #51: a flex item's automatic minimum is its min-content
+        // width, so a single-line run wider than the pane would neither
+        // shrink nor wrap; `min_w_0` lifts that minimum and `max_w_full`
+        // caps the run at the parent width, letting gpui's text layout
+        // wrap it inside the preview.
+        Inline::Text(text) => div()
+            .min_w_0()
+            .max_w_full()
+            .child(text.clone())
+            .into_any_element(),
         Inline::Code(text) => div()
             .bg(rgb(ctx.pal.code_bg))
             .text_color(rgb(ctx.pal.code_ink))
@@ -123,9 +132,11 @@ pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
 }
 
 /// A non-wrapping inline container (emphasis / strong / strike / link)
-/// around its children.
+/// around its children. Issue #51: `min_w_0` lets the container shrink
+/// below its min-content width, so a long emphasized run wraps through
+/// its text children instead of overflowing the row.
 pub(crate) fn inline_container(children: &[Inline], ctx: &Ctx) -> Div {
-    let mut container = div().flex().flex_row();
+    let mut container = div().flex().flex_row().min_w_0();
     for inline in children {
         container = container.child(inline_element(inline, ctx));
     }

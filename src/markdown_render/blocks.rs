@@ -294,7 +294,9 @@ pub(crate) fn list_item_row(
                 .child(div().text_color(rgb(ctx.pal.ink_dim)).mr(px(8.0)).child(marker));
         }
     }
-    let mut content = div().flex_1().flex().flex_col();
+    // Issue #51: lift the content column's automatic min-content
+    // minimum so a long single-line item wraps inside the pane.
+    let mut content = div().flex_1().min_w_0().flex().flex_col();
     for block in &item.blocks {
         content = content.child(block_element(block, ctx));
     }
