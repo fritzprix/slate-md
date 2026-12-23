@@ -41,16 +41,17 @@ Precedents: issues #27 (`markdown`), #28 (`plantuml`), #29 (`markdown_render`), 
 
 ## 🏷️ Releases
 
-- **Release pipeline** — `.github/workflows/release.yml` (issues #38, #41):
+- **Release pipeline** — `.github/workflows/release.yml` (issues #38, #41, #42):
   - Trigger: push a `v*` tag (e.g. `v0.2.0`) → builds + publishes a GitHub Release; `workflow_dispatch` → build-only dry run (artifacts attached to the run, no Release).
   - Artifacts — each platform publishes a portable archive **plus installers** (issue #41):
     - Windows `x86_64` (MSVC): `.zip` + Inno Setup `.exe` (per-user, no admin; Start Menu entry + optional desktop icon).
     - Linux `x86_64` (GNU): `.tar.gz` + `AppImage` (linuxdeploy) + `.deb` (cargo-deb; runtime deps computed by dpkg-shlibdeps; tag-derived version).
     - macOS `aarch64` + `x86_64` (cross-compiled on the arm64 runner): `.tar.gz` + `.dmg` (hdiutil, drag-to-Applications).
     Archives contain the binary + LICENSE + README; installers carry the same payload.
-  - Release job (tags only): `softprops/action-gh-release@v2` with auto-generated notes; tags containing `-` (e.g. `v0.2.0-rc.1`) publish as pre-releases.
+  - Release job (tags only): `softprops/action-gh-release@v2` publishes the curated `RELEASE_NOTES.md` (repo root) via `body_path` — the job checks the repo out for it — and keeps `generate_release_notes: true`, so the final body = user guide **prepended to** the auto-generated "What's Changed" + Full Changelog link (issue #42); tags containing `-` (e.g. `v0.2.0-rc.1`) publish as pre-releases.
+- **Release notes policy** (issue #42): `RELEASE_NOTES.md` is the user-facing guide — intro, per-release highlights + concrete asset table, per-platform install commands, requirements & caveats (unsigned-binary warnings, PlantUML JRE, SHA-256 verification). The auto "What's Changed" / Full Changelog are appended by the workflow — never hand-edit them into the file. Per release: update the highlights and the asset names, and keep the install instructions in sync with the pipeline's artifacts (archives, setup `.exe`, `.dmg`, AppImage keep the full tag including the `v`; the `.deb` version drops it).
 - **Install (end users)**: Windows → run the setup `.exe`; macOS → open the `.dmg` and drag to Applications; Linux → run the `AppImage` directly or `sudo apt install ./slate-md_*.deb`.
-- **To release**: bump the `Cargo.toml` version → merge to `main` → `git tag vX.Y.Z && git push origin vX.Y.Z`.
+- **To release**: bump the `Cargo.toml` version → update `RELEASE_NOTES.md` (highlights + concrete asset names for the tag) → merge to `main` → `git tag vX.Y.Z && git push origin vX.Y.Z`.
 - **Caveats**: binaries and installers are unsigned (no certificates yet) — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings; PlantUML rendering needs a local JRE + `plantuml.jar` at runtime (graceful degradation without them). First cold tag build takes ~15–40 min per platform; rust-cache speeds up later runs.
 - Tag history: `v0.1.0`, `v0.2.0`.
 

@@ -290,6 +290,12 @@ jobs:
     permissions:
       contents: write  # softprops/action-gh-release creates the Release
     steps:
+      # The release body's curated guide lives in the repo (RELEASE_NOTES.md,
+      # issue #42); body_path reads it from the workspace, so check it out.
+      # Must run BEFORE the artifact download: checkout cleans the workspace
+      # (git clean -ffdx), which would otherwise delete the downloaded dist/.
+      - uses: actions/checkout@v4
+
       - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
@@ -301,6 +307,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          # Curated user guide prepended to the auto-generated notes below.
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           # Tags like v0.2.0-rc.1 are published as pre-releases.
