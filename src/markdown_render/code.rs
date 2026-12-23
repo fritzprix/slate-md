@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use sha2::{Digest, Sha256};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color, FontStyle, Style, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -66,13 +68,70 @@ pub(crate) fn run_color(style: &Style, plain: u32, default: &Style) -> u32 {
     ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32
 }
 
-/// Highlight a fenced code block into monospace runs. `info` is the
-/// fence's info string; its first whitespace-separated token selects
-/// the syntax via `find_syntax_by_token` (name or file extension,
-/// case-insensitive — `rust`, `Rust`, and `rs` all resolve). A missing
-/// or unknown language yields a single plain run, so ordinary content
-/// is never miscolored.
+/// Issue #58: cache of highlighted runs so an unchanged code block
+/// never re-runs syntect across renders. The key carries everything
+/// the output depends on: the fence's first token (lowercased — the
+/// same normalization `find_syntax_by_token` applies, so `rust`,
+/// `Rust`, and `rs extra` share one entry), the plain ink color, the
+/// dark flag (theme pair), and a SHA-256 hash of the block text
+/// (mirroring `surfaces.rs`'s cache key). Bounded at
+/// [`HIGHLIGHT_CACHE_MAX`] entries; overflow clears the map wholesale —
+/// cheap, and editor-scale documents never approach the cap in a
+/// session. The mutex serializes the (brief) lookup/insert; the
+/// highlighting itself runs outside the lock.
+type HighlightKey = (Option<String>, u32, bool, [u8; 32]);
+
+const HIGHLIGHT_CACHE_MAX: usize = 256;
+
+static HIGHLIGHT_CACHE: OnceLock<Mutex<HashMap<HighlightKey, Vec<Run>>>> = OnceLock::new();
+
+fn highlight_cache() -> &'static Mutex<HashMap<HighlightKey, Vec<Run>>> {
+    HIGHLIGHT_CACHE.get_or_init(Default::default)
+}
+
+/// SHA-256 content hash for the cache key (issue #58).
+fn content_hash(text: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    h.finalize().into()
+}
+
+/// Highlight a fenced code block into monospace runs, memoized by
+/// issue #58's cache (key: fence token, ink color, theme, content
+/// hash). `info` is the fence's info string; its first
+/// whitespace-separated token selects the syntax via
+/// `find_syntax_by_token` (name or file extension, case-insensitive —
+/// `rust`, `Rust`, and `rs` all resolve). A missing or unknown language
+/// yields a single plain run, so ordinary content is never miscolored.
 pub fn highlighted_runs(
+    text: &str,
+    info: Option<&str>,
+    plain: u32,
+    dark: bool,
+) -> Vec<Run> {
+    let token = info
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_lowercase);
+    let key = (token, plain, dark, content_hash(text));
+    if let Some(runs) = highlight_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+    {
+        return runs;
+    }
+    let runs = highlighted_runs_uncached(text, info, plain, dark);
+    if let Ok(mut cache) = highlight_cache().lock() {
+        if cache.len() >= HIGHLIGHT_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, runs.clone());
+    }
+    runs
+}
+
+/// The uncached highlighter (issue #58 split out of `highlighted_runs`).
+fn highlighted_runs_uncached(
     text: &str,
     info: Option<&str>,
     plain: u32,

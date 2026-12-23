@@ -140,14 +140,28 @@ impl SlateApp {
 
     /// The buffer's parsed block tree, cached by buffer text (issue #2):
     /// the document re-parses only when the text changed; otherwise the
-    /// cached tree is reused (cloned for the renderer). Parsing rides
-    /// the render loop — frame-aligned, so no separate debounce timer
-    /// is needed at editor scale.
+    /// cached tree is reused (cloned for the renderer). Issue #58 adds a
+    /// trailing debounce on top: while editor events are still flowing
+    /// (`last_edit_at` within [`PREVIEW_DEBOUNCE`]), a *changed* buffer
+    /// keeps rendering the stale cached tree instead of re-parsing per
+    /// keystroke; the wake scheduled by [`Self::mark_preview_edit`]
+    /// re-renders after the pause, when the window has elapsed and the
+    /// fresh parse runs.
     pub(crate) fn preview_blocks(&mut self, cx: &mut Context<Self>) -> Vec<Block> {
         let text = self.editor_text(cx);
         let cached = self.parse_cache.take();
         match cached {
             Some((cached_text, blocks)) if cached_text == text => {
+                self.parse_cache = Some((cached_text, blocks.clone()));
+                blocks
+            }
+            Some((cached_text, blocks))
+                if self
+                    .last_edit_at
+                    .is_some_and(|at| at.elapsed() < PREVIEW_DEBOUNCE) =>
+            {
+                // Issue #58: edits are flowing — show the stale tree
+                // rather than re-parse; the debounced wake re-renders.
                 self.parse_cache = Some((cached_text, blocks.clone()));
                 blocks
             }
