@@ -36,15 +36,15 @@ impl ViewMode {
     }
 
     /// Keycap hint shown inside the mode button (decision #1, option C).
-    /// The `⌘` glyph is the platform-neutral notation used by the design
-    /// mockups; the actual bindings cover `cmd-` (macOS) and `ctrl-`
-    /// (Windows/Linux) — see `main.rs`.
+    /// Issue #50: the modifier notation follows the platform — `⌘` on
+    /// macOS, `Ctrl+` on Windows/Linux — matching what the bindings in
+    /// `main.rs` actually accept on each OS.
     pub fn keycap(self) -> &'static str {
-        match self {
-            ViewMode::SplitEdit => "⌘1",
-            ViewMode::RawMarkdown => "⌘2",
-            ViewMode::FullRendered => "⌘3",
-        }
+        #[cfg(target_os = "macos")]
+        const KEYS: [&str; 3] = ["⌘1", "⌘2", "⌘3"];
+        #[cfg(not(target_os = "macos"))]
+        const KEYS: [&str; 3] = ["Ctrl+1", "Ctrl+2", "Ctrl+3"];
+        KEYS[self.index()]
     }
 
     /// Position of this mode in [`ViewMode::ALL`]; drives the
@@ -89,16 +89,25 @@ mod tests {
     }
 
     #[test]
-    fn keycaps_are_distinct_and_match_mockup_copy() {
+    fn keycaps_are_distinct_and_follow_the_platform_notation() {
+        // Issue #50: ⌘ on macOS, Ctrl+ on Windows/Linux.
+        #[cfg(target_os = "macos")]
+        let expected = ["⌘1", "⌘2", "⌘3"];
+        #[cfg(not(target_os = "macos"))]
+        let expected = ["Ctrl+1", "Ctrl+2", "Ctrl+3"];
         let keycaps: Vec<&str> = ViewMode::ALL.iter().map(|m| m.keycap()).collect();
-        assert_eq!(keycaps, ["⌘1", "⌘2", "⌘3"]);
+        assert_eq!(keycaps, expected);
     }
 
     #[test]
     fn mode_bar_order_matches_keycap_order() {
         // The mode bar renders modes in ALL order; keycaps ascend 1..3.
+        #[cfg(target_os = "macos")]
+        let prefix = "⌘";
+        #[cfg(not(target_os = "macos"))]
+        let prefix = "Ctrl+";
         for (i, mode) in ViewMode::ALL.iter().enumerate() {
-            assert_eq!(mode.keycap(), format!("⌘{}", i + 1));
+            assert_eq!(mode.keycap(), format!("{prefix}{}", i + 1));
         }
     }
 

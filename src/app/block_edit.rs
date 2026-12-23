@@ -6,11 +6,15 @@ use gpui_component::input::Editor;
 use super::*;
 
 /// Inline block-edit hint line (issue #10 acceptance copy, verbatim).
+/// Issue #50: the apply-shortcut notation follows the platform.
 /// Note the tension with the acceptance criteria: the hint says
 /// "Esc cancel", while the criteria list "Blur / Escape / Ctrl-Cmd+Enter
 /// splices source back" — Escape therefore commits the splice and
 /// leaves edit mode ("cancel" names leaving the editor).
+#[cfg(target_os = "macos")]
 pub(crate) const BLOCK_EDIT_HINT: &str = "Esc cancel · ⌘↵ apply";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const BLOCK_EDIT_HINT: &str = "Esc cancel · Ctrl+↵ apply";
 
 impl SlateApp {
     /// Pencil click on a rendered block: replace only that block with

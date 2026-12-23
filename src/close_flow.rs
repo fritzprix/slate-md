@@ -16,7 +16,11 @@ pub const EXPLORER_EMPTY_ACTION: &str = "Open Folder…";
 pub const DOCBAR_NO_DOCUMENT: &str = "— no document —";
 /// Document-pane empty state (`empty-state-option-b`; §5.1 copy).
 pub const DOC_EMPTY_PREFIX: &str = "Open a Markdown file from the explorer, or press ";
+/// Issue #50: the notation follows the platform's modifier key.
+#[cfg(target_os = "macos")]
 pub const DOC_EMPTY_KEYCAP: &str = "⌘N";
+#[cfg(not(target_os = "macos"))]
+pub const DOC_EMPTY_KEYCAP: &str = "Ctrl+N";
 pub const DOC_EMPTY_SUFFIX: &str = "to create one.";
 pub const DOC_EMPTY_SECOND_LINE: &str =
     "View modes (Split / Raw / Rendered) become active with a document.";
@@ -134,10 +138,15 @@ mod tests {
         assert_eq!(EXPLORER_EMPTY_ACTION, "Open Folder…");
         assert_eq!(DOCBAR_NO_DOCUMENT, "— no document —");
         // The UI lays the keycap out as its own flex element with a gap;
-        // the concatenated copy carries the separating space.
+        // the concatenated copy carries the separating space. Issue #50:
+        // the keycap notation follows the platform.
+        #[cfg(target_os = "macos")]
+        let expected_copy = "Open a Markdown file from the explorer, or press ⌘N to create one.";
+        #[cfg(not(target_os = "macos"))]
+        let expected_copy = "Open a Markdown file from the explorer, or press Ctrl+N to create one.";
         assert_eq!(
             format!("{DOC_EMPTY_PREFIX}{DOC_EMPTY_KEYCAP} {DOC_EMPTY_SUFFIX}"),
-            "Open a Markdown file from the explorer, or press ⌘N to create one."
+            expected_copy
         );
         assert_eq!(
             DOC_EMPTY_SECOND_LINE,
