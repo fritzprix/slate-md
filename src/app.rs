@@ -389,7 +389,9 @@ impl SlateApp {
     ///   renders;
     /// - anything else → do nothing.
     fn route_link_click(&mut self, dest: String, window: &mut Window, cx: &mut Context<Self>) {
-        let doc_folder = self.document.as_ref().map(|doc| doc.path.as_path());
+        // The document's *folder* (not its file path) is what relative
+        // links resolve against (issue #64 review G3).
+        let doc_folder = self.document.as_ref().and_then(|doc| doc.path.parent());
         match link_routing::classify(&dest, doc_folder) {
             LinkTarget::External(url) => {
                 cx.open_url(&url);
