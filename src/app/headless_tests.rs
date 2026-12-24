@@ -458,6 +458,30 @@ fn select_theme(app: &Entity<SlateApp>, id: Option<&str>, cx: &mut VisualTestCon
     });
 }
 
+/// Runs the real hover-preview handler (`None` = the built-in row;
+/// issue #92 item 2).
+fn preview_theme(app: &Entity<SlateApp>, id: Option<&str>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        let id = id.map(str::to_string);
+        app.update(app_cx, |shell, shell_cx| shell.preview_theme(id, shell_cx))
+    });
+}
+
+/// Runs the real leave/close restore handler (issue #92 items 3–4).
+fn restore_committed_theme(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.restore_committed_theme(shell_cx)
+        })
+    });
+}
+
+/// Runs the real picker-close handler (catcher click / Escape / the
+/// "Themes" button).
+fn close_theme_menu(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.close_theme_menu(shell_cx)));
+}
+
 /// Issue #91 test 1: the picker lists the scanned user themes sorted by
 /// file name; invalid files land in the error list, not the theme list.
 /// No user theme is selected, so the "Built-in" row is the active one
@@ -715,4 +739,124 @@ fn set_variant_keeps_selected_user_theme(cx: &mut TestAppContext) {
     let state = ThemeState::load(&dir).expect("theme-state.toml saved");
     assert_eq!(state.theme_id, "nord");
     assert_eq!(state.variant, VariantKind::Dark);
+}
+
+/// Issue #92 item 2 (test 1): hovering a row previews the theme at
+/// once — the slot and the resolved colors follow the hovered theme —
+/// while `theme-state.toml` keeps the committed id (no write) and the
+/// menu's committed id stays put.
+#[gpui::test]
+fn hover_preview_shows_theme_without_writing_state(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    write_user_theme("zebra", "Zebra", "#00ff00");
+    open_theme_menu(&app, cx);
+    select_theme(&app, Some("nord"), cx);
+
+    preview_theme(&app, Some("zebra"), cx);
+
+    cx.update(|_, app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "zebra");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0x00ff00);
+        let menu = app.read(app_cx).theme_menu.as_ref().expect("menu open");
+        assert_eq!(menu.committed_id, "nord");
+        assert!(menu.previewing);
+        assert_eq!(menu.preview_id.as_deref(), Some("zebra"));
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord", "preview must not write state");
+}
+
+/// Issue #92 items 2–3 (test 2): previewing the built-in row and then
+/// leaving the list restores the committed user theme — colors and id
+/// follow, still with no state write.
+#[gpui::test]
+fn leave_list_restores_committed_theme(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    open_theme_menu(&app, cx);
+    select_theme(&app, Some("nord"), cx);
+    let committed = cx.update(|_, app_cx| ThemeColors::active(app_cx));
+
+    preview_theme(&app, None, cx);
+    cx.update(|_, app_cx| {
+        assert!(theme::active_user_theme().is_none());
+        assert_eq!(ThemeColors::active(app_cx).accent, 0x2563eb);
+    });
+
+    restore_committed_theme(&app, cx);
+
+    cx.update(|_, app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(ThemeColors::active(app_cx), committed);
+        let menu = app.read(app_cx).theme_menu.as_ref().expect("menu open");
+        assert!(!menu.previewing);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord", "restore must not write state");
+}
+
+/// Issue #92 item 4 (test 3): closing the picker mid-preview shows the
+/// committed theme again and clears the menu — the catcher, Escape,
+/// and the "Themes" button all route through this handler.
+#[gpui::test]
+fn close_menu_restores_committed_theme(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    write_user_theme("zebra", "Zebra", "#00ff00");
+    open_theme_menu(&app, cx);
+    select_theme(&app, Some("nord"), cx);
+
+    preview_theme(&app, Some("zebra"), cx);
+    close_theme_menu(&app, cx);
+
+    cx.update(|_, app_cx| {
+        assert!(app.read(app_cx).theme_menu.is_none());
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord", "close must not write state");
+}
+
+/// Issue #92 item 5 (test 4): a selection click commits — the state
+/// file records the clicked theme and the menu's committed id follows;
+/// a later hover preview restores to that new committed theme on close.
+#[gpui::test]
+fn click_commit_writes_state_and_committed_follows(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    write_user_theme("zebra", "Zebra", "#00ff00");
+    open_theme_menu(&app, cx);
+
+    preview_theme(&app, Some("zebra"), cx);
+    select_theme(&app, Some("zebra"), cx);
+
+    cx.update(|_, app_cx| {
+        let menu = app.read(app_cx).theme_menu.as_ref().expect("menu open");
+        assert_eq!(menu.committed_id, "zebra");
+        assert!(!menu.previewing, "a commit ends the preview");
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    assert_eq!(ThemeState::load(&dir).expect("saved").theme_id, "zebra");
+
+    // A later hover previews nord; closing restores the new commit.
+    preview_theme(&app, Some("nord"), cx);
+    cx.update(|_, app_cx| {
+        assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
+    });
+    close_theme_menu(&app, cx);
+    cx.update(|_, app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "zebra");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0x00ff00);
+    });
+    let state = ThemeState::load(&dir).expect("saved");
+    assert_eq!(state.theme_id, "zebra", "close must not rewrite state");
 }
