@@ -259,8 +259,10 @@ impl SlateApp {
     }
 
     /// Issue #91: the "Themes" button — opens the theme picker overlay
-    /// (issue #91 item 7). Styled like the segment's cells so the right
-    /// slot reads as one control cluster.
+    /// (issue #91 item 7). Issue #92 item 4: it toggles — a second
+    /// click closes the picker, and closing restores the committed
+    /// theme. Styled like the segment's cells so the right slot reads
+    /// as one control cluster.
     pub(crate) fn theme_button(&self) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
@@ -278,7 +280,15 @@ impl SlateApp {
             .text_xs()
             .hover(|style| style.bg(rgb(c.hover_wash)))
             .child("Themes")
-            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.open_theme_menu(cx)))
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |this, cx| {
+                    if this.theme_menu.is_some() {
+                        this.close_theme_menu(cx);
+                    } else {
+                        this.open_theme_menu(cx);
+                    }
+                })
+            })
             .into_any_element()
     }
 

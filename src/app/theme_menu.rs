@@ -17,6 +17,11 @@
 //! editor/syntax overlay, persists `theme-state.toml` best-effort, and
 //! notifies. Deleting the active user theme falls back to the built-in
 //! through the same steps, so the state file and repaint follow.
+//!
+//! Issue #92 layers a hover preview on the picker: entering a theme row
+//! shows that theme at once (slot swap + repaint, no `theme-state.toml`
+//! write), leaving the list or closing the picker shows the committed
+//! theme again, and a row click commits through the #91 selection path.
 
 use super::*;
 use crate::theme::Theme;
@@ -31,7 +36,10 @@ pub(crate) const THEME_MENU_BUILTIN: &str = "Built-in";
 
 /// Issue #91 item 7: the open theme picker — the scanned user theme
 /// list, the per-file rescan errors, and the last operation message
-/// (success or error; issue #91 item 9 renders both).
+/// (success or error; issue #91 item 9 renders both). Issue #92 item 1
+/// adds the preview state: `committed_id` (what a selection commits
+/// to) stays separate from the shown theme — the `theme` slot — while
+/// `previewing`/`preview_id` track the hovered row.
 #[derive(Default)]
 pub(crate) struct ThemeMenu {
     /// Valid user themes from the last rescan (sorted by file name).
@@ -40,13 +48,26 @@ pub(crate) struct ThemeMenu {
     pub(crate) invalid: Vec<theme_manage::InvalidFile>,
     /// The last operation's message; replaced by the next operation.
     pub(crate) message: Option<String>,
+    /// Issue #92: the theme id a selection commits — captured when the
+    /// picker opens (the slot at open) and re-synced after every
+    /// committed change. Hover previews restore to this id and never
+    /// write `theme-state.toml` (issue #92 items 3–4).
+    pub(crate) committed_id: String,
+    /// Issue #92: whether a hover preview is active. `preview_id` names
+    /// the previewed theme (`None` = the built-in row); the flag keeps
+    /// "no preview" distinct from "previewing the built-in".
+    pub(crate) previewing: bool,
+    pub(crate) preview_id: Option<String>,
 }
 
 impl SlateApp {
     /// Opens the picker: rescans the themes dir into fresh menu state.
     /// An unresolvable config dir shows an error message in the menu
-    /// instead (issue #91 item 8).
+    /// instead (issue #91 item 8). Issue #92: the open also captures
+    /// the committed theme id — the slot as it stands — so hover
+    /// previews know what to restore.
     pub(crate) fn open_theme_menu(&mut self, cx: &mut Context<Self>) {
+        let committed_id = crate::theme::active_theme_id(editor_theme::active_variant(cx));
         self.theme_menu = Some(match theme_manage::themes_dir() {
             Some(dir) => {
                 let out = theme_manage::rescan(&dir);
@@ -54,10 +75,14 @@ impl SlateApp {
                     themes: out.themes,
                     invalid: out.invalid,
                     message: None,
+                    committed_id,
+                    previewing: false,
+                    preview_id: None,
                 }
             }
             None => ThemeMenu {
                 message: Some("theme directory unavailable".to_string()),
+                committed_id,
                 ..Default::default()
             },
         });
@@ -65,7 +90,12 @@ impl SlateApp {
     }
 
     pub(crate) fn close_theme_menu(&mut self, cx: &mut Context<Self>) {
-        if self.theme_menu.take().is_some() {
+        if self.theme_menu.is_some() {
+            // Issue #92 item 4: closing without a selection (catcher
+            // click, Escape, or the "Themes" button) shows the
+            // committed theme again — the restore never writes state.
+            self.restore_committed_theme(cx);
+            self.theme_menu = None;
             cx.notify();
         }
     }
@@ -97,14 +127,31 @@ impl SlateApp {
         };
         crate::theme::set_active_user_theme(selected);
         self.refresh_theme(cx);
+        // Issue #92 item 5: the click commits — the picker's committed
+        // id follows the selection and any hover preview ends.
+        self.sync_committed_after_commit(cx);
     }
 
-    /// The #82/#91 repaint + persistence contract: `Theme::change` with
-    /// the current mode refreshes every window (the cached
-    /// `PreviewView` included), `apply_active_editor_theme` re-applies
-    /// the editor/syntax overlay the change reloaded over, the selected
-    /// theme id + variant persist best-effort, and the shell notifies.
+    /// The #82/#91 repaint + persistence contract: [`Self::repaint_theme`]
+    /// (every window refreshes, the cached `PreviewView` included, and
+    /// the editor/syntax overlay re-applies) plus the best-effort
+    /// `theme-state.toml` write of the selected theme id + variant.
     fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+        let variant = editor_theme::active_variant(cx);
+        self.repaint_theme(cx);
+        if let Some(dir) = recent::config_dir() {
+            let _ = ThemeState::active(variant).save(&dir);
+        }
+    }
+
+    /// Issue #92: the repaint half of [`Self::refresh_theme`] without
+    /// the state write — hover previews and preview restores show a
+    /// theme without committing it. The slot must already hold the
+    /// theme to show. `Theme::change` with the current mode refreshes
+    /// every window (the cached `PreviewView` included) and
+    /// `apply_active_editor_theme` re-applies the editor/syntax overlay
+    /// the change reloaded over.
+    fn repaint_theme(&mut self, cx: &mut Context<Self>) {
         let variant = editor_theme::active_variant(cx);
         let mode = match variant {
             VariantKind::Light => ThemeMode::Light,
@@ -112,10 +159,68 @@ impl SlateApp {
         };
         gpui_component::Theme::change(mode, None, cx);
         editor_theme::apply_active_editor_theme(cx);
-        if let Some(dir) = recent::config_dir() {
-            let _ = ThemeState::active(variant).save(&dir);
-        }
         cx.notify();
+    }
+
+    /// Issue #92 item 2: hover preview — show the hovered theme at once
+    /// (slot swap + repaint) without touching `theme-state.toml`.
+    /// `None` previews the built-in row. An id that no longer resolves
+    /// (the file vanished between the rescan and the hover) leaves the
+    /// current preview alone; re-hovering the same theme is a no-op.
+    pub(crate) fn preview_theme(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        let theme = match self.theme_menu.as_ref() {
+            Some(menu) => match id.as_deref() {
+                None => None,
+                Some(want) => match menu.themes.iter().find(|t| t.id == want) {
+                    Some(theme) => Some(theme.clone()),
+                    None => return,
+                },
+            },
+            None => return,
+        };
+        if let Some(menu) = self.theme_menu.as_mut() {
+            if menu.previewing && menu.preview_id == id {
+                return;
+            }
+            menu.previewing = true;
+            menu.preview_id = id;
+        }
+        crate::theme::set_active_user_theme(theme);
+        self.repaint_theme(cx);
+    }
+
+    /// Issue #92 items 3–4: show the committed theme again — the pointer
+    /// leaving the theme list and the picker closing both call this.
+    /// Resolution goes through [`theme_manage::restore_selected_theme`]
+    /// (a built-in id or a vanished file resolves to the built-in), and
+    /// the repaint never writes state. A no-op when nothing is being
+    /// previewed.
+    pub(crate) fn restore_committed_theme(&mut self, cx: &mut Context<Self>) {
+        let committed_id = match self.theme_menu.as_ref() {
+            Some(menu) if menu.previewing => menu.committed_id.clone(),
+            _ => return,
+        };
+        // The preview ends here: clearing the flags lets a later hover
+        // of the same row preview again (the no-op guard compares them).
+        if let Some(menu) = self.theme_menu.as_mut() {
+            menu.previewing = false;
+            menu.preview_id = None;
+        }
+        let theme = theme_manage::restore_selected_theme(&committed_id);
+        crate::theme::set_active_user_theme(theme);
+        self.repaint_theme(cx);
+    }
+
+    /// Issue #92 item 5: after a committed change (a selection click, or
+    /// deleting the active theme), the picker's committed id follows the
+    /// new slot and any hover preview ends.
+    fn sync_committed_after_commit(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.theme_menu.as_mut() {
+            let variant = editor_theme::active_variant(cx);
+            menu.committed_id = crate::theme::active_theme_id(variant);
+            menu.previewing = false;
+            menu.preview_id = None;
+        }
     }
 
     /// Issue #91 item 8 — import: copy a theme file into the themes dir,
@@ -171,9 +276,12 @@ impl SlateApp {
     }
 
     /// Issue #91 item 8 — delete a user theme. When the deleted theme is
-    /// the active one, the built-in is selected through the same steps
-    /// as `select_theme` (`None`), so `theme-state.toml` gets the
-    /// built-in id and the windows repaint.
+    /// the **committed** one, the built-in is selected through the same
+    /// steps as `select_theme` (`None`), so `theme-state.toml` gets the
+    /// built-in id and the windows repaint. Review (G2): a hover preview
+    /// never triggers that fallback — deleting a theme that was only
+    /// previewed drops the preview and shows the committed theme again,
+    /// without a state write.
     pub(crate) fn delete_theme(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             self.set_theme_menu_message("theme directory unavailable".to_string(), cx);
@@ -181,15 +289,35 @@ impl SlateApp {
         };
         match theme_manage::delete(&dir, &id) {
             Ok(()) => {
-                let variant = editor_theme::active_variant(cx);
-                let was_active = crate::theme::active_theme_id(variant) == id;
-                if was_active {
+                // Review (G2): "active" means the committed theme — the
+                // live slot may hold a hover preview of this id or of
+                // another one, and a preview must never decide the
+                // commit-side fallback.
+                let was_committed = match self.theme_menu.as_ref() {
+                    Some(menu) => menu.committed_id == id,
+                    None => crate::theme::active_theme_id(editor_theme::active_variant(cx)) == id,
+                };
+                let was_previewed = match self.theme_menu.as_ref() {
+                    Some(menu) => {
+                        menu.previewing && menu.preview_id.as_deref() == Some(id.as_str())
+                    }
+                    None => false,
+                };
+                if was_committed {
                     crate::theme::set_active_user_theme(None);
                 }
                 self.rescan_themes(cx);
                 self.set_theme_menu_message(format!("Deleted {id}"), cx);
-                if was_active {
+                if was_committed {
                     self.refresh_theme(cx);
+                    // Issue #92: the fallback commit moves the picker's
+                    // committed id to the built-in.
+                    self.sync_committed_after_commit(cx);
+                } else if was_previewed {
+                    // The deleted theme was only hovered, never
+                    // committed: drop the preview and show the
+                    // committed theme again — no state write.
+                    self.restore_committed_theme(cx);
                 }
             }
             Err(err) => self.set_theme_menu_message(err.to_string(), cx),
@@ -297,17 +425,41 @@ impl SlateApp {
             .bg(rgb(c.surface))
             .text_color(rgb(c.ink));
 
-        // The built-in row — active whenever no user theme is selected.
+        // Issue #92: the theme rows live in one list container whose
+        // hover end restores the committed theme (item 3) — entering a
+        // row previews that theme in turn (item 2), and leaving the
+        // list (to the management actions, the message area, or outside
+        // the panel) shows the committed theme again without a state
+        // write. Review (G1): gpui's `MouseExitEvent` is platform-
+        // generated only when the mouse leaves the whole window
+        // (`gpui-0.3.0 src/interactive.rs:685`), so the list keys off
+        // the hover end callback, which fires when leaving the
+        // element's own bounds.
+        let list_entity = self.entity.clone();
+        let list = div().id("theme-menu-list").flex().flex_col();
+        let mut list = list.on_hover(move |hovered, _, cx| {
+            if !*hovered {
+                list_entity.update(cx, |this, cx| this.restore_committed_theme(cx));
+            }
+        });
+
+        // The built-in row — active whenever no user theme is shown;
+        // hovering previews the built-in (issue #92 item 2).
         let entity = self.entity.clone();
-        panel = panel.child(theme_menu_row(
+        let hover_entity = self.entity.clone();
+        list = list.child(theme_menu_row(
             "theme-menu-builtin",
             THEME_MENU_BUILTIN,
             selected_id.is_none(),
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.select_theme(None, cx)),
+            Some(Box::new(move |_, cx| {
+                hover_entity.update(cx, |this, cx| this.preview_theme(None, cx))
+            })),
         ));
 
-        // One row per valid user theme: name selects, Export…/Delete act.
+        // One row per valid user theme: name selects, Export…/Delete act,
+        // hover previews (issue #92 item 2).
         for theme in &menu.themes {
             let theme_id = theme.id.clone();
             let active = selected_id.as_deref() == Some(theme.id.as_str());
@@ -317,7 +469,9 @@ impl SlateApp {
             let export_id = theme_id.clone();
             let entity3 = self.entity.clone();
             let delete_id = theme_id.clone();
-            panel = panel.child(user_theme_row(
+            let entity4 = self.entity.clone();
+            let preview_id = theme_id.clone();
+            list = list.child(user_theme_row(
                 theme,
                 active,
                 &c,
@@ -334,8 +488,14 @@ impl SlateApp {
                 move |_, _, cx| {
                     entity3.update(cx, |this, cx| this.delete_theme(delete_id.clone(), cx))
                 },
+                Box::new(move |_, cx| {
+                    entity4.update(cx, |this, cx| {
+                        this.preview_theme(Some(preview_id.clone()), cx)
+                    })
+                }),
             ));
         }
+        panel = panel.child(list);
 
         // Management actions (issue #91 item 8).
         panel = panel.child(
@@ -352,6 +512,7 @@ impl SlateApp {
             false,
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.prompt_import_theme(cx)),
+            None,
         ));
         for (id, kind, label) in [
             (
@@ -366,9 +527,16 @@ impl SlateApp {
             ),
         ] {
             let entity = self.entity.clone();
-            panel = panel.child(theme_menu_row(id, label, false, &c, move |_, _, cx| {
-                entity.update(cx, |this, cx| this.duplicate_builtin_theme(kind, cx))
-            }));
+            panel = panel.child(theme_menu_row(
+                id,
+                label,
+                false,
+                &c,
+                move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.duplicate_builtin_theme(kind, cx))
+                },
+                None,
+            ));
         }
         let entity = self.entity.clone();
         panel = panel.child(theme_menu_row(
@@ -377,6 +545,7 @@ impl SlateApp {
             false,
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.rescan_themes(cx)),
+            None,
         ));
 
         // Message area + invalid files (issue #91 item 9).
@@ -424,14 +593,17 @@ impl SlateApp {
 
 /// One picker row (issue #91 item 7): a clickable label. The active row
 /// takes the accent fill like the variant segment's active cell.
+/// Issue #92: theme rows carry an optional hover-preview callback (run
+/// when the pointer enters the row); management rows pass `None`.
 fn theme_menu_row(
     id: &str,
     label: &str,
     active: bool,
     colors: &ThemeColors,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_preview: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
-    div()
+    let row = div()
         .id(id.to_string())
         .flex()
         .items_center()
@@ -449,11 +621,23 @@ fn theme_menu_row(
             this.hover(|style| style.bg(rgb(colors.hover_wash)))
         })
         .child(label.to_string())
-        .on_click(on_click)
+        .on_click(on_click);
+    // Only the hover start previews; the list container's exit handler
+    // owns the restore, so row-exit transitions (row to row) never
+    // flicker the committed theme back.
+    match on_preview {
+        Some(preview) => row.on_hover(move |hovered, window, app_cx| {
+            if *hovered {
+                preview(window, app_cx);
+            }
+        }),
+        None => row,
+    }
 }
 
 /// A user theme row: the name (click selects) plus Export…/Delete
-/// action buttons on the right.
+/// action buttons on the right. Issue #92: hovering anywhere on the
+/// row previews the theme (`on_preview`).
 fn user_theme_row(
     theme: &Theme,
     active: bool,
@@ -461,8 +645,9 @@ fn user_theme_row(
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_export: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_preview: Box<dyn Fn(&mut Window, &mut App) + 'static>,
 ) -> impl IntoElement {
-    div()
+    let row = div()
         .id(format!("theme-row-{}", theme.id))
         .flex()
         .items_center()
@@ -495,7 +680,12 @@ fn user_theme_row(
             "Delete",
             colors,
             on_delete,
-        ))
+        ));
+    row.on_hover(move |hovered, window, app_cx| {
+        if *hovered {
+            on_preview(window, app_cx);
+        }
+    })
 }
 
 /// A small action button inside a user theme row.
