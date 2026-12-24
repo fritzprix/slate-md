@@ -81,16 +81,17 @@ impl SlateApp {
     /// the quiet empty state (decision #9, option B) or the persistent
     /// header above the expandable Markdown tree.
     pub(crate) fn explorer_pane(&self, dark: bool, dirty: bool) -> AnyElement {
+        let c = self.theme_colors;
         let pane = div()
             .id("explorer-pane")
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(PANEL_BG))
+            .bg(rgb(c.panel_bg))
             .border_r_1()
-            .border_color(rgb(HAIRLINE))
+            .border_color(rgb(c.hairline))
             .text_sm()
-            .text_color(rgb(INK));
+            .text_color(rgb(c.ink));
 
         match &self.workspace_root {
             // No folder open: the quiet empty state alone.
@@ -120,6 +121,7 @@ impl SlateApp {
     /// section below the link — one row per recently opened folder —
     /// hidden entirely when the list is empty.
     pub(crate) fn explorer_empty(&self) -> AnyElement {
+        let c = self.theme_colors;
         let entity = self.entity.clone();
         let mut pane = div()
             .id("explorer-empty")
@@ -128,11 +130,11 @@ impl SlateApp {
             .gap_2()
             .px_2()
             .py_2()
-            .child(div().text_color(rgb(MUTED)).child(EXPLORER_EMPTY_HINT))
+            .child(div().text_color(rgb(c.muted)).child(EXPLORER_EMPTY_HINT))
             .child(
                 div()
                     .id("explorer-open-folder")
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(c.accent))
                     .underline()
                     .cursor_pointer()
                     .child(EXPLORER_EMPTY_ACTION)
@@ -146,14 +148,14 @@ impl SlateApp {
                     div()
                         .id("explorer-recent-heading")
                         .mt(px(6.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(c.muted))
                         .child(EXPLORER_RECENT_HEADING),
                 )
                 .children(self.recent.folders().iter().cloned().map(|folder| {
                     // The "Open Folder…" closure above already moved
                     // its own entity clone; each row takes a fresh one.
                     let entity = self.entity.clone();
-                    recent_row(folder, entity)
+                    recent_row(folder, entity, c)
                 }));
         }
         pane.into_any_element()
@@ -163,6 +165,7 @@ impl SlateApp {
     /// [+ New File] button (issue #7, decision #11, option C — the fast
     /// path; the folder context menu is the discoverable path).
     pub(crate) fn explorer_header(&self) -> AnyElement {
+        let c = self.theme_colors;
         let entity = self.entity.clone();
         let root_name = self
             .workspace_root
@@ -195,7 +198,7 @@ impl SlateApp {
             .child(
                 div()
                     .id("explorer-new-file")
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(c.accent))
                     .cursor_pointer()
                     .child("+ New File")
                     .on_click(move |_, window, cx| {
@@ -303,6 +306,7 @@ impl SlateApp {
     /// — gpui dispatches only left-button clicks to `on_click`, so the
     /// `is_secondary` check inside it would never fire.
     pub(crate) fn folder_row(&self, node: &DirNode, depth: usize) -> AnyElement {
+        let c = self.theme_colors;
         let entity = self.entity.clone();
         let dir = node.path.clone();
         let entity_menu = entity.clone();
@@ -321,7 +325,7 @@ impl SlateApp {
             .pr(px(ROW_PAD_LEFT))
             .rounded_sm()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(HOVER_WASH)))
+            .hover(|style| style.bg(rgb(c.hover_wash)))
             .child(
                 div()
                     .id(format!("folder-chevron-{}", node.path.display()))
@@ -356,6 +360,7 @@ impl SlateApp {
         is_dirty_row: bool,
         tint: u32,
     ) -> AnyElement {
+        let c = self.theme_colors;
         let entity = self.entity.clone();
         let path = path.to_path_buf();
         let label = path
@@ -380,13 +385,16 @@ impl SlateApp {
                     // Issue #31: the open-row label gets an explicit
                     // color guaranteed to contrast with the tint, so it
                     // stays readable whatever the OS/app theme mix.
+                    // Issue #80: on the built-in light tint the label
+                    // reads the resolved chrome `ink` (the tint pair
+                    // itself stays built-in).
                     .text_color(rgb(if tint == OPEN_ROW_TINT_DARK {
                         OPEN_ROW_TEXT_ON_DARK
                     } else {
-                        INK
+                        c.ink
                     }))
             })
-            .when(!is_open, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
+            .when(!is_open, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
             .child("📄")
             .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label))
             .when(is_dirty_row, |this| {
@@ -413,7 +421,7 @@ impl SlateApp {
 /// secondary text. Clicking opens the folder when it still exists on
 /// disk; a folder that vanished is dropped from the recent list and
 /// the list is persisted (best-effort).
-fn recent_row(folder: PathBuf, entity: Entity<SlateApp>) -> AnyElement {
+fn recent_row(folder: PathBuf, entity: Entity<SlateApp>, colors: ThemeColors) -> AnyElement {
     let name = folder
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -442,6 +450,6 @@ fn recent_row(folder: PathBuf, entity: Entity<SlateApp>) -> AnyElement {
             })
         })
         .child(div().child(name))
-        .child(div().text_color(rgb(MUTED)).child(path))
+        .child(div().text_color(rgb(colors.muted)).child(path))
         .into_any_element()
 }

@@ -4,38 +4,119 @@ use gpui::{
 };
 use super::*;
 
-// ----- palette (design doc §6; chosen mockups, light theme) -----
-/// Blue accent: active mode fill, links, focus (design doc §6).
-pub(crate) const ACCENT: u32 = 0x2563eb;
-/// Keycap inside the active mode button (mockup `.seg div.on kbd`).
-pub(crate) const ACTIVE_KEYCAP_BG: u32 = 0x1d4ed8;
-
-pub(crate) const ACTIVE_KEYCAP_FG: u32 = 0xdbeafe;
-
-pub(crate) const ACTIVE_KEYCAP_BORDER: u32 = 0x93c5fd;
+// ----- chrome colors (issue #80; design doc §3.3, §4.1, §6) ----------------
+//
+// The themed chrome colors are no longer light-only constants: every
+// render path reads them from [`ThemeColors`], resolved from the active
+// theme variant each frame. `DIRTY_AMBER` and `BACKDROP` stay built-in
+// (issue #80: like `BACKDROP`, the amber dot is not one of the 13 themed
+// keys); their values live in the design doc §6.
 /// Dirty-state amber dot (design doc §6; mockups `.dot`).
 pub(crate) const DIRTY_AMBER: u32 = 0xf59e0b;
-/// Mode-bar / explorer background (mockups `#fafafa`).
-pub(crate) const PANEL_BG: u32 = 0xfafafa;
-/// Light hairline borders: bars and panes (mockups `#e5e7eb`).
-pub(crate) const HAIRLINE: u32 = 0xe5e7eb;
-/// Mode-button / keycap borders (mockups `#d1d5db`).
-pub(crate) const CONTROL_BORDER: u32 = 0xd1d5db;
-/// White surfaces: document pane, buttons, dialog panel.
-pub(crate) const SURFACE: u32 = 0xffffff;
-/// Mode-button and bar text (mockups `#374151`).
-pub(crate) const INK: u32 = 0x374151;
-/// Subtle hover wash for buttons and rows (mockup-adjacent `#f3f4f6`).
-pub(crate) const HOVER_WASH: u32 = 0xf3f4f6;
-/// Inactive keycap fill / text (mockup `.seg kbd`).
-pub(crate) const KEYCAP_BG: u32 = 0xf9fafb;
-
-pub(crate) const KEYCAP_FG: u32 = 0x6b7280;
-/// Muted text: empty states, placeholders, "— no document —" (mockups `#9ca3af`).
-pub(crate) const MUTED: u32 = 0x9ca3af;
 
 /// Dialog backdrop: black at 40% (`rgba` takes 0xRRGGBBAA).
 pub(crate) const BACKDROP: u32 = 0x00000066;
+
+/// The 13 themed chrome colors of the resolved active variant (issue
+/// #80) — one field per [`CHROME`](crate::theme::Chrome) key, in the
+/// same order. Constructed per render frame from
+/// [`crate::theme::active_theme`] + [`crate::theme::Theme::resolve`];
+/// the former light-only `chrome.rs` constants are deleted, and the
+/// built-in light values they carried are pinned by the `theme.rs`
+/// unit tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ThemeColors {
+    /// Blue accent: active mode fill, links, focus (design doc §6).
+    pub accent: u32,
+    /// Keycap inside the active mode button (mockup `.seg div.on kbd`).
+    pub active_keycap_bg: u32,
+    pub active_keycap_fg: u32,
+    pub active_keycap_border: u32,
+    /// Mode-bar / explorer background (mockups `#fafafa` in light).
+    pub panel_bg: u32,
+    /// Hairline borders: bars and panes.
+    pub hairline: u32,
+    /// Mode-button / keycap borders.
+    pub control_border: u32,
+    /// Surfaces: document pane, buttons, dialog panel.
+    pub surface: u32,
+    /// Mode-button and bar text.
+    pub ink: u32,
+    /// Subtle hover wash for buttons and rows.
+    pub hover_wash: u32,
+    /// Inactive keycap fill (mockup `.seg kbd`); also the zoom viewer's
+    /// modal bar, which the mockup gives the same `#f9fafb` (issue
+    /// #80: `ZOOM_BAR_BG` is gone — the bar reads `keycap_bg`).
+    pub keycap_bg: u32,
+    pub keycap_fg: u32,
+    /// Muted text: empty states, placeholders, "— no document —".
+    pub muted: u32,
+}
+
+/// The theme variant the render paths serve (issue #80): one source —
+/// the gpui-component theme mode, the same source the explorer open-row
+/// tint and the render palette already read (issue #31, design decision
+/// #15).
+pub(crate) fn active_variant(cx: &App) -> crate::theme::VariantKind {
+    if gpui_component::Theme::global(cx).mode.is_dark() {
+        crate::theme::VariantKind::Dark
+    } else {
+        crate::theme::VariantKind::Light
+    }
+}
+
+impl ThemeColors {
+    /// The chrome colors for the currently active variant, resolved from
+    /// the theme serving it (issue #80).
+    ///
+    /// Render paths call this every frame. A variant switch must go
+    /// through [`gpui_component::Theme::change`] (or `Theme::update`),
+    /// which refreshes every window: gpui then bypasses the cached
+    /// `PreviewView` subtree (`window.refreshing`, gpui 0.3.0
+    /// `src/view.rs:550`) and re-renders it with the new colors — a
+    /// plain `SlateApp` `cx.notify()` does *not* repaint the cached
+    /// preview (issue #80; #82 wires the mode-bar segment through this
+    /// path).
+    pub(crate) fn active(cx: &App) -> Self {
+        let kind = active_variant(cx);
+        Self::from_resolved(&crate::theme::active_theme(kind).resolve(kind))
+    }
+
+    /// Maps a resolved theme's chrome block to `0xRRGGBB` values.
+    /// [`Theme::resolve`](crate::theme::Theme::resolve) populates every
+    /// key; an entry that still fails to parse — only reachable for a
+    /// theme resolved without [`validate`](crate::theme::validate) —
+    /// falls back to the built-in value for the variant (the final
+    /// `unwrap_or` is unreachable: built-ins are pinned valid by the
+    /// `theme.rs` tests), so render paths never see `None` and never
+    /// panic.
+    pub(crate) fn from_resolved(resolved: &crate::theme::Resolved) -> Self {
+        let builtin = crate::theme::builtin_for(resolved.kind).resolve(resolved.kind);
+        let (user, base) = (&resolved.chrome, &builtin.chrome);
+        let hex = |value: &Option<String>, fallback: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(crate::theme::parse_hex_color)
+                .or_else(|| fallback.as_deref().and_then(crate::theme::parse_hex_color))
+                .unwrap_or(0)
+        };
+        Self {
+            accent: hex(&user.accent, &base.accent),
+            active_keycap_bg: hex(&user.active_keycap_bg, &base.active_keycap_bg),
+            active_keycap_fg: hex(&user.active_keycap_fg, &base.active_keycap_fg),
+            active_keycap_border: hex(&user.active_keycap_border, &base.active_keycap_border),
+            panel_bg: hex(&user.panel_bg, &base.panel_bg),
+            hairline: hex(&user.hairline, &base.hairline),
+            control_border: hex(&user.control_border, &base.control_border),
+            surface: hex(&user.surface, &base.surface),
+            ink: hex(&user.ink, &base.ink),
+            hover_wash: hex(&user.hover_wash, &base.hover_wash),
+            keycap_bg: hex(&user.keycap_bg, &base.keycap_bg),
+            keycap_fg: hex(&user.keycap_fg, &base.keycap_fg),
+            muted: hex(&user.muted, &base.muted),
+        }
+    }
+}
 
 // ----- Split Edit preview surface (issue #8; design doc §5.3,
 // decision #4 option A) -----------------------------------------------
@@ -128,6 +209,7 @@ impl SlateApp {
     /// hairline bottom border; one button per mode, each carrying its
     /// keycap; the active mode filled with the accent.
     pub(crate) fn mode_bar(&self) -> AnyElement {
+        let c = self.theme_colors;
         let buttons: Vec<AnyElement> =
             ViewMode::ALL.iter().map(|mode| self.mode_button(*mode)).collect();
         div()
@@ -138,9 +220,9 @@ impl SlateApp {
             .items_center()
             .justify_center()
             .px_3()
-            .bg(rgb(PANEL_BG))
+            .bg(rgb(c.panel_bg))
             .border_b_1()
-            .border_color(rgb(HAIRLINE))
+            .border_color(rgb(c.hairline))
             .child(
                 div()
                     .id("mode-segment-group")
@@ -156,6 +238,7 @@ impl SlateApp {
     /// One segmented button: label + keycap chip, accent fill when
     /// active (mockup `.seg div` / `.seg div.on`).
     pub(crate) fn mode_button(&self, mode: ViewMode) -> AnyElement {
+        let c = self.theme_colors;
         let active = self.mode == mode;
         let entity = self.entity.clone();
         div()
@@ -170,12 +253,15 @@ impl SlateApp {
             .border_1()
             .cursor_pointer()
             .text_sm()
-            .border_color(rgb(if active { ACCENT } else { CONTROL_BORDER }))
-            .bg(rgb(if active { ACCENT } else { SURFACE }))
-            .text_color(rgb(if active { 0xffffff } else { INK }))
-            .when(!active, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
+            .border_color(rgb(if active { c.accent } else { c.control_border }))
+            .bg(rgb(if active { c.accent } else { c.surface }))
+            // Issue #80 item 4: white text on the accent fill stays
+            // white — the built-in chrome accent is `#2563eb` in both
+            // variants (design doc §4.1).
+            .text_color(rgb(if active { 0xffffff } else { c.ink }))
+            .when(!active, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
             .child(div().child(mode.label()))
-            .child(Self::keycap(mode.keycap(), active))
+            .child(self.keycap(mode.keycap(), active))
             .on_click(move |_, window, cx| {
                 entity.update(cx, |this, cx| this.set_mode(mode, window, cx))
             })
@@ -185,7 +271,8 @@ impl SlateApp {
     /// Keycap chip (mockup `.seg kbd` / `.seg div.on kbd`): small
     /// bordered box with per-state colors. Shared with the document
     /// empty state (inline ⌘N).
-    pub(crate) fn keycap(label: &'static str, active: bool) -> AnyElement {
+    pub(crate) fn keycap(&self, label: &'static str, active: bool) -> AnyElement {
+        let c = self.theme_colors;
         div()
             .id(format!("keycap-{label}"))
             .px_1()
@@ -194,12 +281,20 @@ impl SlateApp {
             .text_xs()
             .flex_shrink_0()
             .border_color(rgb(if active {
-                ACTIVE_KEYCAP_BORDER
+                c.active_keycap_border
             } else {
-                CONTROL_BORDER
+                c.control_border
             }))
-            .bg(rgb(if active { ACTIVE_KEYCAP_BG } else { KEYCAP_BG }))
-            .text_color(rgb(if active { ACTIVE_KEYCAP_FG } else { KEYCAP_FG }))
+            .bg(rgb(if active {
+                c.active_keycap_bg
+            } else {
+                c.keycap_bg
+            }))
+            .text_color(rgb(if active {
+                c.active_keycap_fg
+            } else {
+                c.keycap_fg
+            }))
             .child(label)
             .into_any_element()
     }
@@ -208,10 +303,11 @@ impl SlateApp {
     /// (`doc-top-bar-option-b`; decision #3: no save-state text, no save
     /// button; saving is ⌘S).
     pub(crate) fn doc_bar(&self, dirty: bool) -> AnyElement {
+        let c = self.theme_colors;
         let content: AnyElement = match &self.document {
             None => div()
                 .id("docbar-empty")
-                .text_color(rgb(MUTED))
+                .text_color(rgb(c.muted))
                 .child(DOCBAR_NO_DOCUMENT)
                 .into_any_element(),
             Some(document) => {
@@ -247,10 +343,10 @@ impl SlateApp {
             .items_center()
             .px_3()
             .text_sm()
-            .text_color(rgb(INK))
-            .bg(rgb(SURFACE))
+            .text_color(rgb(c.ink))
+            .bg(rgb(c.surface))
             .border_b_1()
-            .border_color(rgb(HAIRLINE))
+            .border_color(rgb(c.hairline))
             .child(content)
             .into_any_element()
     }
@@ -258,6 +354,7 @@ impl SlateApp {
     /// Quiet document-pane empty state (`empty-state-option-b`): muted
     /// hints with an inline keycap; no card, illustration, or button.
     pub(crate) fn doc_empty_state(&self) -> AnyElement {
+        let c = self.theme_colors;
         div()
             .id("doc-empty-state")
             .size_full()
@@ -266,7 +363,7 @@ impl SlateApp {
             .gap_2()
             .px_4()
             .py_6()
-            .text_color(rgb(MUTED))
+            .text_color(rgb(c.muted))
             .text_sm()
             .child(
                 div()
@@ -276,7 +373,7 @@ impl SlateApp {
                     .items_center()
                     .gap_1()
                     .child(DOC_EMPTY_PREFIX)
-                    .child(Self::keycap(DOC_EMPTY_KEYCAP, false))
+                    .child(self.keycap(DOC_EMPTY_KEYCAP, false))
                     .child(DOC_EMPTY_SUFFIX),
             )
             .child(DOC_EMPTY_SECOND_LINE)
@@ -288,6 +385,7 @@ impl SlateApp {
     /// Don't Save / Cancel. Shown when a dirty document would be
     /// replaced (explorer click) or when quitting (⌘Q / ✕).
     pub(crate) fn close_dialog(&self) -> AnyElement {
+        let c = self.theme_colors;
         let file_name = self
             .document
             .as_ref()
@@ -306,10 +404,12 @@ impl SlateApp {
                     .border_1()
                     .text_sm()
                     .cursor_pointer()
-                    .border_color(rgb(if primary { ACCENT } else { CONTROL_BORDER }))
-                    .bg(rgb(if primary { ACCENT } else { SURFACE }))
-                    .text_color(rgb(if primary { 0xffffff } else { INK }))
-                    .when(!primary, |this| this.hover(|style| style.bg(rgb(HOVER_WASH))))
+                    .border_color(rgb(if primary { c.accent } else { c.control_border }))
+                    .bg(rgb(if primary { c.accent } else { c.surface }))
+                    // Issue #80 item 4: the primary button's white text
+                    // on the accent fill stays white.
+                    .text_color(rgb(if primary { 0xffffff } else { c.ink }))
+                    .when(!primary, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
                     .child(label)
                     .on_click(move |_, window, cx| {
                         entity.update(cx, |this, cx| {
@@ -339,8 +439,8 @@ impl SlateApp {
                     .py_3()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(HAIRLINE))
-                    .bg(rgb(SURFACE))
+                    .border_color(rgb(c.hairline))
+                    .bg(rgb(c.surface))
                     .child(
                         div()
                             .text_sm()

@@ -33,8 +33,10 @@ impl SlateApp {
     /// with an in-place raw editor. No scroll sync: the editor is not
     /// on screen in this mode, so there is nothing to mirror against.
     pub(crate) fn full_rendered_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let dark = gpui_component::Theme::global(cx).mode.is_dark();
-        let palette = markdown_render::Palette::for_theme(dark);
+        // Issue #80: the resolved preview block of the active variant,
+        // read from the live theme mode every frame (same source and
+        // repaint contract as `PreviewView::render`).
+        let palette = markdown_render::Palette::for_variant(active_variant(cx));
         // Issue #4/#5/#71: the parse cache and the render engines live
         // in the preview view; pump them from here exactly like the
         // Split Edit pane does, and notify this view when a render
@@ -204,6 +206,7 @@ impl SlateApp {
         if self.editing_block == Some(i) {
             return self.inline_block_editor();
         }
+        let c = self.theme_colors;
         let hovered = self.hovered_block == Some(i);
         // Issue #12: a plantuml/mermaid block with a ready PNG opens
         // the zoom viewer instead of inline editing — and shows no
@@ -219,7 +222,7 @@ impl SlateApp {
             .gap_1()
             .w_full()
             .cursor_pointer()
-            .when(hovered, |this| this.bg(rgb(HOVER_WASH)))
+            .when(hovered, |this| this.bg(rgb(c.hover_wash)))
             .on_hover(move |hovered, _window, cx| {
                 hover_entity.update(cx, |this, cx| {
                     // Only act on the row's own hover transitions, so an
@@ -253,7 +256,7 @@ impl SlateApp {
                     // Issue #12: no pencil on zoomable diagram rows —
                     // their click opens the viewer, not the editor.
                     .when(hovered && diagram.is_none(), |this| {
-                        this.child(div().text_color(rgb(MUTED)).child("✎"))
+                        this.child(div().text_color(rgb(c.muted)).child("✎"))
                     }),
             )
             .child(

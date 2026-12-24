@@ -6,7 +6,7 @@ use super::*;
 /// Per-theme colors for the rendered preview. Fields are hex `u32`
 /// consumed through [`gpui::rgb`], matching the `app.rs` palette
 /// convention.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     /// `true` when this palette serves a dark theme; selects the
     /// syntax-highlight theme for fenced code blocks.
@@ -74,12 +74,50 @@ impl Palette {
         }
     }
 
-    /// Palette for the current theme.
-    pub fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self::dark()
+    /// Palette for the active variant (issue #80): the resolved
+    /// `preview` block of the theme serving `kind`
+    /// ([`crate::theme::active_theme`] — the built-in until #82 lands
+    /// user themes), with `dark` selecting the syntax-highlight pair for
+    /// fenced code blocks exactly as the mode did before.
+    pub fn for_variant(kind: crate::theme::VariantKind) -> Self {
+        Self::from_resolved(&crate::theme::active_theme(kind).resolve(kind))
+    }
+
+    /// Maps a resolved theme's preview block to palette colors.
+    /// [`Theme::resolve`](crate::theme::Theme::resolve) populates every
+    /// key; an entry that still fails to parse — only reachable for a
+    /// theme resolved without [`validate`](crate::theme::validate) —
+    /// falls back to [`Palette::light()`]/[`Palette::dark()`], which the
+    /// `theme.rs` tests pin byte-identical to the built-in preview
+    /// values. Render paths never see `None` and never panic.
+    pub fn from_resolved(resolved: &crate::theme::Resolved) -> Self {
+        let dark = resolved.kind == crate::theme::VariantKind::Dark;
+        let fallback = if dark {
+            Palette::dark()
         } else {
-            Self::light()
+            Palette::light()
+        };
+        let hex = |value: &Option<String>, field: u32| {
+            value
+                .as_deref()
+                .and_then(crate::theme::parse_hex_color)
+                .unwrap_or(field)
+        };
+        let p = &resolved.preview;
+        Self {
+            dark,
+            bg: hex(&p.bg, fallback.bg),
+            ink: hex(&p.ink, fallback.ink),
+            ink_dim: hex(&p.ink_dim, fallback.ink_dim),
+            accent: hex(&p.accent, fallback.accent),
+            code_bg: hex(&p.code_bg, fallback.code_bg),
+            code_ink: hex(&p.code_ink, fallback.code_ink),
+            pre_bg: hex(&p.pre_bg, fallback.pre_bg),
+            pre_border: hex(&p.pre_border, fallback.pre_border),
+            quote_bar: hex(&p.quote_bar, fallback.quote_bar),
+            quote_ink: hex(&p.quote_ink, fallback.quote_ink),
+            border: hex(&p.border, fallback.border),
+            table_head_bg: hex(&p.table_head_bg, fallback.table_head_bg),
         }
     }
 }

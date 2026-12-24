@@ -110,6 +110,7 @@ impl SlateApp {
     /// monospace by default), and the acceptance hint line. Blur /
     /// Escape / Ctrl-Cmd+Enter commit the splice back into the source.
     pub(crate) fn inline_block_editor(&self) -> AnyElement {
+        let c = self.theme_colors;
         div()
             .id("inline-block-edit")
             .flex()
@@ -120,14 +121,14 @@ impl SlateApp {
             .rounded_sm()
             .border_1()
             .border_dashed()
-            .border_color(rgb(ACCENT))
-            .bg(rgb(SURFACE))
+            .border_color(rgb(c.accent))
+            .bg(rgb(c.surface))
             .child(div().min_h(px(48.)).child(Editor::new(&self.block_editor)))
             .child(
                 div()
                     .id("inline-block-hint")
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(c.muted))
                     .child(BLOCK_EDIT_HINT),
             )
             .into_any_element()

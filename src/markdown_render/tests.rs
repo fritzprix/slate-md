@@ -70,3 +70,60 @@ fn highlighted_runs_cache_is_transparent() {
     // Source fidelity survives the cache round trip.
     assert_eq!(texts(&first), text);
 }
+
+// ----- issue #80: the preview palette from the resolved theme -----
+
+#[test]
+fn palette_for_variant_is_byte_identical_to_the_builtin_palettes() {
+    // Acceptance: built-in light renders byte-identical to the pre-change
+    // output; built-in dark keeps the §6 dark palette (pinned to
+    // `Palette::dark()` by the `theme.rs` fidelity guard).
+    use super::Palette;
+    use crate::theme::VariantKind;
+
+    assert_eq!(Palette::for_variant(VariantKind::Light), Palette::light());
+    assert_eq!(Palette::for_variant(VariantKind::Dark), Palette::dark());
+}
+
+#[test]
+fn palette_from_resolved_applies_user_overrides_and_keeps_the_rest_builtin() {
+    use super::Palette;
+    use crate::theme::{Theme, VariantKind};
+
+    // `"#` inside the fixture: `r##"…"##` so the hex quotes never end
+    // the raw string early.
+    let toml = r##"schema = 1
+id = "override-test"
+name = "Override Test"
+
+[light.preview]
+bg = "#123456"
+ink = "#654321"
+"##;
+    let theme = Theme::from_toml(toml).expect("fixture validates");
+    let palette = Palette::from_resolved(&theme.resolve(VariantKind::Light));
+
+    assert_eq!(palette.bg, 0x123456);
+    assert_eq!(palette.ink, 0x654321);
+    // Absent keys resolve to the built-in light values (§3.3).
+    let builtin = Palette::light();
+    assert_eq!(palette.accent, builtin.accent);
+    assert_eq!(palette.border, builtin.border);
+    assert_eq!(palette.table_head_bg, builtin.table_head_bg);
+    assert!(!palette.dark);
+}
+
+#[test]
+fn palette_from_resolved_falls_back_on_unparsable_color() {
+    // Only reachable for a theme resolved without `validate`; the render
+    // path must degrade to the built-in value, never panic (issue #80).
+    use super::Palette;
+    use crate::theme::{VariantKind, builtin_for};
+
+    let mut resolved = builtin_for(VariantKind::Dark).resolve(VariantKind::Dark);
+    resolved.preview.bg = Some("#zzzzzz".to_string());
+    let palette = Palette::from_resolved(&resolved);
+
+    assert_eq!(palette.bg, Palette::dark().bg);
+    assert!(palette.dark);
+}

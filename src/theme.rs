@@ -336,8 +336,12 @@ fn is_valid_color(value: &str) -> bool {
     hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses `#rrggbb` into an `0xRRGGBB` `u32` (the `gpui::rgb` convention).
-fn parse_color(value: &str) -> Option<u32> {
+/// Parses `#rrggbb` into an `0xRRGGBB` `u32` (the `gpui::rgb`
+/// convention). Public for the render-path conversions of issue #80
+/// (chrome and preview surfaces map resolved colors to `u32`); returns
+/// `None` for anything [`is_valid_color`] rejects, so callers can fall
+/// back instead of panicking.
+pub fn parse_hex_color(value: &str) -> Option<u32> {
     if !is_valid_color(value) {
         return None;
     }
@@ -646,6 +650,18 @@ pub fn builtin_for(kind: VariantKind) -> Theme {
     }
 }
 
+/// The [`Theme`] the render paths serve for variant `kind` (issue #80).
+///
+/// Issue #80 has no user themes yet — the persisted switcher and theme
+/// files land with #82 — so the active theme is the built-in for the
+/// variant. Consumers ([`ThemeColors`](crate::app::ThemeColors) and the
+/// preview [`Palette`](crate::markdown_render::Palette)) resolve this
+/// through [`Theme::resolve`]; #82 swaps the body of this function for
+/// the loaded user theme and keeps resolution (§3.3) unchanged.
+pub fn active_theme(kind: VariantKind) -> Theme {
+    builtin_for(kind)
+}
+
 /// `Palette::light()` (`src/markdown_render/palette.rs:39-55`), hex form.
 fn builtin_preview_light() -> Preview {
     Preview {
@@ -873,7 +889,9 @@ impl Resolved {
             ),
         ] {
             if let (Some(foreground), Some(background)) = (foreground, background) {
-                if let (Some(fg), Some(bg)) = (parse_color(foreground), parse_color(background)) {
+                if let (Some(fg), Some(bg)) =
+                    (parse_hex_color(foreground), parse_hex_color(background))
+                {
                     let ratio = contrast_ratio(fg, bg);
                     if ratio < WCAG_AA_NORMAL_CONTRAST {
                         warnings.push(format!(
@@ -1571,39 +1589,28 @@ ink = "#010203"
     }
 
     #[test]
-    fn builtin_light_chrome_matches_chrome_rs_constants() {
-        // Re-exported crate-wide by `src/app.rs` (`pub(crate) use chrome::*`).
-        use crate::app::{
-            ACCENT, ACTIVE_KEYCAP_BG, ACTIVE_KEYCAP_BORDER, ACTIVE_KEYCAP_FG, CONTROL_BORDER,
-            HAIRLINE, HOVER_WASH, INK, KEYCAP_BG, KEYCAP_FG, MUTED, PANEL_BG, SURFACE,
-        };
-
+    fn builtin_light_chrome_matches_design_mockup_values() {
+        // Issue #80 moved the chrome colors out of `src/app/chrome.rs`
+        // constants (deleted there) into this module's built-ins; these
+        // literals are the design doc §6 / mockup values the former
+        // constants carried, so the built-in light chrome stays pinned.
         let chrome = builtin_light().light.unwrap().chrome.unwrap();
-        assert_eq!(hex(chrome.accent.as_deref().unwrap()), ACCENT);
-        assert_eq!(
-            hex(chrome.active_keycap_bg.as_deref().unwrap()),
-            ACTIVE_KEYCAP_BG
-        );
-        assert_eq!(
-            hex(chrome.active_keycap_fg.as_deref().unwrap()),
-            ACTIVE_KEYCAP_FG
-        );
+        assert_eq!(hex(chrome.accent.as_deref().unwrap()), 0x2563eb);
+        assert_eq!(hex(chrome.active_keycap_bg.as_deref().unwrap()), 0x1d4ed8);
+        assert_eq!(hex(chrome.active_keycap_fg.as_deref().unwrap()), 0xdbeafe);
         assert_eq!(
             hex(chrome.active_keycap_border.as_deref().unwrap()),
-            ACTIVE_KEYCAP_BORDER
+            0x93c5fd
         );
-        assert_eq!(hex(chrome.panel_bg.as_deref().unwrap()), PANEL_BG);
-        assert_eq!(hex(chrome.hairline.as_deref().unwrap()), HAIRLINE);
-        assert_eq!(
-            hex(chrome.control_border.as_deref().unwrap()),
-            CONTROL_BORDER
-        );
-        assert_eq!(hex(chrome.surface.as_deref().unwrap()), SURFACE);
-        assert_eq!(hex(chrome.ink.as_deref().unwrap()), INK);
-        assert_eq!(hex(chrome.hover_wash.as_deref().unwrap()), HOVER_WASH);
-        assert_eq!(hex(chrome.keycap_bg.as_deref().unwrap()), KEYCAP_BG);
-        assert_eq!(hex(chrome.keycap_fg.as_deref().unwrap()), KEYCAP_FG);
-        assert_eq!(hex(chrome.muted.as_deref().unwrap()), MUTED);
+        assert_eq!(hex(chrome.panel_bg.as_deref().unwrap()), 0xfafafa);
+        assert_eq!(hex(chrome.hairline.as_deref().unwrap()), 0xe5e7eb);
+        assert_eq!(hex(chrome.control_border.as_deref().unwrap()), 0xd1d5db);
+        assert_eq!(hex(chrome.surface.as_deref().unwrap()), 0xffffff);
+        assert_eq!(hex(chrome.ink.as_deref().unwrap()), 0x374151);
+        assert_eq!(hex(chrome.hover_wash.as_deref().unwrap()), 0xf3f4f6);
+        assert_eq!(hex(chrome.keycap_bg.as_deref().unwrap()), 0xf9fafb);
+        assert_eq!(hex(chrome.keycap_fg.as_deref().unwrap()), 0x6b7280);
+        assert_eq!(hex(chrome.muted.as_deref().unwrap()), 0x9ca3af);
         assert_eq!(chrome.present_pairs().len(), CHROME_KEYS.len());
     }
 
