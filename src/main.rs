@@ -28,6 +28,7 @@ mod rendered;
 mod scroll_sync;
 mod surfaces;
 mod theme;
+mod theme_state;
 mod view_mode;
 mod workspace;
 
@@ -49,17 +50,25 @@ fn main() {
         // Initialize the gpui-component design system (themes, input
         // engine, menus, ...). Required before any component is rendered.
         gpui_component::init(cx);
-        // Decision #7 (option B): light is the default theme; the design
-        // mockups and §6 visual guidelines are light-first. The manual
-        // toggle lives outside the mode bar (menu/keybinding) and is out
-        // of scope for the shell issue.
-        Theme::change(ThemeMode::Light, None, cx);
+        // Decision #7 (option B): light is the first-run default; the
+        // design mockups and §6 visual guidelines are light-first.
+        // Issue #82 (design §6.3): a persisted `theme-state.toml`
+        // overrides the pin — restore its variant before the window
+        // opens; with no state file the Light pin stays. The mode-bar
+        // segment (decision #16) is the single variant control; OS
+        // appearance is not a theme source (issue #31).
+        let restored = recent::config_dir().and_then(|dir| theme_state::ThemeState::load(&dir));
+        let mode = match restored.map(|state| state.variant) {
+            Some(theme::VariantKind::Dark) => ThemeMode::Dark,
+            _ => ThemeMode::Light,
+        };
+        Theme::change(mode, None, cx);
         // Issue #81: overlay the resolved editor + syntax colors of the
         // active variant on the registered config `Theme::change` just
         // loaded. Every later `Theme::change` reloads that config *over*
         // the overrides, so it must be followed by
-        // `editor_theme::apply_active_editor_theme` again — #82 drives the
-        // mode-bar segments through this contract.
+        // `editor_theme::apply_active_editor_theme` again — the #82
+        // mode-bar segment drives the same contract.
         editor_theme::apply_active_editor_theme(cx);
 
         cx.bind_keys([

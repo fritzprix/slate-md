@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, InputState};
-use gpui_component::{h_resizable, resizable_panel, ResizableState};
+use gpui_component::{h_resizable, resizable_panel, ResizableState, Theme, ThemeMode};
 
 use crate::doc::Document;
 use crate::editor_highlight;
@@ -56,6 +56,7 @@ use crate::rendered;
 use crate::scroll_sync;
 use crate::surfaces;
 use crate::theme::VariantKind;
+use crate::theme_state::ThemeState;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -373,6 +374,31 @@ impl SlateApp {
         // (the close dialog was dismissed, or the target has no
         // heading) must not fire on the next document.
         self.pending_fragment = None;
+        cx.notify();
+    }
+
+    /// Issue #82 (decision #16; design §6.1/§6.4): the single Light|Dark
+    /// control. The switch runs the documented contract — `Theme::change`
+    /// reloads the registered config and refreshes every window (the
+    /// cached `PreviewView` included), then `apply_active_editor_theme`
+    /// re-applies the #81 editor/syntax overrides the change just
+    /// reloaded over. A click on the active cell is a no-op. The variant
+    /// persists best-effort (§6.3): a failed save never blocks the
+    /// switch, and an unresolvable config dir keeps the state in memory
+    /// only — the global theme mode *is* that in-memory state.
+    pub(crate) fn set_variant(&mut self, variant: VariantKind, cx: &mut Context<Self>) {
+        if editor_theme::active_variant(cx) == variant {
+            return;
+        }
+        let mode = match variant {
+            VariantKind::Light => ThemeMode::Light,
+            VariantKind::Dark => ThemeMode::Dark,
+        };
+        Theme::change(mode, None, cx);
+        editor_theme::apply_active_editor_theme(cx);
+        if let Some(dir) = recent::config_dir() {
+            let _ = ThemeState::active(variant).save(&dir);
+        }
         cx.notify();
     }
 
@@ -706,7 +732,7 @@ impl Render for SlateApp {
             self.editor_variant = Some(variant);
             self.editor_gutter = editor_theme::gutter_style(variant);
         }
-        let mode_bar = self.mode_bar();
+        let mode_bar = self.mode_bar(variant);
         // The rendered preview (issue #2) is built once per frame for the
         // modes that show it; other modes pass `None` and stay
         // allocation-free. Issue #71: Split Edit embeds the preview as
