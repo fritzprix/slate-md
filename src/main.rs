@@ -18,6 +18,7 @@ mod app;
 mod close_flow;
 mod doc;
 mod editor_highlight;
+mod editor_theme;
 mod link_routing;
 mod markdown;
 mod markdown_render;
@@ -53,6 +54,13 @@ fn main() {
         // toggle lives outside the mode bar (menu/keybinding) and is out
         // of scope for the shell issue.
         Theme::change(ThemeMode::Light, None, cx);
+        // Issue #81: overlay the resolved editor + syntax colors of the
+        // active variant on the registered config `Theme::change` just
+        // loaded. Every later `Theme::change` reloads that config *over*
+        // the overrides, so it must be followed by
+        // `editor_theme::apply_active_editor_theme` again — #82 drives the
+        // mode-bar segments through this contract.
+        editor_theme::apply_active_editor_theme(cx);
 
         cx.bind_keys([
             // File operations (Ctrl/Cmd).

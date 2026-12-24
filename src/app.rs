@@ -41,11 +41,12 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, InputState};
 use gpui_component::{h_resizable, resizable_panel, ResizableState};
 
 use crate::doc::Document;
 use crate::editor_highlight;
+use crate::editor_theme;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
@@ -54,6 +55,7 @@ use crate::recent;
 use crate::rendered;
 use crate::scroll_sync;
 use crate::surfaces;
+use crate::theme::VariantKind;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -102,6 +104,16 @@ pub struct SlateApp {
     resize_state: Entity<ResizableState>,
     /// The shared editing engine behind every editor surface.
     editor_state: Entity<EditorState>,
+    /// Issue #81: the per-editor gutter override (line-number colors) for
+    /// the active theme variant, refreshed in [`Self::render`] when the
+    /// variant changes. `Editor::gutter_style` is per-render — "omitting
+    /// this on a later render restores the inherited defaults" (gpui-component
+    /// `src/input/editor.rs:60-66`) — so the value cannot live on the
+    /// editor state.
+    editor_gutter: GutterStyle,
+    /// Issue #81: the variant [`Self::editor_gutter`] was built for;
+    /// `None` until the first render.
+    editor_variant: Option<VariantKind>,
     /// Issue #71: the Split Edit preview lives in its own cached child
     /// view — keystroke notifies on this view no longer rebuild its
     /// element tree; only the preview view's own notifies do. It owns
@@ -256,6 +268,8 @@ impl SlateApp {
             focus_handle,
             resize_state,
             editor_state,
+            editor_gutter: GutterStyle::default(),
+            editor_variant: None,
             preview_view,
             seen_preview_y: 0.0,
             block_editor,
@@ -590,7 +604,11 @@ impl SlateApp {
                         // Issue #49: the multi-line `Input` defaults to
                         // `h_auto` with a 2-row minimum; a relative height
                         // lets the editor fill the pane.
-                        .child(Editor::new(&self.editor_state).h(relative(1.))),
+                        .child(
+                            Editor::new(&self.editor_state)
+                                .gutter_style(self.editor_gutter.clone())
+                                .h(relative(1.)),
+                        ),
                 )
                 .child(preview.expect("preview built for SplitEdit"))
                 .into_any_element(),
@@ -605,7 +623,11 @@ impl SlateApp {
                         .flex_1()
                         .h_full()
                         // Issue #49: same fix as `#editor-half` above.
-                        .child(Editor::new(&self.editor_state).h(relative(1.))),
+                        .child(
+                            Editor::new(&self.editor_state)
+                                .gutter_style(self.editor_gutter.clone())
+                                .h(relative(1.)),
+                        ),
                 )
                 .into_any_element(),
             ViewMode::FullRendered => div()
@@ -674,6 +696,16 @@ impl Render for SlateApp {
         self.theme_colors = ThemeColors::active(cx);
         let c = self.theme_colors;
         let dirty = self.is_dirty(cx);
+        // Issue #81: keep the gutter line-number colors on the active
+        // variant. The global editor/syntax overrides ride
+        // `editor_theme::apply_active_editor_theme` (startup + after every
+        // `Theme::change`); only these per-editor colors are cached here,
+        // and only until the variant changes.
+        let variant = editor_theme::active_variant(cx);
+        if self.editor_variant != Some(variant) {
+            self.editor_variant = Some(variant);
+            self.editor_gutter = editor_theme::gutter_style(variant);
+        }
         let mode_bar = self.mode_bar();
         // The rendered preview (issue #2) is built once per frame for the
         // modes that show it; other modes pass `None` and stay
