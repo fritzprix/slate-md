@@ -204,11 +204,15 @@ impl SlateApp {
 
     // ----- inline block editing (issue #10) --------------------------------
 
-    /// Centered segmented mode-switcher bar (decision #1, option C;
-    /// `shell-mode-switcher-option-c.html`): 46px `#fafafa` bar with a
-    /// hairline bottom border; one button per mode, each carrying its
-    /// keycap; the active mode filled with the accent.
-    pub(crate) fn mode_bar(&self) -> AnyElement {
+    /// Segmented mode-switcher bar (decision #1, option C;
+    /// `shell-mode-switcher-option-c.html`): 46px bar with a hairline
+    /// bottom border; one button per mode, each carrying its keycap; the
+    /// active mode filled with the accent. Issue #82 (decision #16,
+    /// design §6.1): a balanced three-slot layout keeps the ViewMode
+    /// group centered while the Light|Dark variant segment sits on the
+    /// right; `variant` is the active theme variant — the same single
+    /// source (issue #31) the gutter refresh reads.
+    pub(crate) fn mode_bar(&self, variant: crate::theme::VariantKind) -> AnyElement {
         let c = self.theme_colors;
         let buttons: Vec<AnyElement> =
             ViewMode::ALL.iter().map(|mode| self.mode_button(*mode)).collect();
@@ -218,11 +222,15 @@ impl SlateApp {
             .flex()
             .flex_row()
             .items_center()
-            .justify_center()
+            .justify_between()
             .px_3()
             .bg(rgb(c.panel_bg))
             .border_b_1()
             .border_color(rgb(c.hairline))
+            // Issue #82 (design §6.1): the equal `flex_1` side slots keep
+            // the ViewMode group centered regardless of the segment's
+            // width.
+            .child(div().id("mode-bar-left").flex_1())
             .child(
                 div()
                     .id("mode-segment-group")
@@ -232,6 +240,64 @@ impl SlateApp {
                     .gap_2()
                     .children(buttons),
             )
+            .child(
+                div()
+                    .id("mode-bar-right")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .flex_1()
+                    .child(self.variant_segment(variant)),
+            )
+            .into_any_element()
+    }
+
+    /// The Light|Dark variant segment (issue #82; decision #16, design
+    /// §6.1): two joined cells inside one bordered pill — a variant
+    /// control, visually distinct from the separated, keycap-carrying
+    /// ViewMode buttons. The active cell takes the accent fill; the
+    /// segment never disables itself (§6.2: a theme without `[dark]`
+    /// renders the built-in dark values, decision #12).
+    pub(crate) fn variant_segment(&self, active: crate::theme::VariantKind) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        let cell = |kind: crate::theme::VariantKind| {
+            // One entity handle per cell: the `on_click` closure below is
+            // `move`, so the cell closure clones rather than consumes its
+            // capture (it stays callable for both cells).
+            let entity = entity.clone();
+            let on = kind == active;
+            div()
+                .id(format!("variant-cell-{}", kind.as_str()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_2()
+                .py(px(2.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(if on { 0xffffff } else { c.ink }))
+                .bg(rgb(if on { c.accent } else { c.surface }))
+                .when(!on, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
+                .child(match kind {
+                    crate::theme::VariantKind::Light => "Light",
+                    crate::theme::VariantKind::Dark => "Dark",
+                })
+                .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.set_variant(kind, cx)))
+        };
+        div()
+            .id("variant-segment")
+            .flex()
+            .flex_row()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.surface))
+            .overflow_hidden()
+            .child(cell(crate::theme::VariantKind::Light))
+            .child(cell(crate::theme::VariantKind::Dark))
             .into_any_element()
     }
 

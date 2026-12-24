@@ -234,7 +234,10 @@ pub struct Editor {
 pub struct Syntax(pub BTreeMap<String, String>);
 
 /// Which built-in variant a resolution targets (§3.3: `v ∈ {light, dark}`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The serde names mirror [`VariantKind::as_str`] — the issue #82
+/// `theme-state.toml` round-trips the variant through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum VariantKind {
     Light,
     Dark,
