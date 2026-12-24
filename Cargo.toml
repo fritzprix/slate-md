@@ -121,6 +121,17 @@ toml = "0.8"
 # resolution.
 serde_json = "1"
 
+# Issue #89: headless UI test harness. The `test-support` feature exposes
+# gpui's `TestAppContext` / `TestWindow` (NoopTextSystem, deterministic
+# scheduler clock, no OS window server) so structural tests run headless
+# on CI without a display server. The enabled features are pure Rust
+# (`wayland` is empty, `x11` is `scap?`-gated, `proptest` and friends
+# need no C toolchain), keeping the toolchain-free build intact. The
+# normal `gpui` dependency above is unchanged; dev-dependencies only
+# affect test builds.
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+
 [build-dependencies]
 winresource = "0.1"
 

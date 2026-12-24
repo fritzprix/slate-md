@@ -116,7 +116,11 @@ impl PreviewView {
     /// pending — assigning the new task drops (and thereby cancels)
     /// the previous one.
     pub(crate) fn stamp_edit(&mut self, cx: &mut Context<Self>) {
-        self.last_edit_at = Some(Instant::now());
+        // Issue #89: the executor clock is the scheduler clock — the
+        // real monotonic clock in production, the deterministic test
+        // clock under `#[gpui::test]` — so the debounce window follows
+        // `advance_clock` in headless tests with no production change.
+        self.last_edit_at = Some(cx.background_executor().now());
         self.debounce_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
             cx.update(|cx| {
@@ -169,9 +173,17 @@ impl PreviewView {
             }
             Some((cached_text, blocks))
                 if !self.parse_now
-                    && self
-                        .last_edit_at
-                        .is_some_and(|at| at.elapsed() < PREVIEW_DEBOUNCE) =>
+                    && self.last_edit_at.is_some_and(|at| {
+                        // Issue #89: measure against the executor
+                        // (scheduler) clock instead of `elapsed()` so
+                        // headless tests can advance the debounce
+                        // window; production keeps the same monotonic
+                        // time base.
+                        cx.background_executor()
+                            .now()
+                            .saturating_duration_since(at)
+                            < PREVIEW_DEBOUNCE
+                    }) =>
             {
                 // Issue #58: edits are flowing — show the stale tree
                 // rather than re-parse; the debounced wake re-renders.
