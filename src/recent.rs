@@ -96,12 +96,35 @@ impl RecentFolders {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Issue #89: headless UI tests redirect `config_dir` to a fresh
+    /// temp dir so `theme-state.toml` / recent-folder writes never
+    /// touch the real user config. `None` = the production path.
+    static CONFIG_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Issue #89: test-only redirect for [`config_dir`]; `None` restores
+/// the platform default.
+#[cfg(test)]
+pub(crate) fn set_config_dir_override(dir: Option<PathBuf>) {
+    CONFIG_DIR_OVERRIDE.with(|cell| *cell.borrow_mut() = dir);
+}
+
 /// The platform config directory for slate-md: `$XDG_CONFIG_HOME` (or
 /// `~/.config`) on Linux, `~/Library/Application Support` on macOS,
 /// `%APPDATA%` on Windows — each with a `slate-md` subfolder (issue
 /// #63). `None` when the platform base cannot be resolved; callers then
-/// keep an in-memory-only list.
+/// keep an in-memory-only list. Under `cfg(test)`, the override set by
+/// [`set_config_dir_override`] (issue #89) wins.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = CONFIG_DIR_OVERRIDE.with(|cell| cell.borrow().clone()) {
+            return Some(dir);
+        }
+    }
     config_base().map(|base| base.join("slate-md"))
 }
 

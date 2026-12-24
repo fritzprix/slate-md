@@ -76,6 +76,8 @@ mod panes;
 mod preview_view;
 mod zoom_viewer;
 #[cfg(test)]
+mod headless_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use chrome::*;
