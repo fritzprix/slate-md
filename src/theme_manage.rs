@@ -31,12 +31,13 @@
 //! no GPUI dependency; every function takes an explicit themes dir, so it
 //! is unit-testable.
 //!
-//! Data-only API for the first unit of issue #83: the UI flows (theme
-//! picker actions, pre-apply preview, watch/rescan wiring) land in later
-//! #83 units, so most items have no call site in the binary build yet —
-//! the unit tests below are the current consumers, following the
-//! `theme.rs` / `view_mode.rs` / `doc.rs` pattern.
-#![allow(dead_code)]
+//! Issue #91 wired this module into the binary: the theme picker
+//! (`src/app/theme_menu.rs`) calls [`rescan`], [`import`],
+//! [`duplicate_builtin`], [`export`], and [`delete`] through `SlateApp`
+//! handlers, and startup ([`restore_selected_theme`] from `main.rs` and
+//! the headless `seed`) resolves the persisted theme id here — so every
+//! public item has a production call site and the former
+//! `#![allow(dead_code)]` is gone.
 
 use std::{
     fs,
@@ -249,6 +250,28 @@ pub fn delete(dir: &Path, id: &str) -> Result<(), ManageError> {
     }
     fs::remove_file(&path).map_err(ManageError::Io)?;
     Ok(())
+}
+
+/// Issue #91 (startup restore): resolve a persisted `theme_id` to the
+/// user theme it names inside `dir`. `None` covers every case where the
+/// caller keeps the built-in: a built-in id (`builtin-light` /
+/// `builtin-dark` — including a first duplicate that reused such an id,
+/// per the issue's rule order), a missing file, or an invalid file.
+/// Resolution goes through [`rescan`], so an untrusted id never
+/// constructs a path and can never escape the themes dir.
+pub fn restore_selected_theme_in(dir: &Path, id: &str) -> Option<Theme> {
+    if id == builtin_for(VariantKind::Light).id || id == builtin_for(VariantKind::Dark).id {
+        return None;
+    }
+    rescan(dir).themes.into_iter().find(|theme| theme.id == id)
+}
+
+/// Issue #91: [`restore_selected_theme_in`] against [`themes_dir`];
+/// `None` when the dir cannot be resolved (the caller keeps the
+/// built-in). Startup (`main.rs` + the headless `seed`) calls this after
+/// restoring the variant and never rewrites the state file here.
+pub fn restore_selected_theme(id: &str) -> Option<Theme> {
+    restore_selected_theme_in(&themes_dir()?, id)
 }
 
 /// Create `dir` when needed and write one theme file (same shape as
@@ -495,5 +518,26 @@ mod tests {
         if let Some(dir) = themes_dir() {
             assert!(dir.ends_with("themes"));
         }
+    }
+
+    #[test]
+    fn restore_selected_theme_resolves_the_stored_id() {
+        // Issue #91 startup rules: a valid file resolves; a built-in id,
+        // a missing file, an invalid file, or a missing dir all keep the
+        // built-in (`None`).
+        let root = tmp_dir("restore");
+        let dir = root.join("themes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(theme_file_path(&dir, "nord"), theme_toml("nord")).unwrap();
+        assert_eq!(
+            restore_selected_theme_in(&dir, "nord").map(|t| t.id),
+            Some("nord".to_string())
+        );
+        assert!(restore_selected_theme_in(&dir, "builtin-light").is_none());
+        assert!(restore_selected_theme_in(&dir, "builtin-dark").is_none());
+        assert!(restore_selected_theme_in(&dir, "ghost").is_none());
+        fs::write(dir.join("broken.slate-theme.toml"), "not toml [[[").unwrap();
+        assert!(restore_selected_theme_in(&dir, "broken").is_none());
+        assert!(restore_selected_theme_in(&dir.join("nope"), "nord").is_none());
     }
 }

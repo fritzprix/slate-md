@@ -27,7 +27,8 @@ use gpui_component::{Theme, ThemeMode};
 
 use crate::editor_theme;
 use crate::recent;
-use crate::theme::VariantKind;
+use crate::theme::{self, VariantKind};
+use crate::theme_manage;
 use crate::theme_state::{THEME_STATE_FILE, ThemeState};
 use crate::view_mode::ViewMode;
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -59,6 +60,9 @@ impl ConfigIsolation {
         let dir = root.join("slate-md");
         fs::create_dir_all(&dir).expect("create temp config dir");
         recent::set_config_dir_override(Some(dir));
+        // Issue #91: the user-theme slot is thread-local like the config
+        // override — start every test on the built-in theme.
+        theme::set_active_user_theme(None);
         ConfigIsolation { root }
     }
 }
@@ -66,26 +70,44 @@ impl ConfigIsolation {
 impl Drop for ConfigIsolation {
     fn drop(&mut self) {
         recent::set_config_dir_override(None);
+        theme::set_active_user_theme(None);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
 /// Runs `main`'s pre-window setup against the test context (mirrors
-/// `src/main.rs:53-96`): component init, restore-or-Light variant,
-/// editor-theme overlay, and the app's key bindings. The caller opens
-/// the window itself so the `VisualTestContext` borrow stays local.
+/// `src/main.rs:53-100`): component init, restore-or-Light variant,
+/// the issue #91 theme-restore step, editor-theme overlay, and the
+/// app's key bindings. The caller opens the window itself so the
+/// `VisualTestContext` borrow stays local.
 fn seed(cx: &TestAppContext) -> ConfigIsolation {
     let isolation = ConfigIsolation::install();
+    seed_in(cx);
+    isolation
+}
+
+/// The setup without the isolation install — tests that must write
+/// `theme-state.toml` / user-theme fixtures *before* the restore step
+/// (issue #91 test 7) install [`ConfigIsolation`] themselves, write the
+/// fixtures, then call this.
+fn seed_in(cx: &TestAppContext) {
     cx.update(|app| gpui_component::init(app));
     let restored = recent::config_dir().and_then(|dir| ThemeState::load(&dir));
-    let mode = match restored.map(|state| state.variant) {
+    let mode = match restored.as_ref().map(|state| state.variant) {
         Some(VariantKind::Dark) => ThemeMode::Dark,
         _ => ThemeMode::Light,
     };
-    cx.update(|app| {
-        Theme::change(mode, None, app);
-        editor_theme::apply_active_editor_theme(app);
-    });
+    cx.update(|app| Theme::change(mode, None, app));
+    // Issue #91: mirror main.rs — restore the selected user theme into
+    // the slot before the editor-theme overlay, so tests see the same
+    // active-theme state a real boot produces.
+    if let Some(user_theme) = restored
+        .as_ref()
+        .and_then(|state| theme_manage::restore_selected_theme(&state.theme_id))
+    {
+        theme::set_active_user_theme(Some(user_theme));
+    }
+    cx.update(|app| editor_theme::apply_active_editor_theme(app));
     cx.update(|app| {
         app.bind_keys([
             KeyBinding::new("ctrl-o", OpenFolder, None),
@@ -105,7 +127,6 @@ fn seed(cx: &TestAppContext) -> ConfigIsolation {
             KeyBinding::new("escape", CancelMenu, None),
         ]);
     });
-    isolation
 }
 
 /// Writes a temp `.md` fixture; [`cleanup_temp_md`] removes it with
@@ -343,4 +364,355 @@ fn theme_switch_persists_only_to_temp_config_dir(cx: &mut TestAppContext) {
         dir.file_name().and_then(|name| name.to_str()),
         Some("slate-md")
     );
+}
+// ── Issue #91: theme picker fixtures and helpers ─────────────────────
+
+/// The themes subdir of the test config dir (created on demand).
+fn themes_dir() -> PathBuf {
+    recent::config_dir()
+        .expect("config dir under test override")
+        .join("themes")
+}
+
+/// The TOML fixture text of a minimal valid user theme: one `[light]`
+/// chrome accent override (issue #91 validation needs at least one of
+/// `[light]`/`[dark]` and `#rrggbb` colors).
+fn theme_fixture(id: &str, name: &str, accent: &str) -> String {
+    format!(
+        "schema = 1\nid = \"{id}\"\nname = \"{name}\"\n\n[light]\n\n[light.chrome]\naccent = \"{accent}\"\n"
+    )
+}
+
+/// Writes a user theme fixture into the test config dir's `themes`
+/// subdir (creating it) and returns its path.
+fn write_user_theme(id: &str, name: &str, accent: &str) -> PathBuf {
+    let dir = themes_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}{}", theme_manage::THEME_FILE_SUFFIX));
+    fs::write(&path, theme_fixture(id, name, accent)).unwrap();
+    path
+}
+
+/// Writes a theme fixture *outside* the config dir — an import source;
+/// [`cleanup_temp_md`] removes it with its directory.
+fn write_theme_source(id: &str, name: &str, accent: &str) -> PathBuf {
+    let dir = unique_temp_dir("slate-md-headless-theme-src");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}{}", theme_manage::THEME_FILE_SUFFIX));
+    fs::write(&path, theme_fixture(id, name, accent)).unwrap();
+    path
+}
+
+/// Writes an unparseable file outside the config dir — the import
+/// failure fixture (issue #91 item 9: errors render, nothing changes).
+fn write_broken_theme_source() -> PathBuf {
+    let dir = unique_temp_dir("slate-md-headless-theme-bad");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("broken{}", theme_manage::THEME_FILE_SUFFIX));
+    fs::write(&path, "not toml [[[\n").unwrap();
+    path
+}
+
+/// Opens the picker overlay state (rescans into fresh menu state).
+fn open_theme_menu(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.open_theme_menu(shell_cx)));
+}
+
+/// The picker's scanned user theme ids (empty when the menu is closed).
+fn menu_theme_ids(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_menu
+            .as_ref()
+            .map(|menu| menu.themes.iter().map(|theme| theme.id.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// The picker's last operation message.
+fn menu_message(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_menu
+            .as_ref()
+            .and_then(|menu| menu.message.clone())
+    })
+}
+
+/// The picker's invalid-file count (issue #91 item 9 error list).
+fn menu_invalid_count(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_menu
+            .as_ref()
+            .map(|menu| menu.invalid.len())
+            .unwrap_or(0)
+    })
+}
+
+/// Runs the real selection handler (`None` = the built-in).
+fn select_theme(app: &Entity<SlateApp>, id: Option<&str>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        let id = id.map(str::to_string);
+        app.update(app_cx, |shell, shell_cx| shell.select_theme(id, shell_cx))
+    });
+}
+
+/// Issue #91 test 1: the picker lists the scanned user themes sorted by
+/// file name; invalid files land in the error list, not the theme list.
+/// No user theme is selected, so the "Built-in" row is the active one
+/// (`active_user_theme()` is `None`).
+#[gpui::test]
+fn theme_picker_lists_user_themes(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    write_user_theme("zebra", "Zebra", "#111111");
+    fs::write(
+        themes_dir().join(format!("broken{}", theme_manage::THEME_FILE_SUFFIX)),
+        "not toml [[[\n",
+    )
+    .unwrap();
+
+    open_theme_menu(&app, cx);
+    assert_eq!(
+        menu_theme_ids(&app, cx),
+        vec!["nord".to_string(), "zebra".to_string()]
+    );
+    assert_eq!(menu_invalid_count(&app, cx), 1);
+    cx.update(|_, _| assert!(theme::active_user_theme().is_none()));
+}
+
+/// Issue #91 test 2: `select_theme` swaps the active theme — the colors
+/// follow the user theme's accent, the active id follows the slot, and
+/// `theme-state.toml` records the id + variant.
+#[gpui::test]
+fn select_theme_updates_colors_id_and_state(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    let builtin = cx.update(|_, app_cx| ThemeColors::active(app_cx));
+
+    select_theme(&app, Some("nord"), cx);
+
+    cx.update(|_, app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        let after = ThemeColors::active(app_cx);
+        assert_ne!(after, builtin);
+        assert_eq!(after.accent, 0xff0000);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord");
+    assert_eq!(state.variant, VariantKind::Light);
+}
+
+/// Issue #91 test 3: a valid import lands in the themes dir and the
+/// list; an invalid source shows its errors, writes nothing, and the
+/// list stays unchanged (item 9: errors render, nothing changes).
+#[gpui::test]
+fn import_theme_valid_adds_invalid_errors(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    open_theme_menu(&app, cx);
+
+    let source = write_theme_source("nord", "Nord", "#2e3440");
+    cx.update(|_, app_cx| {
+        let source = source.clone();
+        app.update(app_cx, |shell, shell_cx| {
+            shell.import_theme(source, shell_cx)
+        })
+    });
+    assert_eq!(menu_theme_ids(&app, cx), vec!["nord".to_string()]);
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Imported nord"), "message: {message}");
+    assert!(
+        themes_dir()
+            .join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX))
+            .is_file()
+    );
+
+    let broken = write_broken_theme_source();
+    let before = fs::read_dir(themes_dir()).unwrap().count();
+    cx.update(|_, app_cx| {
+        let broken = broken.clone();
+        app.update(app_cx, |shell, shell_cx| {
+            shell.import_theme(broken, shell_cx)
+        })
+    });
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("invalid theme"), "message: {message}");
+    assert_eq!(fs::read_dir(themes_dir()).unwrap().count(), before);
+    assert_eq!(menu_theme_ids(&app, cx), vec!["nord".to_string()]);
+    cleanup_temp_md(&source);
+    cleanup_temp_md(&broken);
+}
+
+/// Issue #91 test 4: duplicating a built-in writes the editable user
+/// copy (first duplicate keeps the `builtin-light` id) and the list
+/// picks it up.
+#[gpui::test]
+fn duplicate_builtin_adds_user_copy(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    open_theme_menu(&app, cx);
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.duplicate_builtin_theme(VariantKind::Light, shell_cx)
+        })
+    });
+    assert_eq!(menu_theme_ids(&app, cx), vec!["builtin-light".to_string()]);
+    assert!(
+        themes_dir()
+            .join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX))
+            .is_file()
+    );
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Duplicated"), "message: {message}");
+}
+
+/// Issue #91 test 5: export copies the theme file verbatim to the
+/// destination the save dialog would have produced.
+#[gpui::test]
+fn export_theme_writes_destination_file(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    open_theme_menu(&app, cx);
+    write_user_theme("nord", "Nord", "#2e3440");
+
+    let dest_dir = unique_temp_dir("slate-md-headless-export");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("nord-backup.toml");
+    cx.update(|_, app_cx| {
+        let dest = dest.clone();
+        app.update(app_cx, |shell, shell_cx| {
+            shell.export_theme("nord".to_string(), dest, shell_cx)
+        })
+    });
+    assert!(dest.is_file(), "export must write the destination file");
+    let source =
+        fs::read_to_string(themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX)))
+            .unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), source);
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Exported nord"), "message: {message}");
+    cleanup_temp_md(&dest);
+}
+
+/// Issue #91 test 6: deleting the active user theme falls back to the
+/// built-in through the same steps as selection — slot cleared, colors
+/// restored, the list and message updated, and the state file records
+/// the built-in id.
+#[gpui::test]
+fn delete_active_theme_falls_back_to_builtin(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    open_theme_menu(&app, cx);
+    write_user_theme("nord", "Nord", "#ff0000");
+    let builtin = cx.update(|_, app_cx| ThemeColors::active(app_cx));
+    select_theme(&app, Some("nord"), cx);
+    cx.update(|_, _| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+    });
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.delete_theme("nord".to_string(), shell_cx)
+        })
+    });
+    cx.update(|_, app_cx| {
+        assert!(theme::active_user_theme().is_none());
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "builtin-light");
+        assert_eq!(ThemeColors::active(app_cx), builtin);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "builtin-light");
+    assert!(menu_theme_ids(&app, cx).is_empty());
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Deleted nord"), "message: {message}");
+    assert!(
+        !themes_dir()
+            .join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX))
+            .exists()
+    );
+}
+
+/// Issue #91 test 7a: startup with a `theme-state.toml` naming a valid
+/// user theme applies it — slot, id, and colors follow; startup never
+/// rewrites the state file. No window needed: the restore is pre-window
+/// setup, exactly as `main.rs` runs it.
+#[gpui::test]
+fn startup_applies_stored_user_theme(cx: &mut TestAppContext) {
+    let isolation = ConfigIsolation::install();
+    write_user_theme("nord", "Nord", "#ff0000");
+    let dir = recent::config_dir().expect("config dir under test override");
+    ThemeState::new("nord".to_string(), VariantKind::Light)
+        .save(&dir)
+        .unwrap();
+
+    seed_in(cx);
+
+    cx.update(|app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(
+            theme::active_user_theme().map(|t| t.id).as_deref(),
+            Some("nord")
+        );
+        assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
+    });
+    let state = ThemeState::load(&dir).unwrap();
+    assert_eq!(state.theme_id, "nord");
+    drop(isolation);
+}
+
+/// Issue #91 test 7b: startup with a state file naming a missing user
+/// theme applies the built-in and leaves the state file untouched.
+#[gpui::test]
+fn startup_with_missing_user_theme_applies_builtin(cx: &mut TestAppContext) {
+    let isolation = ConfigIsolation::install();
+    let dir = recent::config_dir().expect("config dir under test override");
+    ThemeState::new("ghost".to_string(), VariantKind::Light)
+        .save(&dir)
+        .unwrap();
+
+    seed_in(cx);
+
+    cx.update(|app_cx| {
+        assert!(theme::active_user_theme().is_none());
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "builtin-light");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0x2563eb);
+    });
+    let state = ThemeState::load(&dir).unwrap();
+    assert_eq!(state.theme_id, "ghost", "startup must not rewrite state");
+    drop(isolation);
+}
+
+/// Issue #91 test 8: switching the variant keeps the selected user
+/// theme — the slot survives, the new variant's colors resolve from it,
+/// and the state file records the new variant with the same id.
+#[gpui::test]
+fn set_variant_keeps_selected_user_theme(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    select_theme(&app, Some("nord"), cx);
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.set_variant(VariantKind::Dark, shell_cx)
+        })
+    });
+    cx.update(|_, _| {
+        assert_eq!(
+            theme::active_user_theme().map(|t| t.id).as_deref(),
+            Some("nord")
+        );
+        assert_eq!(theme::active_theme_id(VariantKind::Dark), "nord");
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord");
+    assert_eq!(state.variant, VariantKind::Dark);
 }
