@@ -276,9 +276,12 @@ impl SlateApp {
     }
 
     /// Issue #91 item 8 — delete a user theme. When the deleted theme is
-    /// the active one, the built-in is selected through the same steps
-    /// as `select_theme` (`None`), so `theme-state.toml` gets the
-    /// built-in id and the windows repaint.
+    /// the **committed** one, the built-in is selected through the same
+    /// steps as `select_theme` (`None`), so `theme-state.toml` gets the
+    /// built-in id and the windows repaint. Review (G2): a hover preview
+    /// never triggers that fallback — deleting a theme that was only
+    /// previewed drops the preview and shows the committed theme again,
+    /// without a state write.
     pub(crate) fn delete_theme(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             self.set_theme_menu_message("theme directory unavailable".to_string(), cx);
@@ -286,18 +289,35 @@ impl SlateApp {
         };
         match theme_manage::delete(&dir, &id) {
             Ok(()) => {
-                let variant = editor_theme::active_variant(cx);
-                let was_active = crate::theme::active_theme_id(variant) == id;
-                if was_active {
+                // Review (G2): "active" means the committed theme — the
+                // live slot may hold a hover preview of this id or of
+                // another one, and a preview must never decide the
+                // commit-side fallback.
+                let was_committed = match self.theme_menu.as_ref() {
+                    Some(menu) => menu.committed_id == id,
+                    None => crate::theme::active_theme_id(editor_theme::active_variant(cx)) == id,
+                };
+                let was_previewed = match self.theme_menu.as_ref() {
+                    Some(menu) => {
+                        menu.previewing && menu.preview_id.as_deref() == Some(id.as_str())
+                    }
+                    None => false,
+                };
+                if was_committed {
                     crate::theme::set_active_user_theme(None);
                 }
                 self.rescan_themes(cx);
                 self.set_theme_menu_message(format!("Deleted {id}"), cx);
-                if was_active {
+                if was_committed {
                     self.refresh_theme(cx);
                     // Issue #92: the fallback commit moves the picker's
                     // committed id to the built-in.
                     self.sync_committed_after_commit(cx);
+                } else if was_previewed {
+                    // The deleted theme was only hovered, never
+                    // committed: drop the preview and show the
+                    // committed theme again — no state write.
+                    self.restore_committed_theme(cx);
                 }
             }
             Err(err) => self.set_theme_menu_message(err.to_string(), cx),
@@ -406,15 +426,21 @@ impl SlateApp {
             .text_color(rgb(c.ink));
 
         // Issue #92: the theme rows live in one list container whose
-        // mouse-exit restores the committed theme (item 3) — entering a
+        // hover end restores the committed theme (item 3) — entering a
         // row previews that theme in turn (item 2), and leaving the
         // list (to the management actions, the message area, or outside
         // the panel) shows the committed theme again without a state
-        // write.
+        // write. Review (G1): gpui's `MouseExitEvent` is platform-
+        // generated only when the mouse leaves the whole window
+        // (`gpui-0.3.0 src/interactive.rs:685`), so the list keys off
+        // the hover end callback, which fires when leaving the
+        // element's own bounds.
         let list_entity = self.entity.clone();
         let list = div().id("theme-menu-list").flex().flex_col();
-        let mut list = list.on_mouse_exit(move |_, _, cx| {
-            list_entity.update(cx, |this, cx| this.restore_committed_theme(cx))
+        let mut list = list.on_hover(move |hovered, _, cx| {
+            if !*hovered {
+                list_entity.update(cx, |this, cx| this.restore_committed_theme(cx));
+            }
         });
 
         // The built-in row — active whenever no user theme is shown;

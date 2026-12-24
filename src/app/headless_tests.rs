@@ -860,3 +860,43 @@ fn click_commit_writes_state_and_committed_follows(cx: &mut TestAppContext) {
     let state = ThemeState::load(&dir).expect("saved");
     assert_eq!(state.theme_id, "zebra", "close must not rewrite state");
 }
+
+/// Review (G2) regression: deleting a theme that was only hover-previewed
+/// (never committed) keeps the committed theme — the slot, id, and colors
+/// stay on the commit, `theme-state.toml` is untouched, and the picker's
+/// committed id does not move.
+#[gpui::test]
+fn delete_previewed_theme_keeps_committed(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    write_user_theme("zebra", "Zebra", "#00ff00");
+    open_theme_menu(&app, cx);
+    select_theme(&app, Some("nord"), cx);
+
+    // Hover zebra (preview only), then delete it from its row.
+    preview_theme(&app, Some("zebra"), cx);
+    cx.update(|_, app_cx| {
+        let id = "zebra".to_string();
+        app.update(app_cx, |shell, shell_cx| shell.delete_theme(id, shell_cx))
+    });
+
+    cx.update(|_, app_cx| {
+        // The committed theme survives: slot, id, and colors unchanged.
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
+        let menu = app.read(app_cx).theme_menu.as_ref().expect("menu open");
+        assert_eq!(menu.committed_id, "nord");
+        assert!(!menu.previewing);
+        let ids: Vec<String> = menu.themes.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids, vec!["nord".to_string()]);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(
+        state.theme_id, "nord",
+        "deleting a previewed theme must not write state"
+    );
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Deleted zebra"), "message: {message}");
+}
