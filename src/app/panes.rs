@@ -262,6 +262,15 @@ impl SlateApp {
             .child(
                 div()
                     .flex_1()
+                    // Issue #95: without `min_w_0` this flex item refuses
+                    // to shrink below its content's max-content width, so
+                    // long headings/paragraphs overflow the column instead
+                    // of wrapping (the inline text's own `min_w_0` cannot
+                    // help while the cell itself stays at max-content).
+                    .min_w_0()
+                    // Issue #95: headless layout tests read the content
+                    // cell's bounds via `debug_bounds`; no-op in production.
+                    .debug_selector(move || format!("rendered-cell-{i}"))
                     .child(markdown_render::render_block(
                         block,
                         palette,
