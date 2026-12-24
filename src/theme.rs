@@ -147,6 +147,9 @@ const WCAG_AA_NORMAL_CONTRAST: f64 = 4.5;
 /// but at least one must be present (validated in [`Theme::validate_errors`];
 /// the issue #79 acceptance criteria require a dark-only theme to be valid).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Option fields are skipped when absent: TOML has no null and toml 0.8
+// errors on None, so serialization must omit them (issue #83 writes
+// theme files back out; deserialization and validation are unaffected).
 #[serde(deny_unknown_fields)]
 pub struct Theme {
     /// Schema version; only [`SCHEMA_VERSION`] is accepted.
@@ -156,8 +159,10 @@ pub struct Theme {
     /// Human-readable name shown in the switcher (#82).
     pub name: String,
     /// Light-variant overrides; absent → built-in light in full (§3.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub light: Option<Variant>,
     /// Dark-variant overrides; absent → built-in dark in full (§3.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dark: Option<Variant>,
 }
 
@@ -165,9 +170,13 @@ pub struct Theme {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variant {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chrome: Option<Chrome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<Editor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub syntax: Option<Syntax>,
 }
 
@@ -176,17 +185,29 @@ pub struct Variant {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preview {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ink_dim: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub code_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub code_ink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_bar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quote_ink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table_head_bg: Option<String>,
 }
 
@@ -195,18 +216,31 @@ pub struct Preview {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chrome {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_keycap_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_keycap_fg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_keycap_border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hairline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub control_border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ink: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hover_wash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keycap_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keycap_fg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<String>,
 }
 
@@ -215,13 +249,21 @@ pub struct Chrome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Editor {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub caret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gutter_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_line_number: Option<String>,
 }
 
