@@ -151,6 +151,9 @@ pub fn begin_render() {
 pub fn measure_column(palette: &Palette, cx: &App) -> Stateful<Div> {
     let mut column = div()
         .id("md-column")
+        // Issue #95: headless layout tests read this column's bounds via
+        // `VisualTestContext::debug_bounds`; a no-op outside test builds.
+        .debug_selector(|| "md-column".to_string())
         .w_full()
         .max_w(px(COL_MAX))
         .flex()

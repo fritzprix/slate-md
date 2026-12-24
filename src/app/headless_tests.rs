@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use gpui_component::{Theme, ThemeMode};
 
 use crate::editor_theme;
 use crate::recent;
+use crate::surfaces::{RenderView, SurfaceKind};
 use crate::theme::{self, VariantKind};
 use crate::theme_manage;
 use crate::theme_state::{THEME_STATE_FILE, ThemeState};
@@ -899,4 +901,331 @@ fn delete_previewed_theme_keeps_committed(cx: &mut TestAppContext) {
     );
     let message = menu_message(&app, cx).unwrap_or_default();
     assert!(message.contains("Deleted zebra"), "message: {message}");
+}
+// ----- issue #95: Full Rendered wrapping + figure-card fitting -------
+//
+// Probe mechanics: the render layer tags three elements with
+// `.debug_selector(...)` (a no-op outside test builds): the measure
+// column (`md-column`), each Full Rendered block content cell
+// (`rendered-cell-{i}`), and the figure card (`figure-card`).
+// `Window::draw` paints the shell's root view and promotes the
+// recorded bounds into `rendered_frame`, which
+// `VisualTestContext::debug_bounds` reads.
+
+/// The figure card's chrome around the image: the 1px border wrapper
+/// (2px total) plus the card's 12px padding (24px total). The probed
+/// `figure-card` bounds are the white card itself, so its height is
+/// the (possibly scaled) image height + 24.
+const CARD_CHROME_PX: f32 = 26.0;
+/// Card padding alone — the probed card's height overhead.
+const CARD_PADDING_PX: f32 = 24.0;
+/// Full Rendered row: the 18px pencil gutter + 4px row gap between
+/// the gutter and the block content cell.
+const ROW_GUTTER_GAP_PX: f32 = 22.0;
+
+/// Forces one full window frame of the shell's root view. Notifying
+/// the shell first guarantees the view tree rebuilds, so a figure
+/// whose PNG just settled appears in this frame. The `PreviewView`
+/// (Split Edit's pane) is a separate entity with its own cached render
+/// output — notify it too, or its frame stays stale at the Pending
+/// placeholder.
+fn draw_frame(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, cx| {
+            cx.notify();
+            shell.preview_view.update(cx, |_, cx| cx.notify());
+        });
+        // `clear` drains the element arena after the frame (gpui's own
+        // draw sites use the same `draw(cx).clear(cx)` pattern).
+        window.draw(app_cx).clear(app_cx);
+    });
+}
+
+/// Pumps frames until the figure's image is decoded and painted.
+/// gpui decodes `img` sources through the image cache on a background
+/// task, so the first frames after a settle show a zero-height image
+/// and a card that is padding-only. Bounded; the caller's assertions
+/// report whatever state the pump ended in.
+fn draw_until_figure_painted(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        draw_frame(app, cx);
+        if let Some(card) = cx.debug_bounds("figure-card") {
+            if f32::from(card.size.height) > CARD_PADDING_PX + 0.5 {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The settle bound for [`settle_math_png`], mirroring the
+/// platform-conditional bound in `surfaces::tests` (PR #75: the first
+/// Windows CI run failed three tests at the previous uniform 30 s
+/// bound). The bound only caps the wait: tests unblock as soon as the
+/// engine settles, so the larger Windows figure costs nothing on fast
+/// machines.
+#[cfg(windows)]
+const SETTLE_LIMIT_ATTEMPTS: u32 = 18_000; // 180 s
+#[cfg(not(windows))]
+const SETTLE_LIMIT_ATTEMPTS: u32 = 3_000; // 30 s
+
+/// Drives the app's offline math engine until `source` resolves to
+/// PNG bytes — the same pump `full_rendered_pane` runs every frame
+/// (`ensure_requests` → `poll` → snapshot). The blocks are parsed
+/// once (static while the file stays open), so each iteration only
+/// pumps the engine instead of cloning the block tree.
+fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &str) -> Arc<[u8]> {
+    let blocks = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell
+                .preview_view
+                .update(shell_cx, |pv, pv_cx| pv.preview_blocks(pv_cx))
+        })
+    });
+    for attempt in 0..SETTLE_LIMIT_ATTEMPTS {
+        let view = cx.update(|_, app_cx| {
+            app.update(app_cx, |shell, shell_cx| {
+                shell.preview_view.update(shell_cx, |pv, _pv_cx| {
+                    pv.surfaces.ensure_requests(&blocks);
+                    pv.surfaces.poll();
+                    pv.surfaces
+                        .snapshot()
+                        .view(SurfaceKind::MathDisplay, source)
+                })
+            })
+        });
+        match view {
+            RenderView::Image(bytes) => return bytes,
+            RenderView::Failed(message) => panic!("math engine rejected {source:?}: {message}"),
+            RenderView::Pending => {}
+        }
+        if attempt % 50 == 49 {
+            cx.run_until_parked();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "display math did not settle within {} s",
+        SETTLE_LIMIT_ATTEMPTS / 100
+    );
+}
+
+/// Intrinsic (width, height) from a PNG's IHDR header — the engine's
+/// figure size the layout must respect.
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() > 24, "PNG too short");
+    assert_eq!(&bytes[1..4], b"PNG", "not a PNG");
+    (
+        u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+    )
+}
+
+/// `Pixels` is opaque outside gpui; `f32::from` is its public accessor.
+fn px_f32(v: gpui::Pixels) -> f32 {
+    f32::from(v)
+}
+
+/// A display-math source whose engine PNG is far wider than the 544px
+/// measure column: 150 `a_i` terms joined by `+` (thousands of px at
+/// the engine's math size), so an unscaled `img` overflows the figure
+/// card unless the card caps it (issue #95). A `\sum` would NOT do:
+/// display-style limits render above/below the sigma, keeping it
+/// compact (the first probe measured 377×71 for four 40-term sums).
+fn wide_math_source() -> String {
+    (1..=150)
+        .map(|i| format!("a_{i}"))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Issue #95: Full Rendered headings and paragraphs wrap inside the
+/// centered column. Before the fix, the block content cell (a `flex_1`
+/// flex item without `min_w_0`) grew to the text's max-content width —
+/// the issue's probe measured a 2093px cell inside a 544px column —
+/// so long lines overflowed instead of wrapping.
+#[gpui::test]
+fn full_rendered_text_wraps_inside_column(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let heading = "# Heading With Several Long Words That Must Wrap Inside The Centered Column";
+    let paragraph = "The quick brown fox jumps over the lazy dog while the preview pane \
+                     measures the available width and lays out every block inside the \
+                     centered column, so that long documents stay readable without \
+                     horizontal scrolling or overflow beyond the measure width; this \
+                     paragraph exists to prove that a long line of ordinary prose wraps \
+                     onto several lines inside the column instead of stretching the \
+                     block content cell to its max-content width and overflowing.";
+    let file = write_temp_md("wrap95.md", &format!("{heading}\n\n{paragraph}\n"));
+
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    let column = cx.debug_bounds("md-column").expect("column bounds");
+    let heading_cell = cx
+        .debug_bounds("rendered-cell-0")
+        .expect("heading cell bounds");
+    let para_cell = cx
+        .debug_bounds("rendered-cell-1")
+        .expect("paragraph cell bounds");
+    let max_cell = px_f32(column.size.width) - ROW_GUTTER_GAP_PX + 1.0;
+    assert!(
+        (px_f32(column.size.width) - 544.0).abs() <= 1.0,
+        "column should be the 544px measure column, got {:?}",
+        column.size
+    );
+    assert!(
+        px_f32(heading_cell.size.width) <= max_cell,
+        "heading cell must stay inside the column beside the gutter, got {:?} (max {max_cell})",
+        heading_cell.size
+    );
+    assert!(
+        px_f32(para_cell.size.width) <= max_cell,
+        "paragraph cell must stay inside the column beside the gutter, got {:?} (max {max_cell})",
+        para_cell.size
+    );
+    assert!(
+        px_f32(para_cell.size.height) > 30.0,
+        "paragraph should wrap onto multiple lines, got {:?}",
+        para_cell.size
+    );
+    cleanup_temp_md(&file);
+}
+
+/// Issue #95 (Full Rendered): a wide display-math figure is scaled
+/// down inside its card — the card height follows the scaled image
+/// height (aspect ratio preserved), not the engine's intrinsic height.
+/// Fails on the unfixed `img` (no `max_w_full`): the card then keeps
+/// the intrinsic image height and the unscaled image overflows it.
+#[gpui::test]
+fn wide_display_math_fits_figure_card_full_rendered(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let source = wide_math_source();
+    let file = write_temp_md("wide95.md", &format!("$${source}$$\n"));
+
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    cx.run_until_parked();
+    let png = settle_math_png(&app, cx, &source);
+    let (iw, ih) = png_size(&png);
+    assert!(
+        iw > 700,
+        "test needs a wide engine PNG to overflow the column, got {iw}x{ih}"
+    );
+    draw_until_figure_painted(&app, cx);
+
+    let column = cx.debug_bounds("md-column").expect("column bounds");
+    let card = cx.debug_bounds("figure-card").expect("figure card bounds");
+    // The card's content width caps the image; the card height must
+    // follow the scaled image (aspect ratio preserved), not the
+    // engine's intrinsic height — the `max_w_full` half of the fix.
+    let content_w = (px_f32(column.size.width) - ROW_GUTTER_GAP_PX - CARD_CHROME_PX).min(iw as f32);
+    let expected_h = content_w * ih as f32 / iw as f32 + CARD_PADDING_PX;
+    assert!(
+        (px_f32(card.size.height) - expected_h).abs() <= 3.0,
+        "card height must follow the scaled image: expected ≈{expected_h:.1}, got {:?}",
+        card.size
+    );
+    assert!(
+        px_f32(card.size.height) < ih as f32 + CARD_PADDING_PX - 1.0,
+        "a wide figure must be scaled down, got card {:?}",
+        card.size
+    );
+    assert!(
+        px_f32(card.size.width) <= 545.0,
+        "figure card must stay within the measure column, got {:?}",
+        card.size
+    );
+    // The cell fits the column beside the pencil gutter — the `min_w_0`
+    // half of the fix.
+    let cell = cx
+        .debug_bounds("rendered-cell-0")
+        .expect("figure cell bounds");
+    let max_cell = px_f32(column.size.width) - ROW_GUTTER_GAP_PX + 1.0;
+    assert!(
+        px_f32(cell.size.width) <= max_cell,
+        "figure cell must stay inside the column, got {:?} (max {max_cell})",
+        cell.size
+    );
+    cleanup_temp_md(&file);
+}
+
+/// Issue #95 (Split Edit): the same wide figure is scaled inside its
+/// card in Split Edit mode, where the card sits directly in the
+/// column (no row gutter).
+#[gpui::test]
+fn wide_display_math_fits_figure_card_split_edit(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let source = wide_math_source();
+    let file = write_temp_md("wide95se.md", &format!("$${source}$$\n"));
+
+    open_file(&app, cx, &file);
+    cx.run_until_parked();
+    let png = settle_math_png(&app, cx, &source);
+    let (iw, ih) = png_size(&png);
+    assert!(
+        iw > 700,
+        "test needs a wide engine PNG to overflow the column, got {iw}x{ih}"
+    );
+    draw_until_figure_painted(&app, cx);
+
+    let column = cx.debug_bounds("md-column").expect("column bounds");
+    let card = cx.debug_bounds("figure-card").expect("figure card bounds");
+    let content_w = (px_f32(column.size.width) - CARD_CHROME_PX).min(iw as f32);
+    let expected_h = content_w * ih as f32 / iw as f32 + CARD_PADDING_PX;
+    assert!(
+        (px_f32(card.size.height) - expected_h).abs() <= 3.0,
+        "card height must follow the scaled image: expected ≈{expected_h:.1}, got {:?}",
+        card.size
+    );
+    assert!(
+        px_f32(card.size.height) < ih as f32 + CARD_PADDING_PX - 1.0,
+        "a wide figure must be scaled down, got card {:?}",
+        card.size
+    );
+    assert!(
+        px_f32(card.size.width) <= 545.0,
+        "figure card must stay within the measure column, got {:?}",
+        card.size
+    );
+    cleanup_temp_md(&file);
+}
+
+/// Issue #95 regression guard: a narrow figure keeps its intrinsic
+/// size — `max_w_full` caps the width but never scales a small image
+/// up (or its card down). Passes before and after the fix by design.
+#[gpui::test]
+fn narrow_display_math_keeps_intrinsic_size(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let source = "a+b";
+    let file = write_temp_md("narrow95.md", &format!("$${source}$$\n"));
+
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    cx.run_until_parked();
+    let png = settle_math_png(&app, cx, source);
+    let (iw, ih) = png_size(&png);
+    assert!(iw < 400, "test needs a narrow engine PNG, got {iw}x{ih}");
+    draw_until_figure_painted(&app, cx);
+
+    let column = cx.debug_bounds("md-column").expect("column bounds");
+    let card = cx.debug_bounds("figure-card").expect("figure card bounds");
+    let content_w = px_f32(column.size.width) - ROW_GUTTER_GAP_PX - CARD_CHROME_PX;
+    assert!(
+        content_w > iw as f32,
+        "test figure must be narrower than the card content ({content_w} vs {iw})"
+    );
+    let expected_h = ih as f32 + CARD_PADDING_PX;
+    assert!(
+        (px_f32(card.size.height) - expected_h).abs() <= 3.0,
+        "narrow figure keeps its intrinsic size: expected ≈{expected_h:.1}, got {:?}",
+        card.size
+    );
+    cleanup_temp_md(&file);
 }

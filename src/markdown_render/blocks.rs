@@ -201,10 +201,25 @@ pub(crate) fn figure_card(bytes: &Arc<[u8]>, ctx: &Ctx, mb: f32) -> AnyElement {
                         .rounded(px(7.0))
                         .p(px(12.0))
                         .max_w(px(COL_MAX))
-                        .child(img(ImageSource::Image(Arc::new(Image::from_bytes(
-                            ImageFormat::Png,
-                            bytes.to_vec(),
-                        )))))
+                        // Issue #95: headless layout tests read the card's
+                        // bounds via `debug_bounds` (tests keep one figure
+                        // per document; last write wins on duplicates).
+                        // No-op outside test builds.
+                        .debug_selector(|| "figure-card".to_string())
+                        .child(
+                            img(ImageSource::Image(Arc::new(Image::from_bytes(
+                                ImageFormat::Png,
+                                bytes.to_vec(),
+                            ))))
+                            // Issue #95: cap the image at the card's
+                            // content width so a wide Mermaid/PlantUML/
+                            // math PNG scales down inside the card
+                            // (aspect ratio preserved) instead of
+                            // overflowing at its intrinsic size. Never
+                            // `w_full`: that would also stretch the
+                            // height and distort narrow figures.
+                            .max_w_full(),
+                        )
                         .into_any_element(),
                 )
                 .into_any_element(),
