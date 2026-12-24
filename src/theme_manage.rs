@@ -1,0 +1,499 @@
+//! Theme management core: copy-import, duplicate-builtin, export, delete,
+//! and rescan of the user theme directory (issue #83, design doc §7,
+//! decisions #11/#17).
+//!
+//! User themes are single-file TOML — `<id>.slate-theme.toml`, no font
+//! assets (decision #11) — stored under [`themes_dir`], a sibling of
+//! `theme-state.toml` in the config dir (issue #63 helper, `src/recent.rs`).
+//! This module implements the §7 management flows that do not need a UI
+//! yet:
+//!
+//! - **Copy import** ([`import`]): read a theme file from anywhere, parse
+//!   and validate it, copy it into the themes dir. ID collisions get a
+//!   numeric suffix (§7: `nord` → `nord-2`). Import is always a *copy* —
+//!   §7 resolves "reference vs import" as copy, so no references or
+//!   symlinks are ever produced.
+//! - **Duplicate built-in** ([`duplicate_builtin`]): write the code-side
+//!   built-in out as an editable user copy (§7: "duplicate built-in →
+//!   editable copy"); the built-in itself stays in code (ThemeRegistry is
+//!   reserved for phase 2, decision #17).
+//! - **Export any theme** ([`export`]): copy a theme file from the dir to
+//!   an arbitrary destination (§7 amends v0.5 decision #10 "active only";
+//!   pristine built-ins go through duplicate → export).
+//! - **Delete user theme** ([`delete`]): remove `<id>.slate-theme.toml`.
+//!   Built-ins live in code and are never files here, so delete can only
+//!   remove user copies. Deregistering a deleted id from the active theme
+//!   state belongs to the UI/state unit (a later #83 unit).
+//! - **Rescan / reload** ([`rescan`]): list + parse + validate the dir;
+//!   one bad file is reported per-file and never aborts the scan.
+//!
+//! Offline-first by construction: filesystem only, no network. Pure logic —
+//! no GPUI dependency; every function takes an explicit themes dir, so it
+//! is unit-testable.
+//!
+//! Data-only API for the first unit of issue #83: the UI flows (theme
+//! picker actions, pre-apply preview, watch/rescan wiring) land in later
+//! #83 units, so most items have no call site in the binary build yet —
+//! the unit tests below are the current consumers, following the
+//! `theme.rs` / `view_mode.rs` / `doc.rs` pattern.
+#![allow(dead_code)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::theme::{Theme, VariantKind, builtin_for};
+
+/// File-name suffix of a theme file: `<id>.slate-theme.toml` (design §3.1).
+pub const THEME_FILE_SUFFIX: &str = ".slate-theme.toml";
+
+/// The user themes directory: `<config_dir>/themes` — a sibling of
+/// `theme-state.toml` under the config dir (issue #63 helper). `None` when
+/// the platform config dir cannot be resolved (same best-effort rule as
+/// the theme state).
+pub fn themes_dir() -> Option<PathBuf> {
+    crate::recent::config_dir().map(|dir| dir.join("themes"))
+}
+
+/// Why a management operation failed.
+#[derive(Debug)]
+pub enum ManageError {
+    /// The filesystem refused the operation (source unreadable, write failed, …).
+    Io(std::io::Error),
+    /// A theme file failed to parse or validate (field-path errors, issue
+    /// #79), or an id cannot be used as a file name.
+    Invalid(Vec<String>),
+    /// No theme file exists for this id in the themes dir.
+    Missing(String),
+}
+
+impl std::fmt::Display for ManageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManageError::Io(err) => write!(f, "theme filesystem error: {err}"),
+            ManageError::Invalid(errors) => write!(f, "invalid theme: {}", errors.join("; ")),
+            ManageError::Missing(id) => write!(f, "no theme file for id {id:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ManageError {}
+
+/// Path of the theme file for `id` inside `dir`: `<dir>/<id>.slate-theme.toml`.
+pub fn theme_file_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}{THEME_FILE_SUFFIX}"))
+}
+
+/// Whether `id` is safe as a single path component. Theme ids come from
+/// files of unknown origin, so the management layer must never let one
+/// escape the themes dir (`/`, `\`, `.`, `..` are rejected).
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\\')
+}
+
+fn unsafe_id_error(id: &str) -> ManageError {
+    ManageError::Invalid(vec![format!("id: {id:?} cannot be used as a file name")])
+}
+
+/// The next free id in `dir`: `base` when free, else `base-2`, `base-3`, …
+/// (design §7: copy-import suffix `nord` → `nord-2`).
+pub fn unique_id(dir: &Path, base: &str) -> String {
+    if !theme_file_path(dir, base).exists() {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !theme_file_path(dir, &candidate).exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// A theme file that failed to parse or validate during [`rescan`].
+#[derive(Debug)]
+pub struct InvalidFile {
+    /// Path of the offending file.
+    pub path: PathBuf,
+    /// Field-path errors (issue #79) or the read failure.
+    pub errors: Vec<String>,
+}
+
+/// Result of a directory rescan: valid themes + per-file error reports.
+#[derive(Debug, Default)]
+pub struct Rescan {
+    /// Parsed and validated themes, sorted by file name.
+    pub themes: Vec<Theme>,
+    /// Files that could not be loaded, each with its errors.
+    pub invalid: Vec<InvalidFile>,
+}
+
+/// Re-read the themes dir: parse + validate every `*.slate-theme.toml`
+/// (design §7 "reload / rescan"). A missing dir yields an empty result (no
+/// user themes yet); one bad file never aborts the scan.
+pub fn rescan(dir: &Path) -> Rescan {
+    let mut out = Rescan::default();
+    let Ok(entries) = fs::read_dir(dir) else {
+        // Missing (or unreadable) dir = no user themes yet.
+        return out;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(THEME_FILE_SUFFIX))
+        })
+        .collect();
+    // Deterministic order regardless of filesystem enumeration order.
+    files.sort();
+    for path in files {
+        match load_theme_file(&path) {
+            Ok(theme) => out.themes.push(theme),
+            Err(errors) => out.invalid.push(InvalidFile { path, errors }),
+        }
+    }
+    out
+}
+
+/// Parse + validate one theme file; errors carry field paths (issue #79).
+fn load_theme_file(path: &Path) -> Result<Theme, Vec<String>> {
+    let text =
+        fs::read_to_string(path).map_err(|err| vec![format!("cannot read {path:?}: {err}")])?;
+    Theme::from_toml(&text)
+}
+
+/// Outcome of a copy import ([`import`]).
+#[derive(Debug)]
+pub struct Imported {
+    /// The theme as written — `id` already carries any collision suffix.
+    pub theme: Theme,
+    /// `true` when the id had to be suffixed (`nord` → `nord-2`).
+    pub renamed: bool,
+}
+
+/// Copy-import a theme file from `source` into the themes dir (design §7:
+/// import is always a **copy** — no references, no symlinks; the source is
+/// left untouched). The source is parsed and validated first; an invalid
+/// file is rejected with its field-path errors and nothing is written.
+/// Without a collision the source bytes are preserved verbatim (comments
+/// included); on an id collision a numeric suffix is assigned
+/// (`nord` → `nord-2`) and the copy is re-serialized with the new `id`
+/// (the original file keeps the old id).
+pub fn import(dir: &Path, source: &Path) -> Result<Imported, ManageError> {
+    let text = fs::read_to_string(source).map_err(ManageError::Io)?;
+    let mut theme = Theme::from_toml(&text).map_err(ManageError::Invalid)?;
+    if !is_safe_id(&theme.id) {
+        return Err(unsafe_id_error(&theme.id));
+    }
+    let final_id = unique_id(dir, &theme.id);
+    let renamed = final_id != theme.id;
+    let bytes = if renamed {
+        theme.id = final_id;
+        toml::to_string(&theme)
+            .map_err(|err| ManageError::Invalid(vec![format!("serialize: {err}")]))?
+    } else {
+        text
+    };
+    write_theme_file(dir, &theme.id, &bytes)?;
+    Ok(Imported { theme, renamed })
+}
+
+/// Write the built-in theme for `kind` into the themes dir as an editable
+/// user copy (design §7: "duplicate built-in → editable copy"). The
+/// built-in itself stays in code; the copy follows the same collision rule
+/// as [`import`] (the first duplicate keeps `builtin-light`, the next one
+/// becomes `builtin-light-2`, …). Built-in ids are code constants, so no
+/// file-name safety check is needed here.
+pub fn duplicate_builtin(dir: &Path, kind: VariantKind) -> Result<Theme, ManageError> {
+    let mut theme = builtin_for(kind);
+    theme.id = unique_id(dir, &theme.id);
+    let bytes = toml::to_string(&theme)
+        .map_err(|err| ManageError::Invalid(vec![format!("serialize: {err}")]))?;
+    write_theme_file(dir, &theme.id, &bytes)?;
+    Ok(theme)
+}
+
+/// Copy a theme file from the themes dir to `dest` (design §7: "export any
+/// theme" — amends v0.5 decision #10 "active only"). Both user themes and
+/// duplicated built-ins live as files here; a pristine built-in goes
+/// through [`duplicate_builtin`] → [`export`]. An existing `dest` is
+/// overwritten (same semantics as `cp`).
+pub fn export(dir: &Path, id: &str, dest: &Path) -> Result<(), ManageError> {
+    if !is_safe_id(id) {
+        return Err(unsafe_id_error(id));
+    }
+    let src = theme_file_path(dir, id);
+    if !src.is_file() {
+        return Err(ManageError::Missing(id.to_string()));
+    }
+    fs::copy(&src, dest).map_err(ManageError::Io)?;
+    Ok(())
+}
+
+/// Delete a user theme (design §7: "delete user themes"): remove
+/// `<dir>/<id>.slate-theme.toml`. Built-ins live in code and are never
+/// files here, so delete can only remove user copies — including a copy
+/// that reused a built-in id. Deregistering a deleted id from the active
+/// theme state belongs to the UI/state unit (a later #83 unit).
+pub fn delete(dir: &Path, id: &str) -> Result<(), ManageError> {
+    if !is_safe_id(id) {
+        return Err(unsafe_id_error(id));
+    }
+    let path = theme_file_path(dir, id);
+    if !path.is_file() {
+        return Err(ManageError::Missing(id.to_string()));
+    }
+    fs::remove_file(&path).map_err(ManageError::Io)?;
+    Ok(())
+}
+
+/// Create `dir` when needed and write one theme file (same shape as
+/// `ThemeState::save`: create_dir_all → write; callers surface the error).
+fn write_theme_file(dir: &Path, id: &str, text: &str) -> Result<(), ManageError> {
+    fs::create_dir_all(dir).map_err(ManageError::Io)?;
+    fs::write(theme_file_path(dir, id), text).map_err(ManageError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unique scratch dir under the OS temp (theme_state.rs test pattern).
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("slate-md-theme-manage-tests")
+            .join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Minimal valid theme file in the design §3.1 shape: top-level
+    /// `schema`/`id`/`name`, one `[light]` variant with a partial preview
+    /// block. A leading comment pins the verbatim-copy behaviour.
+    fn theme_toml(id: &str) -> String {
+        format!(
+            "# {id} fixture theme\nschema = 1\nid = \"{id}\"\nname = \"Theme {id}\"\n\n[light]\n\n[light.preview]\nbg = \"#ffffff\"\nink = \"#1f2937\"\n"
+        )
+    }
+
+    /// Write a fixture source file in its own scratch dir; returns the dir
+    /// and the source path.
+    fn write_source(name: &str, id: &str) -> (PathBuf, PathBuf) {
+        let dir = tmp_dir(name);
+        let source = dir.join(format!("{id}{THEME_FILE_SUFFIX}"));
+        fs::write(&source, theme_toml(id)).unwrap();
+        (dir, source)
+    }
+
+    #[test]
+    fn import_copies_verbatim_without_collision() {
+        let root = tmp_dir("import-verbatim");
+        let dir = root.join("themes");
+        let (_, source) = write_source("import-verbatim-src", "nord");
+        let original = fs::read_to_string(&source).unwrap();
+
+        let imported = import(&dir, &source).unwrap();
+        assert!(!imported.renamed);
+        assert_eq!(imported.theme.id, "nord");
+        // The copy preserves the source bytes verbatim (comments included).
+        assert_eq!(
+            fs::read_to_string(theme_file_path(&dir, "nord")).unwrap(),
+            original
+        );
+        // The source is left untouched (import is a copy, never a move).
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn import_suffixes_colliding_ids() {
+        let root = tmp_dir("import-collision");
+        let dir = root.join("themes");
+        for attempt in 0..3 {
+            let (_, source) = write_source(&format!("import-collision-src{attempt}"), "nord");
+            let imported = import(&dir, &source).unwrap();
+            let expected = match attempt {
+                0 => "nord".to_string(),
+                n => format!("nord-{}", n + 1),
+            };
+            assert_eq!(imported.theme.id, expected);
+            assert_eq!(imported.renamed, attempt > 0);
+            let file = theme_file_path(&dir, &expected);
+            assert!(file.is_file(), "missing {file:?}");
+            // The written file re-parses with the suffixed id.
+            let reloaded = Theme::from_toml(&fs::read_to_string(file).unwrap()).unwrap();
+            assert_eq!(reloaded.id, expected);
+        }
+    }
+
+    #[test]
+    fn import_rejects_invalid_theme() {
+        let root = tmp_dir("import-invalid");
+        let dir = root.join("themes");
+        let src = tmp_dir("import-invalid-src");
+        let source = src.join("broken.slate-theme.toml");
+        // Unknown key: caught by scan_unknown_keys (issue #79).
+        fs::write(
+            &source,
+            "schema = 1\nid = \"broken\"\nname = \"B\"\nbogus = 1\n\n[light]\n",
+        )
+        .unwrap();
+
+        let err = import(&dir, &source).unwrap_err();
+        match err {
+            ManageError::Invalid(errors) => {
+                assert!(errors.iter().any(|e| e.contains("bogus")), "{errors:?}");
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        // Nothing was written: the themes dir was never created.
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn import_rejects_path_separator_id() {
+        let root = tmp_dir("import-unsafe-id");
+        let dir = root.join("themes");
+        let src = tmp_dir("import-unsafe-id-src");
+        let source = src.join("evil.slate-theme.toml");
+        // The id passes Theme validation (non-empty) but must not escape
+        // the themes dir.
+        fs::write(
+            &source,
+            "schema = 1\nid = \"a/b\"\nname = \"Evil\"\n\n[light]\n",
+        )
+        .unwrap();
+
+        let err = import(&dir, &source).unwrap_err();
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn duplicate_builtin_writes_editable_copy() {
+        let dir = tmp_dir("duplicate-builtin").join("themes");
+        let theme = duplicate_builtin(&dir, VariantKind::Light).unwrap();
+        assert_eq!(theme.id, "builtin-light");
+        let path = theme_file_path(&dir, "builtin-light");
+        assert!(path.is_file());
+        // The copy round-trips through the parser and validates; the
+        // absent dark variant is omitted, not serialized as null.
+        let reloaded = Theme::from_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.id, "builtin-light");
+        assert_eq!(reloaded.name, "Built-in Light");
+        assert!(reloaded.light.is_some());
+        assert!(reloaded.dark.is_none());
+    }
+
+    #[test]
+    fn duplicate_builtin_second_gets_suffix() {
+        let dir = tmp_dir("duplicate-builtin-2").join("themes");
+        let first = duplicate_builtin(&dir, VariantKind::Dark).unwrap();
+        let second = duplicate_builtin(&dir, VariantKind::Dark).unwrap();
+        assert_eq!(first.id, "builtin-dark");
+        assert_eq!(second.id, "builtin-dark-2");
+        assert!(theme_file_path(&dir, "builtin-dark").is_file());
+        assert!(theme_file_path(&dir, "builtin-dark-2").is_file());
+    }
+
+    #[test]
+    fn export_copies_theme_file() {
+        let root = tmp_dir("export");
+        let dir = root.join("themes");
+        let (_, source) = write_source("export-src", "nord");
+        import(&dir, &source).unwrap();
+
+        let dest = root.join("nord-backup.toml");
+        export(&dir, "nord", &dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(&dest).unwrap(),
+            fs::read_to_string(&source).unwrap()
+        );
+
+        match export(&dir, "ghost", &dest) {
+            Err(ManageError::Missing(id)) => assert_eq!(id, "ghost"),
+            other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_and_delete_reject_unsafe_ids() {
+        let dir = tmp_dir("unsafe-ids").join("themes");
+        assert!(matches!(
+            export(&dir, "../evil", &PathBuf::from("x")),
+            Err(ManageError::Invalid(_))
+        ));
+        assert!(matches!(delete(&dir, "a/b"), Err(ManageError::Invalid(_))));
+        assert!(matches!(
+            delete(&dir, "ghost"),
+            Err(ManageError::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn delete_removes_user_theme() {
+        let root = tmp_dir("delete");
+        let dir = root.join("themes");
+        let (_, source) = write_source("delete-src", "nord");
+        import(&dir, &source).unwrap();
+
+        delete(&dir, "nord").unwrap();
+        assert!(!theme_file_path(&dir, "nord").exists());
+        assert!(matches!(delete(&dir, "nord"), Err(ManageError::Missing(_))));
+        // The original source file is untouched.
+        assert!(source.is_file());
+    }
+
+    #[test]
+    fn rescan_reports_valid_and_invalid() {
+        let dir = tmp_dir("rescan").join("themes");
+        fs::create_dir_all(&dir).unwrap();
+        for id in ["zebra", "nord"] {
+            fs::write(theme_file_path(&dir, id), theme_toml(id)).unwrap();
+        }
+        fs::write(dir.join("broken.slate-theme.toml"), "this is not toml [[[").unwrap();
+        // Non-theme files are ignored.
+        fs::write(dir.join("notes.txt"), "ignore me").unwrap();
+        fs::write(dir.join("plain.toml"), "ignore me too").unwrap();
+
+        let out = rescan(&dir);
+        // Valid themes come back sorted by file name.
+        let ids: Vec<&str> = out.themes.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["nord", "zebra"]);
+        assert_eq!(out.invalid.len(), 1);
+        assert_eq!(out.invalid[0].path, dir.join("broken.slate-theme.toml"));
+        assert!(!out.invalid[0].errors.is_empty());
+    }
+
+    #[test]
+    fn rescan_missing_dir_is_empty() {
+        let dir = tmp_dir("rescan-missing").join("does-not-exist");
+        let out = rescan(&dir);
+        assert!(out.themes.is_empty());
+        assert!(out.invalid.is_empty());
+    }
+
+    #[test]
+    fn unique_id_walks_suffixes() {
+        let dir = tmp_dir("unique-id").join("themes");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_id(&dir, "nord"), "nord");
+        fs::write(theme_file_path(&dir, "nord"), "").unwrap();
+        assert_eq!(unique_id(&dir, "nord"), "nord-2");
+        fs::write(theme_file_path(&dir, "nord-2"), "").unwrap();
+        assert_eq!(unique_id(&dir, "nord"), "nord-3");
+    }
+
+    #[test]
+    fn themes_dir_lives_under_config_dir() {
+        // Shape-only assertion; skipped when the config dir does not
+        // resolve (CI without a home dir).
+        if let Some(dir) = themes_dir() {
+            assert!(dir.ends_with("themes"));
+        }
+    }
+}
