@@ -273,6 +273,15 @@ impl SlateApp {
 
         let mut panel = div()
             .id("theme-menu-panel")
+            // Issue #91 review (G1): the panel is a `BlockMouse`
+            // hitbox — gpui's hit test stops collecting behind it
+            // (gpui-0.3.0 `src/window.rs:1198`), so a click inside the
+            // panel never reaches the catcher's `on_click` painted
+            // behind it and the picker stays open for row actions and
+            // for the async import/export dialog messages. Same
+            // pattern as gpui-component's dialog layer
+            // (`gpui-component-1.0.0/src/dialog/dialog.rs:779`).
+            .occlude()
             .absolute()
             .top(px(50.))
             .right(px(12.))
