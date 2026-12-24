@@ -29,6 +29,7 @@
 //! the current consumers, following the `view_mode.rs` / `doc.rs` pattern.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -695,16 +696,53 @@ pub fn builtin_for(kind: VariantKind) -> Theme {
     }
 }
 
+thread_local! {
+    /// Issue #91: the selected user theme — `None` = the built-in serves
+    /// every variant. A thread-local (not a gpui global) because
+    /// `Palette::for_variant` has no `cx` (`src/markdown_render/palette.rs:82`)
+    /// and a process-wide slot would be shared by the parallel headless
+    /// tests; the thread-local isolates them exactly like the `recent.rs`
+    /// config override (`src/recent.rs:99-112`). In production the app
+    /// runs on one thread, so the slot is process-global in effect.
+    static ACTIVE_USER_THEME: RefCell<Option<Theme>> = const { RefCell::new(None) };
+}
+
+/// Issue #91: select (or clear, with `None`) the user theme the render
+/// paths serve. Callers pair this with
+/// [`crate::editor_theme::apply_active_editor_theme`] and a
+/// `Theme::change` repaint so chrome, preview, and editor colors all
+/// follow (issue #91 item 6).
+pub fn set_active_user_theme(theme: Option<Theme>) {
+    ACTIVE_USER_THEME.with(|cell| *cell.borrow_mut() = theme);
+}
+
+/// The selected user theme, if any (issue #91); `None` = the built-in.
+pub fn active_user_theme() -> Option<Theme> {
+    ACTIVE_USER_THEME.with(|cell| cell.borrow().clone())
+}
+
 /// The [`Theme`] the render paths serve for variant `kind` (issue #80).
 ///
-/// Issue #80 has no user themes yet — the persisted switcher and theme
-/// files land with #82 — so the active theme is the built-in for the
-/// variant. Consumers ([`ThemeColors`](crate::app::ThemeColors) and the
-/// preview [`Palette`](crate::markdown_render::Palette)) resolve this
-/// through [`Theme::resolve`]; #82 swaps the body of this function for
-/// the loaded user theme and keeps resolution (§3.3) unchanged.
+/// Issue #91: when the thread-local slot holds a selected user theme
+/// ([`set_active_user_theme`]), that theme is served for **both**
+/// variants — [`Theme::resolve`] still fills every absent block and key
+/// from the built-in of the variant being resolved (§3.3 unchanged), so
+/// a light-only user theme renders the built-in dark values in dark
+/// mode. With an empty slot the built-in for the variant serves, exactly
+/// as before. Consumers ([`ThemeColors`](crate::app::ThemeColors) and
+/// the preview [`Palette`](crate::markdown_render::Palette)) resolve
+/// this through [`Theme::resolve`].
 pub fn active_theme(kind: VariantKind) -> Theme {
-    builtin_for(kind)
+    ACTIVE_USER_THEME
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| builtin_for(kind))
+}
+
+/// Issue #91: the id of the theme serving `kind` — the selected user
+/// theme's id when the slot is set, the built-in's otherwise. This is
+/// what `theme-state.toml` persists (issue #82's field, fed by #91).
+pub fn active_theme_id(kind: VariantKind) -> String {
+    active_theme(kind).id
 }
 
 /// `Palette::light()` (`src/markdown_render/palette.rs:39-55`), hex form.

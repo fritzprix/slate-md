@@ -247,9 +247,38 @@ impl SlateApp {
                     .flex_row()
                     .items_center()
                     .justify_end()
+                    .gap_2()
                     .flex_1()
+                    // Issue #91: the theme picker entry point sits in
+                    // the right slot, left of the Light|Dark segment —
+                    // the segment stays the only variant control.
+                    .child(self.theme_button())
                     .child(self.variant_segment(variant)),
             )
+            .into_any_element()
+    }
+
+    /// Issue #91: the "Themes" button — opens the theme picker overlay
+    /// (issue #91 item 7). Styled like the segment's cells so the right
+    /// slot reads as one control cluster.
+    pub(crate) fn theme_button(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        div()
+            .id("theme-button")
+            .flex()
+            .items_center()
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.surface))
+            .cursor_pointer()
+            .text_xs()
+            .hover(|style| style.bg(rgb(c.hover_wash)))
+            .child("Themes")
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.open_theme_menu(cx)))
             .into_any_element()
     }
 

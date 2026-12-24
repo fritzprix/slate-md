@@ -17,10 +17,9 @@ use crate::theme::VariantKind;
 pub const THEME_STATE_FILE: &str = "theme-state.toml";
 
 /// The persisted theme state: the id of the theme serving the active
-/// variant plus the variant itself. The id is the built-in theme's id
-/// today (`builtin-light` / `builtin-dark`); user themes land with #83,
-/// at which point [`ThemeState::active`] starts recording the loaded
-/// theme's id unchanged.
+/// variant plus the variant itself. Issue #91: the id is the selected
+/// user theme's id when the picker selected one
+/// ([`crate::theme::active_theme`]), the built-in's otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeState {
@@ -50,13 +49,19 @@ impl ThemeState {
         fs::write(dir.join(THEME_STATE_FILE), text)
     }
 
+    /// Issue #91: build the state from an explicit theme id + variant —
+    /// the pair the picker persists when a selection changes.
+    pub fn new(theme_id: String, variant: VariantKind) -> Self {
+        Self { theme_id, variant }
+    }
+
     /// The state to persist for `variant` (design §6.3): the id of the
-    /// theme serving it + the variant.
+    /// theme serving it + the variant. Issue #91: with a user theme
+    /// selected, that theme's id is recorded; the built-in's otherwise —
+    /// `ThemeState::active` starts recording the loaded theme's id
+    /// unchanged, as the field doc above always intended.
     pub fn active(variant: VariantKind) -> Self {
-        Self {
-            theme_id: crate::theme::active_theme(variant).id,
-            variant,
-        }
+        Self::new(crate::theme::active_theme(variant).id, variant)
     }
 }
 

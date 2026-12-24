@@ -74,6 +74,7 @@ mod explorer;
 mod folder_menu;
 mod panes;
 mod preview_view;
+mod theme_menu;
 mod zoom_viewer;
 #[cfg(test)]
 mod headless_tests;
@@ -85,6 +86,7 @@ pub(crate) use explorer::*;
 pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
 pub(crate) use preview_view::*;
+pub(crate) use theme_menu::*;
 pub(crate) use zoom_viewer::*;
 
 /// Issue #58: trailing debounce for the rendered preview. While editor
@@ -117,6 +119,11 @@ pub struct SlateApp {
     /// Issue #81: the variant [`Self::editor_gutter`] was built for;
     /// `None` until the first render.
     editor_variant: Option<VariantKind>,
+    /// Issue #91: the active theme id [`Self::editor_gutter`] was built
+    /// for; `None` until the first render. The gutter override rebuilds
+    /// when the variant *or* the selected user theme changes (the theme
+    /// slot swaps the palette the gutter reads).
+    editor_theme_id: Option<String>,
     /// Issue #71: the Split Edit preview lives in its own cached child
     /// view — keystroke notifies on this view no longer rebuild its
     /// element tree; only the preview view's own notifies do. It owns
@@ -167,6 +174,10 @@ pub struct SlateApp {
     pending_close: Option<PendingClose>,
     /// Open folder context menu (issue #7), if any.
     folder_menu: Option<FolderMenu>,
+    /// Issue #91: the open theme picker menu, if any — the scanned user
+    /// theme list, the per-file rescan errors, and the last operation
+    /// message. `None` = menu closed.
+    theme_menu: Option<ThemeMenu>,
     /// Issue #66: the inline new-file input pending in the explorer —
     /// its target folder and single-line input state. `None` = no
     /// input open; the OS new-path dialog is gone.
@@ -273,6 +284,7 @@ impl SlateApp {
             editor_state,
             editor_gutter: GutterStyle::default(),
             editor_variant: None,
+            editor_theme_id: None,
             preview_view,
             seen_preview_y: 0.0,
             block_editor,
@@ -291,6 +303,7 @@ impl SlateApp {
             document: None,
             pending_close: None,
             folder_menu: None,
+            theme_menu: None,
             pending_new_file: None,
             // Issue #63: load the recent-folders list at startup; an
             // unresolvable config dir (or missing/invalid file) leaves
@@ -335,7 +348,8 @@ impl SlateApp {
     /// it without creating a file), then the diagram zoom viewer when
     /// it is open (issue #12 — the topmost overlay, and the document
     /// was never touched), otherwise dismisses the folder context menu
-    /// (issue #7, decision #11) and commits an open inline block edit
+    /// (issue #7, decision #11) or the theme picker (issue #91) and
+    /// commits an open inline block edit
     /// (issue #10: "Blur / Escape / Ctrl-Cmd+Enter splices source back"
     /// — the hint line's "cancel" names leaving edit mode; the splice
     /// is the result).
@@ -349,6 +363,7 @@ impl SlateApp {
         }
         self.commit_block_edit(window, cx);
         self.close_folder_menu(cx);
+        self.close_theme_menu(cx);
     }
 
     /// Mode bar buttons and ⌘1/⌘2/⌘3 keycaps switch the pane instantly
@@ -728,10 +743,15 @@ impl Render for SlateApp {
         // variant. The global editor/syntax overrides ride
         // `editor_theme::apply_active_editor_theme` (startup + after every
         // `Theme::change`); only these per-editor colors are cached here,
-        // and only until the variant changes.
+        // and only until the variant or the active theme id changes
+        // (issue #91 — the theme slot swaps the gutter palette too).
         let variant = editor_theme::active_variant(cx);
-        if self.editor_variant != Some(variant) {
+        let theme_id = crate::theme::active_theme_id(variant);
+        if self.editor_variant != Some(variant)
+            || self.editor_theme_id.as_deref() != Some(theme_id.as_str())
+        {
             self.editor_variant = Some(variant);
+            self.editor_theme_id = Some(theme_id);
             self.editor_gutter = editor_theme::gutter_style(variant);
         }
         let mode_bar = self.mode_bar(variant);
@@ -787,6 +807,13 @@ impl Render for SlateApp {
         } else {
             None
         };
+        // Issue #91: the theme picker renders like the folder menu —
+        // above the shell, below the dialog.
+        let theme_menu_overlay = if self.theme_menu.is_some() {
+            Some(self.theme_menu_overlay())
+        } else {
+            None
+        };
         let dialog = if self.pending_close.is_some() {
             Some(self.close_dialog())
         } else {
@@ -811,6 +838,9 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_cancel_menu));
         root = root.child(mode_bar).child(split);
         if let Some(menu) = menu_overlay {
+            root = root.child(menu);
+        }
+        if let Some(menu) = theme_menu_overlay {
             root = root.child(menu);
         }
         if let Some(dialog) = dialog {

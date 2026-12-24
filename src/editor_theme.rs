@@ -64,12 +64,13 @@ pub(crate) fn active_variant(cx: &App) -> VariantKind {
 /// documented pattern (`Theme::update`: "edit colors in a second `update`
 /// after switching mode rather than in the same closure").
 ///
-/// The resolution reads [`crate::theme::builtin_for`], the built-in source
-/// #80's `active_theme` seam and #82's persisted user theme swap in
-/// without touching this module.
+/// The resolution reads [`crate::theme::active_theme`] — the seam #91
+/// fills with the selected user theme (an empty slot serves the
+/// built-in), so the editor and syntax colors follow the theme picker
+/// without any further change in this module.
 pub(crate) fn apply_active_editor_theme(cx: &mut App) {
     let kind = active_variant(cx);
-    let resolved = crate::theme::builtin_for(kind).resolve(kind);
+    let resolved = crate::theme::active_theme(kind).resolve(kind);
     Theme::update(cx, |theme| apply_to_theme(theme, &resolved));
 }
 
@@ -93,7 +94,9 @@ pub(crate) fn gutter_style(kind: VariantKind) -> GutterStyle {
 /// unit-testable without building a [`GutterStyle`] (whose fields are
 /// private to gpui-component).
 fn gutter_colors(kind: VariantKind) -> (Option<Hsla>, Option<Hsla>) {
-    let editor = crate::theme::builtin_for(kind).resolve(kind).editor;
+    // Issue #91: the active theme seam — the selected user theme when
+    // the slot is set, the built-in otherwise.
+    let editor = crate::theme::active_theme(kind).resolve(kind).editor;
     (
         editor.line_number.as_deref().and_then(color),
         editor.active_line_number.as_deref().and_then(color),

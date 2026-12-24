@@ -59,11 +59,23 @@ fn main() {
         // segment (decision #16) is the single variant control; OS
         // appearance is not a theme source (issue #31).
         let restored = recent::config_dir().and_then(|dir| theme_state::ThemeState::load(&dir));
-        let mode = match restored.map(|state| state.variant) {
+        let mode = match restored.as_ref().map(|state| state.variant) {
             Some(theme::VariantKind::Dark) => ThemeMode::Dark,
             _ => ThemeMode::Light,
         };
         Theme::change(mode, None, cx);
+        // Issue #91: restore the selected user theme named by
+        // `theme-state.toml` — a built-in id, a missing file, or an
+        // invalid file all keep the built-in (the slot stays empty), and
+        // the state file is never rewritten at startup. The slot must be
+        // set before the editor-theme overlay below so the editor colors
+        // resolve through it too.
+        if let Some(user_theme) = restored
+            .as_ref()
+            .and_then(|state| theme_manage::restore_selected_theme(&state.theme_id))
+        {
+            theme::set_active_user_theme(Some(user_theme));
+        }
         // Issue #81: overlay the resolved editor + syntax colors of the
         // active variant on the registered config `Theme::change` just
         // loaded. Every later `Theme::change` reloads that config *over*
