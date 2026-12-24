@@ -959,15 +959,34 @@ fn draw_until_figure_painted(app: &Entity<SlateApp>, cx: &mut VisualTestContext)
     }
 }
 
+/// The settle bound for [`settle_math_png`], mirroring the
+/// platform-conditional bound in `surfaces::tests` (PR #75: the first
+/// Windows CI run failed three tests at the previous uniform 30 s
+/// bound). The bound only caps the wait: tests unblock as soon as the
+/// engine settles, so the larger Windows figure costs nothing on fast
+/// machines.
+#[cfg(windows)]
+const SETTLE_LIMIT_ATTEMPTS: u32 = 18_000; // 180 s
+#[cfg(not(windows))]
+const SETTLE_LIMIT_ATTEMPTS: u32 = 3_000; // 30 s
+
 /// Drives the app's offline math engine until `source` resolves to
 /// PNG bytes — the same pump `full_rendered_pane` runs every frame
-/// (`ensure_requests` → `poll` → snapshot), bounded at ~15 s.
+/// (`ensure_requests` → `poll` → snapshot). The blocks are parsed
+/// once (static while the file stays open), so each iteration only
+/// pumps the engine instead of cloning the block tree.
 fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &str) -> Arc<[u8]> {
-    for attempt in 0..1_500 {
+    let blocks = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell
+                .preview_view
+                .update(shell_cx, |pv, pv_cx| pv.preview_blocks(pv_cx))
+        })
+    });
+    for attempt in 0..SETTLE_LIMIT_ATTEMPTS {
         let view = cx.update(|_, app_cx| {
             app.update(app_cx, |shell, shell_cx| {
-                shell.preview_view.update(shell_cx, |pv, pv_cx| {
-                    let blocks = pv.preview_blocks(pv_cx);
+                shell.preview_view.update(shell_cx, |pv, _pv_cx| {
                     pv.surfaces.ensure_requests(&blocks);
                     pv.surfaces.poll();
                     pv.surfaces
@@ -986,7 +1005,10 @@ fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("display math did not settle within 15 s");
+    panic!(
+        "display math did not settle within {} s",
+        SETTLE_LIMIT_ATTEMPTS / 100
+    );
 }
 
 /// Intrinsic (width, height) from a PNG's IHDR header — the engine's
