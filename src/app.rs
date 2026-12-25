@@ -48,6 +48,7 @@ use crate::cli::CliTarget;
 use crate::doc::Document;
 use crate::editor_highlight;
 use crate::editor_theme;
+use crate::fs_ops;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
@@ -234,6 +235,18 @@ pub struct SlateApp {
     /// one, the pattern `PreviewView::stamp_edit` uses for the preview
     /// debounce (issue #71).
     toast_task: Option<Task<()>>,
+    /// Issue #115: the explorer drop target currently highlighted during
+    /// an external drag — the folder path of the hovered `folder_row`,
+    /// or the workspace root while `explorer_header` is hovered. Set by
+    /// `begin_external_drag_hover` (explorer.rs) from drag-hovered mouse
+    /// moves; cleared on drop, and by the render-time sweep that notices
+    /// the platform drag ended without one.
+    drop_hover: Option<PathBuf>,
+    /// Issue #115: the single pending auto-expand wake while a drag
+    /// hovers a collapsed folder row — assigning a new task drops (and
+    /// thereby cancels) the previous one, the same pattern as
+    /// [`Self::toast_task`].
+    drop_hover_task: Option<Task<()>>,
 }
 
 impl SlateApp {
@@ -372,6 +385,8 @@ impl SlateApp {
             pending_fragment: None,
             toast: None,
             toast_task: None,
+            drop_hover: None,
+            drop_hover_task: None,
         }
     }
 
@@ -941,6 +956,18 @@ impl Render for SlateApp {
         // the chrome but leave the cached preview stale, so nothing may
         // rely on it for a variant switch (#82 owns the switcher).
         self.theme_colors = ThemeColors::active(cx);
+        // Issue #115: stale drag-hover sweep. When a platform file drag
+        // ends without a drop (`Exited`/`Ended`), gpui clears the
+        // internal drag and refreshes the window (gpui-0.3.0
+        // `src/window.rs:6707-6719`) — this render *is* that refresh, so
+        // the highlight and its pending auto-expand wake disappear here
+        // without any event ever reaching a row again.
+        if self.drop_hover.is_some() && !cx.has_active_drag() {
+            self.drop_hover = None;
+            // Dropping the task cancels the pending expansion (the
+            // `toast_task` pattern).
+            self.drop_hover_task = None;
+        }
         let c = self.theme_colors;
         let dirty = self.is_dirty(cx);
         // Issue #81: keep the gutter line-number colors on the active
