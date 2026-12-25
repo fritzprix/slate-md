@@ -118,6 +118,15 @@ serde = { version = "1.0", features = ["derive"] }
 # stack is pure Rust — the toolchain-free rule holds.
 toml = "0.8"
 
+# Issue #102: direct dependency for the window icon decode — gpui 0.3.0's
+# `WindowOptions.icon` is `Option<Arc<image::RgbaImage>>` (gpui
+# `src/platform.rs:2907`), so the app must name the same type. `image`
+# 0.25.9 is already resolved in Cargo.lock through gpui, and
+# `default-features = false` + `png` keeps the direct choice minimal;
+# no new crate versions enter the tree (feature unification is cargo's
+# business, same note as the resvg pin above).
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # Issue #81: JSON value plumbing for the editor theme overlay.
 # `ThemeStyle`/`SyntaxColors` (gpui-component
 # `src/highlighter/registry.rs:227-231`) have private fields and no public
@@ -156,3 +165,16 @@ priority = "optional"
 # equals the release tag version exactly (v0.2.0 -> 0.2.0).
 revision = ""
 extended-description = "Lightweight native Markdown editor with live preview and offline Mermaid, PlantUML, and LaTeX rendering."
+# Issue #102: install the desktop entry and the hicolor icon alongside
+# the binary so Linux desktops show the slate-md icon and name. The
+# `target/release/...` source is cargo-deb's magic prefix for build
+# products — with `--target x86_64-unknown-linux-gnu` (the release
+# pipeline) it resolves to `target/x86_64-unknown-linux-gnu/release/
+# slate-md` (cargo-deb 3.8.0 `src/config.rs`: "target/release is
+# treated as a magic prefix that resolves to any profile"; verified
+# locally with `cargo deb --no-build --target`).
+assets = [
+    ["target/release/slate-md", "usr/bin/", "755"],
+    ["assets/slate-md.desktop", "usr/share/applications/slate-md.desktop", "644"],
+    ["assets/slate-md-icon.png", "usr/share/icons/hicolor/256x256/apps/slate-md.png", "644"],
+]
