@@ -1,0 +1,463 @@
+//! External drag-and-drop copy for the file explorer (issue #115): pure
+//! filesystem helpers that copy externally dropped files and folders into
+//! an explorer target directory.
+//!
+//! Copy rules (mirroring the scan rules in `workspace.rs`): symlinks are
+//! skipped during the recursive copy (a symlink cycle cannot be followed),
+//! copying a directory into itself or any of its descendants is rejected
+//! with a `canonicalize` check, and a name clash never overwrites — the
+//! copy lands under a `" (2)"`-style suffix before the extension
+//! (`spec.md` → `spec (2).md`, folder `assets` → `assets (2)`). One
+//! failing item does not abort the drop: it is recorded in the summary
+//! and the remaining items still copy.
+//!
+//! Pure logic: no GPUI dependency, fully unit-testable.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The outcome of one external drop — what landed, what was auto-renamed,
+/// and what failed, in drop order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopySummary {
+    /// Top-level items copied successfully (renamed ones included).
+    pub copied: usize,
+    /// `(original name, new name)` pairs of the items whose destination
+    /// name already existed and got a `" (2)"`-style suffix.
+    pub renamed: Vec<(String, String)>,
+    /// Names of the items that could not be copied (guard rejection,
+    /// missing source, or an I/O error).
+    pub failed: Vec<String>,
+}
+
+/// Copies every entry of `sources` into the `target` directory.
+///
+/// Per-item semantics:
+/// - a symlink source is skipped — neither copied nor counted as failed
+///   (the same rule the explorer scan follows, `workspace.rs`);
+/// - a directory source whose canonical path *is* or *contains* the
+///   canonical target is rejected: copying into oneself or one's own
+///   descendant would chase its own output forever;
+/// - an existing destination name gets a `" (2)"`-style suffix before
+///   the extension instead of being overwritten;
+/// - a copy error is recorded in [`CopySummary::failed`] and the
+///   remaining items still copy; a partially created destination is
+///   removed so a failed copy leaves nothing behind.
+///
+/// A target that cannot be canonicalized (vanished or unreadable) fails
+/// the whole drop: every source is recorded as failed.
+pub fn copy_into_target(target: &Path, sources: &[PathBuf]) -> CopySummary {
+    let mut summary = CopySummary::default();
+    let Ok(target) = fs::canonicalize(target) else {
+        summary.failed = sources.iter().map(|p| display_name(p)).collect();
+        return summary;
+    };
+    for src in sources {
+        copy_one(&target, src, &mut summary);
+    }
+    summary
+}
+
+/// Copies one source into the (already canonical) `target`, updating the
+/// summary. Never panics: every failure mode lands in `summary.failed`.
+fn copy_one(target: &Path, src: &Path, summary: &mut CopySummary) {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        summary.failed.push(display_name(src));
+        return;
+    };
+    // Symlink sources are skipped — same rule as the explorer scan, so a
+    // dropped link (to anything, cycle included) never gets copied.
+    if meta.is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        // Self/descendant guard: reject a target that is the source
+        // itself or lives inside it.
+        let Ok(src) = fs::canonicalize(src) else {
+            summary.failed.push(display_name(&src));
+            return;
+        };
+        if target == src || target.starts_with(&src) {
+            summary.failed.push(display_name(&src));
+            return;
+        }
+    }
+    let name = display_name(src);
+    let plain = target.join(&name);
+    let dest = unique_dest(&plain);
+    if dest != plain {
+        summary.renamed.push((name.clone(), display_name(&dest)));
+    }
+    let result = if meta.is_dir() {
+        copy_dir_recursive(&src, &dest)
+    } else {
+        fs::copy(src, &dest).map(|_| ())
+    };
+    match result {
+        Ok(()) => summary.copied += 1,
+        Err(_) => {
+            // `dest` was freshly created by this call (unique_dest
+            // guarantees it did not exist), so removing the partial
+            // output is always safe.
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&dest);
+            } else if dest.exists() {
+                let _ = fs::remove_file(&dest);
+            }
+            summary.failed.push(name);
+        }
+    }
+}
+
+/// Recursively copies the directory `src` into `dest` (created here),
+/// skipping symlinked entries — file or directory — so a symlink cycle
+/// cannot be followed (the `workspace.rs` scan rule).
+fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let to = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a name clash: `path` unchanged when it does not exist,
+/// otherwise `" (2)"`, `" (3)"`, … before the extension. Dotfiles and
+/// extension-less names keep the suffix at the end (`.gitignore` →
+/// `.gitignore (2)`, `Makefile` → `Makefile (2)`), matching
+/// [`Path::extension`] semantics.
+fn unique_dest(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let (stem, ext) = split_name(
+        &path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    let mut n = 2;
+    loop {
+        let suffix = ext
+            .as_ref()
+            .map(|e| format!(" ({n}).{e}"))
+            .unwrap_or_else(|| format!(" ({n})"));
+        let candidate = parent.join(format!("{stem}{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Splits a file name into `(stem, extension)` the way [`Path`] does:
+/// a leading dot is part of the name, so `.gitignore` has no extension
+/// and `archive.tar.gz` splits at the last dot.
+fn split_name(name: &str) -> (String, Option<String>) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => (name[..i].to_string(), Some(name[i + 1..].to_string())),
+        _ => (name.to_string(), None),
+    }
+}
+
+/// The display name of a path: the leaf component, falling back to the
+/// full path for root-like paths — the `DirNode::display_name` rule.
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// The shared toast copy for one drop (issue #115): `"3 copied · 1
+/// renamed: spec.md → spec (2).md"`, with a failed part appended the
+/// same way when items did not copy (`"· 2 failed: a.md, b.txt"`).
+pub fn summary_toast(summary: &CopySummary) -> String {
+    let mut parts = vec![format!("{} copied", summary.copied)];
+    if !summary.renamed.is_empty() {
+        let pairs: Vec<String> = summary
+            .renamed
+            .iter()
+            .map(|(from, to)| format!("{from} → {to}"))
+            .collect();
+        parts.push(format!(
+            "{} renamed: {}",
+            summary.renamed.len(),
+            pairs.join(", ")
+        ));
+    }
+    if !summary.failed.is_empty() {
+        parts.push(format!(
+            "{} failed: {}",
+            summary.failed.len(),
+            summary.failed.join(", ")
+        ));
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Per-test temp root under the OS temp dir (the `workspace.rs`
+    /// pattern: unique tag + pid, cleaned before and after).
+    fn temp_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("slate-md-fsops-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn touch(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    /// Recursive copy: nested files and directories land with their
+    /// contents intact; symlinks inside never do.
+    #[test]
+    fn recursive_copy_carries_nested_trees() {
+        let root = temp_root("recursive");
+        let src = root.join("src");
+        touch(&src.join("a.md"), "# a\n");
+        touch(&src.join("sub/deep/b.txt"), "b\n");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let summary = copy_into_target(&target, &[src.clone()]);
+
+        assert_eq!(summary.copied, 1);
+        assert!(summary.renamed.is_empty());
+        assert!(summary.failed.is_empty());
+        assert_eq!(
+            fs::read_to_string(target.join("src/a.md")).unwrap(),
+            "# a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("src/sub/deep/b.txt")).unwrap(),
+            "b\n"
+        );
+        // The source is untouched — this is a copy, not a move.
+        assert!(src.join("a.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Name clashes auto-rename with `" (2)"`/`" (3)"` suffixes before
+    /// the extension — files and folders — and never overwrite.
+    #[test]
+    fn name_clashes_get_numeric_suffixes() {
+        let root = temp_root("rename");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        touch(&target.join("spec.md"), "original\n");
+        fs::create_dir_all(target.join("assets")).unwrap();
+        touch(&target.join("assets/keep.txt"), "keep\n");
+
+        let src = root.join("src");
+        touch(&src.join("spec.md"), "dropped\n");
+        fs::create_dir_all(src.join("assets/nested")).unwrap();
+        touch(&src.join("assets/nested/x.md"), "x\n");
+
+        // Two top-level drops: the clashing file and the clashing folder.
+        let summary = copy_into_target(&target, &[src.join("spec.md"), src.join("assets")]);
+
+        assert_eq!(summary.copied, 2);
+        assert_eq!(
+            summary.renamed,
+            vec![
+                ("spec.md".to_string(), "spec (2).md".to_string()),
+                ("assets".to_string(), "assets (2)".to_string()),
+            ]
+        );
+        // The original content survives; the dropped copies landed aside.
+        assert_eq!(
+            fs::read_to_string(target.join("spec.md")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("spec (2).md")).unwrap(),
+            "dropped\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("assets (2)/nested/x.md")).unwrap(),
+            "x\n"
+        );
+
+        // A third clash continues the sequence.
+        let src2 = root.join("src2");
+        touch(&src2.join("spec.md"), "again\n");
+        let summary2 = copy_into_target(&target, &[src2.join("spec.md")]);
+        assert_eq!(
+            summary2.renamed[0],
+            ("spec.md".to_string(), "spec (3).md".to_string())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Extension-less and dotfile names keep the suffix at the end.
+    #[test]
+    fn suffix_goes_at_the_end_for_extension_less_names() {
+        let root = temp_root("suffix");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        touch(&target.join("Makefile"), "all:\n");
+        touch(&target.join(".gitignore"), "x\n");
+
+        let src = root.join("src");
+        touch(&src.join("Makefile"), "new:\n");
+        touch(&src.join(".gitignore"), "y\n");
+
+        // Both names clash at the top level; the suffix goes last.
+        let summary = copy_into_target(&target, &[src.join("Makefile"), src.join(".gitignore")]);
+
+        assert_eq!(summary.copied, 2);
+        assert_eq!(
+            summary.renamed,
+            vec![
+                ("Makefile".to_string(), "Makefile (2)".to_string()),
+                (".gitignore".to_string(), ".gitignore (2)".to_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The self/descendant guard: a directory dropped into itself or any
+    /// of its descendants is rejected — the source tree stays intact and
+    /// nothing new is created inside it.
+    #[test]
+    fn self_and_descendant_copies_are_rejected() {
+        let root = temp_root("guard");
+        let src = root.join("src");
+        touch(&src.join("a.md"), "# a\n");
+        touch(&src.join("sub/b.md"), "# b\n");
+
+        // target == src
+        let summary = copy_into_target(&src, &[src.clone()]);
+        assert_eq!(summary.copied, 0);
+        assert_eq!(summary.failed, vec!["src".to_string()]);
+        // target is a descendant of src
+        let summary = copy_into_target(&src.join("sub"), &[src.clone()]);
+        assert_eq!(summary.copied, 0);
+        assert_eq!(summary.failed, vec!["src".to_string()]);
+        // The source tree gained nothing.
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 2);
+        assert!(!src.join("sub/sub").exists());
+
+        // Copying a *sub*directory into its parent is fine — no cycle.
+        let summary = copy_into_target(&root, &[src.join("sub")]);
+        assert_eq!(summary.copied, 1);
+        assert!(root.join("sub").join("b.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Symlinks are skipped: a linked cycle in the source is not
+    /// followed, and a top-level symlink source is skipped silently.
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_skipped() {
+        let root = temp_root("symlink");
+        let src = root.join("src");
+        touch(&src.join("a.md"), "# a\n");
+        // A cycle: src/loop -> src itself.
+        std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
+        // A symlinked file.
+        std::os::unix::fs::symlink(src.join("a.md"), src.join("link.md")).unwrap();
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let summary = copy_into_target(&target, &[src.clone()]);
+
+        assert_eq!(summary.copied, 1);
+        assert!(target.join("src/a.md").exists());
+        assert!(!target.join("src/loop").exists(), "symlink not copied");
+        assert!(!target.join("src/link.md").exists(), "symlink not copied");
+
+        // A top-level symlink source is skipped: neither copied nor failed.
+        let loose = root.join("loose.md");
+        touch(&loose, "# loose\n");
+        let link = root.join("link-to-loose.md");
+        std::os::unix::fs::symlink(&loose, &link).unwrap();
+        let summary = copy_into_target(&target, &[link]);
+        assert_eq!(summary.copied, 0);
+        assert!(summary.failed.is_empty());
+        assert!(summary.renamed.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// One failing item does not abort the drop: the missing source is
+    /// recorded as failed and the remaining items still copy.
+    #[test]
+    fn failed_items_do_not_abort_the_rest() {
+        let root = temp_root("continue");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let good = root.join("good.md");
+        touch(&good, "# good\n");
+        let missing = root.join("missing.md"); // never created
+        let good2 = root.join("good2");
+        fs::create_dir_all(&good2).unwrap();
+        touch(&good2.join("x.md"), "x\n");
+
+        let summary = copy_into_target(&target, &[good, missing, good2]);
+
+        assert_eq!(summary.copied, 2);
+        assert_eq!(summary.failed, vec!["missing.md".to_string()]);
+        assert!(target.join("good.md").exists());
+        assert!(target.join("good2/x.md").exists());
+        assert!(!target.join("missing.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A vanished target fails the whole drop with every source listed.
+    #[test]
+    fn vanished_target_fails_every_source() {
+        let root = temp_root("vanished");
+        let gone = root.join("gone");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.md");
+        let b = root.join("b.md");
+        touch(&a, "a\n");
+        touch(&b, "b\n");
+
+        let summary = copy_into_target(&gone, &[a, b]);
+
+        assert_eq!(summary.copied, 0);
+        assert_eq!(summary.failed, vec!["a.md".to_string(), "b.md".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The toast copy: copied count, the renamed pairs, and the failed
+    /// names, joined with `" · "`.
+    #[test]
+    fn toast_copy_matches_the_issue_example() {
+        let mut summary = CopySummary {
+            copied: 3,
+            renamed: vec![("spec.md".to_string(), "spec (2).md".to_string())],
+            failed: Vec::new(),
+        };
+        assert_eq!(
+            summary_toast(&summary),
+            "3 copied · 1 renamed: spec.md → spec (2).md"
+        );
+        summary.failed = vec!["b.txt".to_string()];
+        assert_eq!(
+            summary_toast(&summary),
+            "3 copied · 1 renamed: spec.md → spec (2).md · 1 failed: b.txt"
+        );
+        assert_eq!(summary_toast(&CopySummary::default()), "0 copied");
+    }
+}

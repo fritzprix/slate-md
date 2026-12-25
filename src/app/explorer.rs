@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use super::*;
 use gpui::{
-    AnyElement, App, Axis, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
-    Window, div, px, rgb,
+    AnyElement, App, Axis, ExternalPaths, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Styled, Window, div, px, rgb,
 };
 use gpui_base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
 use gpui_component::input::Input;
@@ -47,6 +47,10 @@ pub(crate) fn explorer_width(total_width: f32) -> f32 {
 pub(crate) const INDENT_STEP: f32 = 16.0;
 
 pub(crate) const ROW_PAD_LEFT: f32 = 6.0;
+
+/// Issue #115: how long an external drag must hover a collapsed folder
+/// row before the row auto-expands (~0.6 s per the issue).
+pub(crate) const EXTERNAL_DROP_EXPAND_DWELL: Duration = Duration::from_millis(600);
 
 impl SlateApp {
     pub(crate) fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
@@ -214,9 +218,25 @@ impl SlateApp {
     /// Explorer header: the workspace folder's name plus the persistent
     /// [+ New File] button (issue #7, decision #11, option C — the fast
     /// path; the folder context menu is the discoverable path).
+    ///
+    /// Issue #115: the header represents the workspace root and is an
+    /// external drag-and-drop target — dropping copies into the root,
+    /// and a drag hovering the header highlights it with the accent.
     pub(crate) fn explorer_header(&self) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
+        // Issue #115: clones for the drag-hover and drop listeners —
+        // the [+ New File] button's click closure owns the original.
+        let entity_hover = entity.clone();
+        let entity_drop = entity.clone();
+        let root_target = self.workspace_root.clone();
+        let root_hover = root_target.clone();
+        let drop_root = root_target.clone();
+        // Issue #115: accent highlight while an external drag hovers
+        // the header (its target is the workspace root).
+        let drop_target = root_target
+            .as_ref()
+            .is_some_and(|root| self.drop_hover.as_ref() == Some(root));
         let root_name = self
             .workspace_root
             .as_ref()
@@ -232,6 +252,7 @@ impl SlateApp {
             .or_else(|| self.workspace_root.clone());
         div()
             .id("explorer-header")
+            .debug_selector(|| "explorer-header".to_string())
             .flex()
             .flex_row()
             .items_center()
@@ -239,6 +260,11 @@ impl SlateApp {
             .gap_2()
             .px_2()
             .py_1()
+            .when(drop_target, |style| {
+                style
+                    .bg(rgb(c.accent))
+                    .text_color(rgb(OPEN_ROW_TEXT_ON_DARK))
+            })
             .child(
                 div()
                     .id("explorer-root-name")
@@ -259,6 +285,24 @@ impl SlateApp {
                         }
                     }),
             )
+            .on_mouse_move(move |event, _window, cx| {
+                // Issue #115: only a held-button move (an external drag,
+                // gpui-0.3.0 `src/window.rs:6683-6696`) highlights.
+                if event.pressed_button.is_some() {
+                    if let Some(root) = root_hover.clone() {
+                        entity_hover
+                            .update(cx, move |this, cx| this.begin_external_drag_hover(root, cx));
+                    }
+                }
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                if let Some(root) = drop_root.clone() {
+                    let sources = paths.paths().to_vec();
+                    entity_drop.update(cx, move |this, cx| {
+                        this.copy_external_paths(root, sources, cx)
+                    });
+                }
+            })
             .into_any_element()
     }
 
@@ -357,17 +401,36 @@ impl SlateApp {
     /// opens the context menu (decision #11, option C) via `on_aux_click`
     /// — gpui dispatches only left-button clicks to `on_click`, so the
     /// `is_secondary` check inside it would never fire.
+    ///
+    /// Issue #115: the row is an external drag-and-drop target — files
+    /// and folders dragged from the OS file manager copy into it via
+    /// [`ExternalPaths`] drops, a drag hovering the row highlights it
+    /// with the accent color, and a collapsed row auto-expands after
+    /// [`EXTERNAL_DROP_EXPAND_DWELL`].
     pub(crate) fn folder_row(&self, node: &DirNode, depth: usize) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
         let dir = node.path.clone();
         let entity_menu = entity.clone();
         let dir_menu = dir.clone();
+        // Issue #115: separate clones for the drag-hover listener, the
+        // drop listener, and the test probe — each closure owns its
+        // capture, like the `entity_menu`/`dir_menu` pair above.
+        let entity_hover = entity.clone();
+        let dir_hover = dir.clone();
+        let entity_drop = entity.clone();
+        let dir_drop = dir.clone();
+        let probe_dir = dir.clone();
         let expanded = self.expanded.contains(&node.path);
+        // Issue #115: accent highlight while an external drag hovers
+        // this row — the same `ThemeColors` source as the open-row
+        // tint, with the near-white label color for contrast.
+        let drop_target = self.drop_hover.as_ref() == Some(&node.path);
         let name = node.name.clone();
         let indent = ROW_PAD_LEFT + INDENT_STEP * depth as f32;
         div()
             .id(format!("folder-row-{}", node.path.display()))
+            .debug_selector(move || format!("folder-row-{}", probe_dir.display()))
             .flex()
             .flex_row()
             .items_center()
@@ -378,6 +441,11 @@ impl SlateApp {
             .rounded_sm()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(c.hover_wash)))
+            .when(drop_target, |style| {
+                style
+                    .bg(rgb(c.accent))
+                    .text_color(rgb(OPEN_ROW_TEXT_ON_DARK))
+            })
             .child(
                 div()
                     .id(format!("folder-chevron-{}", node.path.display()))
@@ -393,6 +461,25 @@ impl SlateApp {
                 let at = window.mouse_position();
                 entity_menu.update(cx, |this, cx| {
                     this.open_folder_menu(dir_menu.clone(), at, cx)
+                });
+            })
+            .on_mouse_move(move |event, _window, cx| {
+                // Issue #115: an external drag synthesizes mouse moves
+                // with the left button held (gpui-0.3.0
+                // `src/window.rs:6683-6696`); a plain hover carries no
+                // pressed button and must not highlight.
+                if event.pressed_button.is_some() {
+                    let target = dir_hover.clone();
+                    entity_hover.update(cx, move |this, cx| {
+                        this.begin_external_drag_hover(target, cx)
+                    });
+                }
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                let target = dir_drop.clone();
+                let sources = paths.paths().to_vec();
+                entity_drop.update(cx, move |this, cx| {
+                    this.copy_external_paths(target, sources, cx)
                 });
             })
             .into_any_element()
@@ -501,6 +588,66 @@ impl SlateApp {
                 }
             });
         row.into_any_element()
+    }
+
+    /// Issue #115: an external drag hovers a drop target — a
+    /// [`Self::folder_row`] folder, or the [`Self::explorer_header`]
+    /// (= the workspace root). Highlights the target and — when it is a
+    /// collapsed folder — arms the [`EXTERNAL_DROP_EXPAND_DWELL`]
+    /// auto-expand wake. Re-hovering the same target is a no-op (the
+    /// timer is not restarted); moving to a different target replaces
+    /// both the highlight and the pending wake (assigning
+    /// [`SlateApp::drop_hover_task`] drops the old task — the
+    /// `toast_task` cancellation pattern, issue #114).
+    pub(crate) fn begin_external_drag_hover(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.drop_hover.as_ref() == Some(&target) {
+            return;
+        }
+        self.drop_hover = Some(target.clone());
+        self.drop_hover_task = None;
+        if !self.expanded.contains(&target) {
+            self.drop_hover_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(EXTERNAL_DROP_EXPAND_DWELL)
+                    .await;
+                cx.update(|cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        // Expand only while this target is still the
+                        // hover target when the dwell elapses.
+                        if let Some(target) = this.drop_hover.clone() {
+                            if !this.expanded.contains(&target) {
+                                this.expanded.insert(target);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Issue #115: an external drag dropped `sources` onto the explorer
+    /// target `target` (a [`Self::folder_row`] folder, or the workspace
+    /// root from the [`Self::explorer_header`]). Copies through the pure
+    /// [`fs_ops`] helper, rescans the tree in place — the expansion
+    /// state and the selected folder survive, unlike
+    /// [`Self::set_workspace_root`], which resets both — and reports the
+    /// outcome through the shared toast (issue #114).
+    pub(crate) fn copy_external_paths(
+        &mut self,
+        target: PathBuf,
+        sources: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        // The drag is over: clear the highlight and its pending wake.
+        self.drop_hover = None;
+        self.drop_hover_task = None;
+        let summary = fs_ops::copy_into_target(&target, &sources);
+        if let Some(root) = self.workspace_root.clone() {
+            self.tree = Some(workspace::scan_tree(&root));
+        }
+        self.show_toast(fs_ops::summary_toast(&summary), cx);
     }
 
 }

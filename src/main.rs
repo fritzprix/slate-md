@@ -25,6 +25,7 @@ mod close_flow;
 mod doc;
 mod editor_highlight;
 mod editor_theme;
+mod fs_ops;
 mod link_routing;
 mod markdown;
 mod markdown_render;
