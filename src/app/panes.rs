@@ -65,6 +65,7 @@ impl SlateApp {
             return markdown_render::preview(
                 &blocks,
                 &palette,
+                self.reading_width,
                 &diagrams,
                 &surf,
                 &on_link,
@@ -75,7 +76,7 @@ impl SlateApp {
         }
         markdown_render::begin_render();
         let entity = self.entity.clone();
-        let mut column = markdown_render::measure_column(&palette, cx);
+        let mut column = markdown_render::measure_column(&palette, self.reading_width, cx);
         for (i, block) in blocks.iter().enumerate() {
             column = column.child(self.rendered_block_row(
                 i,
@@ -274,6 +275,7 @@ impl SlateApp {
                     .child(markdown_render::render_block(
                         block,
                         palette,
+                        self.reading_width,
                         diagrams,
                         surfaces,
                         on_link,

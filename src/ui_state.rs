@@ -1,0 +1,150 @@
+//! UI state persistence (issue #97).
+//!
+//! Pure logic: no GPUI dependency, fully unit-testable. The reading
+//! width preset persists to `<config>/ui-state.toml`
+//! ([`crate::recent::config_dir`]; precedent: `theme-state.toml`,
+//! issue #82). Persistence is best-effort: a failed save must never
+//! block the preset change, and a missing, unreadable, or invalid file
+//! leaves the caller on its default — the `Wide` preset (issue #97).
+//!
+//! Deliberately a separate file from `theme-state.toml`: `ThemeState`
+//! rejects unknown fields (`deny_unknown_fields`), so the reading
+//! width cannot live there without breaking the theme wire format
+//! (issue #97 keeps `theme-state.toml`'s format unchanged).
+
+use std::{fs, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+use crate::markdown_render::ReadingWidth;
+
+/// File name inside [`crate::recent::config_dir`].
+pub const UI_STATE_FILE: &str = "ui-state.toml";
+
+/// The persisted UI state: one field per setting so far (issue #97).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiState {
+    /// The reading width preset the rendered column and the figure
+    /// cards use.
+    pub reading_width: ReadingWidth,
+}
+
+impl Default for UiState {
+    /// The state a missing or invalid file leaves the caller with:
+    /// the `Wide` default (issue #97).
+    fn default() -> Self {
+        Self {
+            reading_width: ReadingWidth::default(),
+        }
+    }
+}
+
+impl UiState {
+    /// Load `<dir>/ui-state.toml`. A missing, unreadable, or invalid
+    /// file yields `None` — startup keeps the `Wide` default then
+    /// (issue #97), the `ThemeState::load` contract.
+    pub fn load(dir: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(dir.join(UI_STATE_FILE)).ok()?;
+        toml::from_str(&raw).ok()
+    }
+
+    /// Save to `<dir>/ui-state.toml`, creating the directory when
+    /// needed. Best-effort: callers ignore the error — a failed save
+    /// must never block the preset change (issue #97).
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let text = toml::to_string(self).map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+        })?;
+        fs::write(dir.join(UI_STATE_FILE), text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A unique-per-test directory under the OS temp dir, removed first
+    /// so each run starts clean (tests run in parallel threads) — the
+    /// `theme_state.rs` pattern.
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("slate-md-ui-state-tests")
+            .join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tmp_dir("round-trip");
+        let state = UiState {
+            reading_width: ReadingWidth::Compact,
+        };
+        state.save(&dir).unwrap();
+        assert_eq!(UiState::load(&dir), Some(state));
+        let wide = UiState::default();
+        wide.save(&dir).unwrap();
+        assert_eq!(UiState::load(&dir), Some(wide));
+    }
+
+    #[test]
+    fn load_returns_none_when_file_missing() {
+        let dir = tmp_dir("missing");
+        assert_eq!(UiState::load(&dir), None);
+    }
+
+    #[test]
+    fn load_returns_none_on_invalid_toml() {
+        let dir = tmp_dir("invalid");
+        fs::write(dir.join(UI_STATE_FILE), "this is not toml = =").unwrap();
+        assert_eq!(UiState::load(&dir), None);
+    }
+
+    #[test]
+    fn load_rejects_unknown_fields_and_variants() {
+        let dir = tmp_dir("strict");
+        fs::write(
+            dir.join(UI_STATE_FILE),
+            "reading_width = \"wide\"\nextra = 1\n",
+        )
+        .unwrap();
+        assert_eq!(UiState::load(&dir), None);
+        fs::write(dir.join(UI_STATE_FILE), "reading_width = \"ultra\"\n").unwrap();
+        assert_eq!(UiState::load(&dir), None);
+        // The serde names are the lowercase variant names — a
+        // capitalized variant is rejected, pinning the wire format.
+        fs::write(dir.join(UI_STATE_FILE), "reading_width = \"Wide\"\n").unwrap();
+        assert_eq!(UiState::load(&dir), None);
+    }
+
+    #[test]
+    fn load_accepts_the_documented_wire_format() {
+        let dir = tmp_dir("wire-format");
+        fs::write(dir.join(UI_STATE_FILE), "reading_width = \"comfortable\"\n").unwrap();
+        let state = UiState::load(&dir).expect("valid state file");
+        assert_eq!(state.reading_width, ReadingWidth::Comfortable);
+    }
+
+    #[test]
+    fn save_creates_missing_directories() {
+        let dir = tmp_dir("nested-parent").join("slate-md");
+        UiState::default().save(&dir).unwrap();
+        assert!(dir.join(UI_STATE_FILE).is_file());
+        assert_eq!(
+            UiState::load(&dir).unwrap().reading_width,
+            ReadingWidth::Wide
+        );
+    }
+
+    /// Issue #97: the default state is the `Wide` preset — a missing
+    /// or invalid file must land every surface on the 960px column.
+    #[test]
+    fn default_is_wide() {
+        assert_eq!(UiState::default().reading_width, ReadingWidth::Wide);
+    }
+}

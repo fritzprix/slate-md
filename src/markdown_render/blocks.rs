@@ -188,6 +188,25 @@ pub(crate) fn math_block(text: &str, ctx: &Ctx) -> AnyElement {
 /// themes without making the render cache theme-dependent. The 1px
 /// border uses the same background-padding trick as [`code_chrome`].
 pub(crate) fn figure_card(bytes: &Arc<[u8]>, ctx: &Ctx, mb: f32) -> AnyElement {
+    // Issue #97: the white card's cap follows the active reading width
+    // preset — under `Wide` it stops at the 960px column, under `Full`
+    // the cap comes off (`max_w_full`) so the card grows to the
+    // column. The `debug_selector` and the `img` cap below are the
+    // issue #95 mechanics and stay unchanged.
+    let mut card = div()
+        .bg(rgb(0xFFFFFF))
+        .rounded(px(7.0))
+        .p(px(12.0))
+        // Issue #95: headless layout tests read the card's
+        // bounds via `debug_bounds` (tests keep one figure
+        // per document; last write wins on duplicates).
+        // No-op outside test builds.
+        .debug_selector(|| "figure-card".to_string());
+    if let Some(cap) = ctx.width.cap() {
+        card = card.max_w(px(cap));
+    } else {
+        card = card.max_w_full();
+    }
     div()
         .mb(px(mb))
         .child(
@@ -196,31 +215,21 @@ pub(crate) fn figure_card(bytes: &Arc<[u8]>, ctx: &Ctx, mb: f32) -> AnyElement {
                 .p(px(1.0))
                 .rounded(px(8.0))
                 .child(
-                    div()
-                        .bg(rgb(0xFFFFFF))
-                        .rounded(px(7.0))
-                        .p(px(12.0))
-                        .max_w(px(COL_MAX))
-                        // Issue #95: headless layout tests read the card's
-                        // bounds via `debug_bounds` (tests keep one figure
-                        // per document; last write wins on duplicates).
-                        // No-op outside test builds.
-                        .debug_selector(|| "figure-card".to_string())
-                        .child(
-                            img(ImageSource::Image(Arc::new(Image::from_bytes(
-                                ImageFormat::Png,
-                                bytes.to_vec(),
-                            ))))
-                            // Issue #95: cap the image at the card's
-                            // content width so a wide Mermaid/PlantUML/
-                            // math PNG scales down inside the card
-                            // (aspect ratio preserved) instead of
-                            // overflowing at its intrinsic size. Never
-                            // `w_full`: that would also stretch the
-                            // height and distort narrow figures.
-                            .max_w_full(),
-                        )
-                        .into_any_element(),
+                    card.child(
+                        img(ImageSource::Image(Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            bytes.to_vec(),
+                        ))))
+                        // Issue #95: cap the image at the card's
+                        // content width so a wide Mermaid/PlantUML/
+                        // math PNG scales down inside the card
+                        // (aspect ratio preserved) instead of
+                        // overflowing at its intrinsic size. Never
+                        // `w_full`: that would also stretch the
+                        // height and distort narrow figures.
+                        .max_w_full(),
+                    )
+                    .into_any_element(),
                 )
                 .into_any_element(),
         )
@@ -248,6 +257,7 @@ pub(crate) fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
     let inner = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        width: ctx.width,
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,
         tight: false,
@@ -298,6 +308,7 @@ pub(crate) fn list_element(list: &Block, ctx: &Ctx) -> AnyElement {
     let tight_ctx = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        width: ctx.width,
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,
         tight: true,

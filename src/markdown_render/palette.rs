@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::plantuml::Diagrams;
 use crate::surfaces::Surfaces;
 
@@ -125,7 +127,47 @@ impl Palette {
 // ----- layout constants (mockup option A) -----
 
 /// 68ch measure cap at the 16px base size (mockup content column).
+/// Issue #97: this is the `Compact` reading width preset's cap.
 pub(crate) const COL_MAX: f32 = 544.0;
+
+/// Issue #97: the `Comfortable` preset's column cap.
+pub(crate) const COMFORTABLE_MAX: f32 = 760.0;
+
+/// Issue #97: the `Wide` preset's column cap — the new default.
+pub(crate) const WIDE_MAX: f32 = 960.0;
+
+/// Issue #97: the reading width preset for the rendered column. The
+/// cap applies to the measure column (`#md-column`) *and* the figure
+/// cards, so a wide Mermaid/PlantUML/math PNG grows with the column
+/// instead of stopping at the old 544px measure. Persisted to
+/// `<config>/ui-state.toml` by `crate::ui_state::UiState`; the wire
+/// format is the lowercase variant names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadingWidth {
+    /// The 544px 68ch mockup measure ([`COL_MAX`]).
+    Compact,
+    /// A 760px middle ground for diagram-heavy documents.
+    Comfortable,
+    /// The 960px default (issue #97).
+    #[default]
+    Wide,
+    /// No pixel cap: the column fills the pane inside the padding.
+    Full,
+}
+
+impl ReadingWidth {
+    /// The pixel cap this preset applies to the column and the figure
+    /// cards; `None` (`Full`) leaves the cap off.
+    pub fn cap(self) -> Option<f32> {
+        match self {
+            Self::Compact => Some(COL_MAX),
+            Self::Comfortable => Some(COMFORTABLE_MAX),
+            Self::Wide => Some(WIDE_MAX),
+            Self::Full => None,
+        }
+    }
+}
 
 /// Horizontal pane padding (app convention).
 pub(crate) const SIDE_PAD: f32 = 16.0;
@@ -169,6 +211,9 @@ pub(crate) const SERIF_CANDIDATES: &[&str] = &[
 pub(crate) struct Ctx<'a> {
     pub(crate) pal: &'a Palette,
     pub(crate) mono: &'a SharedString,
+    /// Issue #97: the active reading width preset — the figure card's
+    /// cap follows it instead of the hard-coded 544px measure.
+    pub(crate) width: ReadingWidth,
     /// Local PlantUML snapshot for this frame (issue #4): cached
     /// diagram images, per-source failures, and global degradation.
     pub(crate) diagrams: &'a Diagrams,
@@ -188,3 +233,29 @@ pub(crate) struct Ctx<'a> {
 }
 
 // ----- entry points -----
+
+#[cfg(test)]
+mod tests {
+    // Named imports, not `use super::*;` — the module glob reaches
+    // `gpui::*` through `markdown_render`, and gpui re-exports a `test`
+    // attribute macro that would hijack the `#[test]` below (the same
+    // trap `headless_tests.rs` documents).
+    use super::{COL_MAX, COMFORTABLE_MAX, ReadingWidth, WIDE_MAX};
+
+    /// Issue #97: the preset caps — the values the column and the
+    /// figure cards measure against.
+    #[test]
+    fn caps_match_the_presets() {
+        assert_eq!(ReadingWidth::Compact.cap(), Some(COL_MAX));
+        assert_eq!(ReadingWidth::Comfortable.cap(), Some(COMFORTABLE_MAX));
+        assert_eq!(ReadingWidth::Wide.cap(), Some(WIDE_MAX));
+        assert_eq!(ReadingWidth::Full.cap(), None);
+    }
+
+    /// Issue #97: `Wide` is the default — a missing `ui-state.toml`
+    /// must land every surface on the 960px column.
+    #[test]
+    fn wide_is_the_default() {
+        assert_eq!(ReadingWidth::default(), ReadingWidth::Wide);
+    }
+}

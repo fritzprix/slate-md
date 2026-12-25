@@ -236,9 +236,19 @@ impl Render for PreviewView {
         // handle this view's root tracks below.
         let on_link = self.link_dispatcher();
         self.split_store.reset_frame();
+        // Issue #97: the reading width preset comes from the shell —
+        // this cached view only rebuilds on its own notifies, and the
+        // shell's setter notifies it when the preset changes. A dead
+        // shell handle (never in practice) keeps the `Wide` default.
+        let width = self
+            .app
+            .upgrade()
+            .map(|app| app.read(cx).reading_width)
+            .unwrap_or_default();
         let column = markdown_render::column(
             &blocks,
             &palette,
+            width,
             &diagrams,
             &surf,
             &on_link,
