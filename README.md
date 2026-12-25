@@ -1,6 +1,6 @@
 # slate-md
 
-Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), featuring offline Mermaid, PlantUML, and LaTeX math rendering.
+Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), featuring offline Mermaid, PlantUML, and LaTeX math rendering, a Light/Dark + user-theme system, and a live settings panel.
 
 ## Features
 
@@ -8,13 +8,18 @@ Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), feat
   - **Split Edit** (`Ctrl/Cmd+1`) — 1:1 side-by-side source editor and live rendered preview with proportional scroll sync.
   - **Raw Markdown** (`Ctrl/Cmd+2`) — full-width Markdown source editor with syntax highlighting.
   - **Full Rendered** (`Ctrl/Cmd+3`) — full-width rendered document with click-to-edit inline block editing (splices only the edited block's byte range to keep file diffs minimal).
-- **Workspace file explorer** — 1:4 two-column layout showing `.md` / `.markdown` files, folder open, file creation (header button and folder context menu), open-file highlighting, and unsaved-changes confirmation before switching files or quitting.
+- **Workspace file explorer** — 1:4 two-column layout showing `.md` / `.markdown` files, folder open, recently opened folders when nothing is open, inline new-file input (no OS dialog), open-file highlighting, unsaved-changes confirmation before switching files or quitting, and collapse/expand with `Ctrl+B` / `⌘B` plus a splitter hover cue.
 - **CommonMark / GFM rendering** — headings, tables, task lists, strikethrough, blockquotes, lists, and syntax-highlighted fenced code blocks (`syntect` with pure-Rust `regex-fancy`).
 - **100% offline diagrams & math** — all rendering runs locally on background worker threads with SHA-256 content-hash caching (no network requests):
-  - **Mermaid** (` ```mermaid `) — pure-Rust headless rendering via `merman` + `merman-export` with bundled fonts.
+  - **Mermaid** (` ```mermaid `) — pure-Rust headless rendering via `merman` + `merman-export` with bundled fonts, plus a system-font fallback for Korean and emoji.
   - **LaTeX math** (`$...$` inline and `$$...$$` display) — pure-Rust rendering via `latex-rust` with embedded STIX Two Math font.
   - **PlantUML** (` ```plantuml `) — rendered natively in-process (`plantuml-core` + `resvg`, no JVM or `plantuml.jar` needed for the common diagram families), with a persistent local JVM daemon (`java -jar plantuml.jar -pipe -tpng`) as fallback for diagram types the native renderer lacks, and graceful degradation with a one-line hint when neither is available.
-- **Diagram zoom viewer** — click any rendered Mermaid or PlantUML diagram to inspect it in a modal overlay with 25%–400% zoom controls (`Escape` or `✕` to close).
+- **Diagram zoom viewer** — click any rendered Mermaid or PlantUML diagram to inspect it in a modal overlay that fits on open and fills the document column, with 25%–400% zoom controls (`Escape`, `✕`, or a backdrop click to close).
+- **Links in the preview** — click a rendered link to open it; relative links resolve against the document's folder.
+- **Themes** — built-in Light & Dark variants plus user themes in a validated TOML format (schema checks and WCAG contrast warnings). Switch from the mode bar's Light|Dark segment or the theme picker with hover preview; chrome, editor, syntax highlighting, and preview colors follow the active theme and persist across restarts.
+- **Settings panel** — a ⚙ button opens a right-side panel with live controls for reading width, theme, and Light/Dark.
+- **Reading-width presets** — the rendered column defaults to Wide (960px) with persisted Narrow / Regular / Wide presets.
+- **Smooth typing on long documents** — the preview is a cached child view, syntax highlighting runs in a debounced background pass, and Split Edit re-parses are debounced with a highlight cache.
 
 ## Keyboard Shortcuts
 
@@ -26,6 +31,7 @@ Lightweight native Markdown editor built with [GPUI](https://www.gpui.rs/), feat
 | Split Edit mode | `Ctrl+1` | `⌘1` |
 | Raw Markdown mode | `Ctrl+2` | `⌘2` |
 | Full Rendered mode | `Ctrl+3` | `⌘3` |
+| Toggle explorer | `Ctrl+B` | `⌘B` |
 | Quit | `Ctrl+Q` | `⌘Q` |
 | Dismiss menu / close zoom viewer | `Escape` | `Escape` |
 
@@ -53,7 +59,7 @@ Graphviz (`dot`) is optional on both paths: the native renderer uses a pure-Rust
 
 ### Pre-built Binaries
 
-Download the latest archive for Windows (`x86_64`), macOS (`aarch64` / `x86_64`), or Linux (`x86_64`) from [GitHub Releases](https://github.com/fritzprix/slate-md/releases).
+Download the latest release for your platform from [GitHub Releases](https://github.com/fritzprix/slate-md/releases): Windows `setup.exe` or portable `.zip`, macOS `.dmg` or `.tar.gz`, and Linux `AppImage`, `.deb`, or portable `.tar.gz`.
 
 > **Note:** Release binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may show a warning on first launch.
 
@@ -61,7 +67,7 @@ Download the latest archive for Windows (`x86_64`), macOS (`aarch64` / `x86_64`)
 
 #### Prerequisites
 
-- **Rust** (edition 2024): `Cargo.toml` declares MSRV `1.85`, while the committed `Cargo.lock` resolves `latex-rust 3.0.3` which requires **rustc ≥ 1.99** (`rustup update stable`). All Rust dependencies are pure Rust (no C/CMake toolchain required).
+- **Rust** (edition 2024): `Cargo.toml` declares MSRV `1.89`, while the committed `Cargo.lock` resolves `latex-rust 3.0.3` which requires **rustc ≥ 1.99** (`rustup update stable`). All Rust dependencies are pure Rust (no C/CMake toolchain required).
 - **Linux system libraries** (Ubuntu / Debian):
   ```bash
   sudo apt-get update
@@ -78,15 +84,18 @@ cargo run
 # Build an optimized release binary
 cargo build --release --locked
 
-# Check and run unit tests
+# Check and run tests — unit tests plus headless structural
+# UI tests (no display server required)
 cargo check && cargo test
 ```
 
 ## Architecture
 
-- **`src/main.rs` & `src/app/`** — GPUI application shell (two-column layout, mode bar, document top bar, file explorer, inline block editing, diagram zoom modal).
+- **`src/main.rs` & `src/app/`** — GPUI application shell (two-column layout, mode bar, document top bar, file explorer with collapse toggle, settings panel, theme picker, inline block editing, diagram zoom modal).
 - **Pure-logic core** (`src/doc.rs`, `src/view_mode.rs`, `src/workspace.rs`, `src/close_flow.rs`, `src/scroll_sync.rs`, `src/rendered.rs`, `src/markdown/`) — GPUI-free, unit-tested document, parser, and layout logic.
+- **Theme system** (`src/theme.rs`, `src/theme_manage.rs`, `src/theme_state.rs`, `src/editor_theme.rs`) — TOML schema, validation with contrast warnings, variant resolution, and editor color mapping.
 - **Rendering & background pipelines** (`src/markdown_render/`, `src/surfaces.rs`, `src/plantuml/`) — GPUI element rendering plus dedicated worker threads for Mermaid, LaTeX, and PlantUML with SHA-256 caching.
+- **Tests** — colocated unit tests plus a headless structural UI harness (`src/app/headless_tests.rs`) that boots the real app on gpui's test platform, so CI runs UI regressions without a display server.
 
 ## License
 
