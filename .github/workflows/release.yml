@@ -56,7 +56,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Issue #111: pinned to the glibc-2.39 LTS image on purpose —
+          # `ubuntu-latest` now carries glibc 2.43, which silently raised
+          # the minimum glibc of every shipped Linux binary and broke the
+          # v0.4.0 artifacts on Ubuntu 24.04 and older. CI tests stay on
+          # ubuntu-latest (they are not shipped).
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
           - os: windows-latest
