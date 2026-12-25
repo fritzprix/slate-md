@@ -127,6 +127,12 @@ impl ThemeColors {
 /// Vertical padding of the rendered surface (mockup `.rendered`: 40px).
 pub(crate) const PREVIEW_PADDING_Y: f32 = 40.0;
 
+/// Mode-bar height. Fixed so other layout math can reserve exactly this
+/// much chrome above the document column (issue #98: the zoom viewer's
+/// body-fit computation reads this constant instead of repeating the
+/// literal in `mode_bar`).
+pub(crate) const MODE_BAR_H: f32 = 46.0;
+
 impl SlateApp {
     /// ⌘Q / Ctrl+Q: confirm first when the document is dirty
     /// (decision #12); otherwise quit immediately.
@@ -218,7 +224,7 @@ impl SlateApp {
             ViewMode::ALL.iter().map(|mode| self.mode_button(*mode)).collect();
         div()
             .id("mode-bar")
-            .h(px(46.))
+            .h(px(MODE_BAR_H))
             .flex()
             .flex_row()
             .items_center()

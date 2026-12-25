@@ -24,6 +24,20 @@ pub(crate) const MIN_EXPLORER: f32 = 160.0;
 
 pub(crate) const MAX_EXPLORER: f32 = 480.0;
 
+/// Explorer pane width for a total window width: the 20% fraction
+/// clamped to the usable range. `main_split` and the zoom viewer's
+/// body-fit computation (issue #98) share this so neither can drift.
+pub(crate) fn explorer_width(total_width: f32) -> f32 {
+    let wanted = total_width * EXPLORER_FRACTION;
+    if wanted < MIN_EXPLORER {
+        MIN_EXPLORER
+    } else if wanted > MAX_EXPLORER {
+        MAX_EXPLORER
+    } else {
+        wanted
+    }
+}
+
 /// Row indent: 16px per tree depth (issue #7 mockup: depth-0 folder rows
 /// sit at 6px, their files at 22px).
 pub(crate) const INDENT_STEP: f32 = 16.0;

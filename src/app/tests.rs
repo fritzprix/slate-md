@@ -1,5 +1,6 @@
+use super::explorer::explorer_width;
 use super::folder_menu::resolve_new_file_name;
-use super::zoom_viewer::zoom_step;
+use super::zoom_viewer::{png_dims, zoom_body_fit, zoom_step};
 
 #[test]
 fn zoom_steps_in_twenty_five_percent_increments() {
@@ -117,4 +118,49 @@ fn unparsable_chrome_color_falls_back_to_the_builtin() {
 
     assert_eq!(colors.accent, builtin.accent);
     assert_eq!(colors.surface, builtin.surface);
+}
+
+// ----- issue #98: zoom viewer geometry ---------------------------------
+
+/// A PNG header with the IHDR width/height at bytes 16..24 — the
+/// layout `png_dims` reads.
+fn fake_png(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    bytes.extend_from_slice(&13u32.to_be_bytes()); // IHDR length
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&w.to_be_bytes());
+    bytes.extend_from_slice(&h.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 8]); // rest of IHDR (unread)
+    bytes
+}
+
+#[test]
+fn png_dims_reads_ihdr_and_rejects_non_png() {
+    assert_eq!(png_dims(&fake_png(640, 480)), Some((640, 480)));
+    assert_eq!(png_dims(&fake_png(1, 1)), Some((1, 1)));
+    assert_eq!(png_dims(b"not a png at all, really not"), None);
+    // Truncated header: too short to hold the IHDR dimensions.
+    assert_eq!(png_dims(&fake_png(9, 9)[..24]), None);
+}
+
+#[test]
+fn zoom_body_fit_reserves_the_modal_chrome() {
+    // 1920×1080 test display: explorer 384, mode bar 46, backdrop
+    // inset 64, border 2, body padding 48, bar reserve 56.
+    let fit = zoom_body_fit(1920.0, 1080.0);
+    assert!((fit.width - 1422.0).abs() < 0.01, "width {}", fit.width);
+    assert!((fit.height - 864.0).abs() < 0.01, "height {}", fit.height);
+    // Grows with the window; never negative on a tiny one.
+    let big = zoom_body_fit(2560.0, 1440.0);
+    assert!(big.width > fit.width && big.height > fit.height);
+    let tiny = zoom_body_fit(100.0, 100.0);
+    assert!(tiny.width >= 1.0 && tiny.height >= 1.0);
+}
+
+#[test]
+fn explorer_width_clamps_the_fraction() {
+    // The shared formula `main_split` and `zoom_body_fit` read.
+    assert!((explorer_width(1920.0) - 384.0).abs() < 0.01);
+    assert!((explorer_width(400.0) - 160.0).abs() < 0.01);
+    assert!((explorer_width(4000.0) - 480.0).abs() < 0.01);
 }
