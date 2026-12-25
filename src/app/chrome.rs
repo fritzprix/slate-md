@@ -716,3 +716,68 @@ impl SlateApp {
     }
 
 }
+
+// ----- shared bottom-right toast (issue #114) ---------------------------
+//
+// One reusable transient notice for the whole shell: `show_toast` sets
+// the message and arms an auto-dismiss timer; `toast_notice` renders it
+// as a small themed panel pinned bottom-right, painted above every
+// other child. Issues #115/#116 (drag-and-drop feedback) reuse the same
+// state and renderer through `show_toast`.
+
+/// How long a toast stays on screen before its auto-dismiss timer
+/// clears it. A replacement toast restarts the window.
+pub(crate) const TOAST_DISMISS: Duration = Duration::from_secs(3);
+
+/// The toast copy for clicking a non-Markdown file row (issue #114):
+/// the editor opens Markdown only, so the click explains instead.
+pub(crate) const TOAST_NOT_MARKDOWN: &str = "Markdown-only editor";
+
+impl SlateApp {
+    /// Issue #114: show the shared toast with `message` bottom-right,
+    /// auto-dismissed after [`TOAST_DISMISS`]. Calling this while a
+    /// toast is visible replaces the message and restarts the window —
+    /// assigning the new task drops (and thereby cancels) the previous
+    /// wake, the same one-pending-task pattern `PreviewView::stamp_edit`
+    /// uses for the preview debounce (issue #71).
+    pub(crate) fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(message.into());
+        self.toast_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(TOAST_DISMISS).await;
+            cx.update(|cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.toast = None;
+                    cx.notify();
+                });
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The toast overlay: a small themed panel pinned bottom-right
+    /// (16px margins), styled from [`ThemeColors`] like the rest of the
+    /// chrome. Deliberately no click handler and no `occlude` — the
+    /// notice informs; it must not swallow clicks meant for the content
+    /// under it.
+    pub(crate) fn toast_notice(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let message = self.toast.clone().unwrap_or_default();
+        div()
+            .id("toast-notice")
+            .debug_selector(|| "toast-notice".to_string())
+            .absolute()
+            .bottom(px(16.))
+            .right(px(16.))
+            .max_w(px(420.))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .bg(rgb(c.surface))
+            .text_color(rgb(c.ink))
+            .text_sm()
+            .child(message)
+            .into_any_element()
+    }
+}

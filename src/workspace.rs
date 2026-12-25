@@ -1,10 +1,13 @@
 //! Workspace tree scan for the file explorer (issue #7): the expandable
-//! directory tree the explorer panel renders, listing only Markdown files.
+//! directory tree the explorer panel renders.
 //!
-//! Scan rules match the flat list the shell used before (issues #1/#6):
-//! `.md`/`.markdown` files (case-insensitive), directories whose names
-//! start with a dot are skipped, symlinked entries are skipped (symlink
-//! cycles cannot hang the scan), and results are sorted for a stable order.
+//! Scan rules (issue #114 widens the file rule): every non-hidden,
+//! non-symlinked regular file is listed — not just `.md`/`.markdown`
+//! (case-insensitive) — because the explorer shows the whole folder and
+//! greys the rows this editor cannot open (issue #114). Directories and
+//! files whose names start with a dot are skipped (`.git`, `.DS_Store`,
+//! ...), symlinked entries are skipped (symlink cycles cannot hang the
+//! scan), and results are sorted for a stable order.
 //!
 //! Pure logic: no GPUI dependency, fully unit-testable.
 
@@ -36,7 +39,10 @@ pub struct DirNode {
     /// directories are listed too — the explorer shows the folder
     /// structure, not just folders that happen to hold Markdown files.
     pub subdirs: Vec<DirNode>,
-    /// Markdown files directly inside this directory, sorted by path.
+    /// Non-hidden, non-symlinked regular files directly inside this
+    /// directory, sorted by path. Issue #114: non-Markdown files are
+    /// listed too — the explorer greys those rows and explains the
+    /// click instead of opening them.
     pub files: Vec<PathBuf>,
 }
 
@@ -96,7 +102,16 @@ fn fill_dir(dir: &Path, node: &mut DirNode) {
             };
             fill_dir(&path, &mut child);
             subdirs.push(child);
-        } else if is_markdown_file(&path) {
+        } else if file_type.is_file() {
+            // Issue #114: every regular file is listed, not just
+            // Markdown — the explorer greys the non-Markdown rows and
+            // explains their click. Hidden files (.DS_Store,
+            // .gitignore, ...) stay out of the tree, the same rule the
+            // hidden directories above follow.
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
             files.push(path);
         }
     }
@@ -138,13 +153,15 @@ mod tests {
         assert!(!is_markdown_file(Path::new("a.mdp")));
     }
 
+    /// Issue #114: the tree lists every non-hidden file — `c.txt` sits
+    /// next to the Markdown files — plus the folder structure.
     #[test]
-    fn tree_lists_markdown_files_and_subdirs_only() {
+    fn tree_lists_all_files_and_subdirs() {
         let root = temp_tree("basic");
         fs::create_dir_all(root.join("sub").join("deep")).unwrap();
         touch(&root.join("a.md"));
         touch(&root.join("b.markdown"));
-        touch(&root.join("c.txt")); // not markdown
+        touch(&root.join("c.txt")); // issue #114: listed too
         touch(&root.join("D.MD")); // uppercase extension still counts
         touch(&root.join("sub").join("d.md"));
         touch(&root.join("sub").join("deep").join("e.markdown"));
@@ -163,7 +180,7 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(root_files, vec!["D.MD", "a.md", "b.markdown"]);
+        assert_eq!(root_files, vec!["D.MD", "a.md", "b.markdown", "c.txt"]);
 
         let sub = tree.subdirs.iter().find(|s| s.name == "sub").unwrap();
         assert_eq!(sub.files.len(), 1);
@@ -205,19 +222,50 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    /// Issue #114: hidden files stay out of the tree — including a
+    /// dotfile with a Markdown extension (the hidden rule applies to
+    /// files, not just directories) — while every visible file is
+    /// listed regardless of extension.
+    #[test]
+    fn hidden_files_are_skipped() {
+        let root = temp_tree("hidden-files");
+        touch(&root.join("visible.md"));
+        touch(&root.join("note.txt"));
+        touch(&root.join(".DS_Store"));
+        touch(&root.join(".gitignore"));
+        touch(&root.join(".notes.md"));
+
+        let tree = scan_tree(&root);
+        let names: Vec<String> = tree
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["note.txt", "visible.md"]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinked_entries_are_skipped() {
         let root = temp_tree("symlink");
         fs::create_dir_all(root.join("sub")).unwrap();
         touch(&root.join("real.md"));
+        touch(&root.join("note.txt")); // issue #114: non-Markdown, listed
         std::os::unix::fs::symlink(root.join("sub"), root.join("link-dir")).unwrap();
         touch(&root.join("sub").join("inner.md"));
         std::os::unix::fs::symlink(root.join("real.md"), root.join("link.md")).unwrap();
 
         let tree = scan_tree(&root);
-        // The symlinked file is not listed...
-        assert_eq!(tree.files.len(), 1);
+        // The symlinked file is not listed, the regular non-Markdown
+        // file is (issue #114)...
+        let root_files: Vec<String> = tree
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(root_files, vec!["note.txt", "real.md"]);
         // ...the symlinked directory is not expanded...
         assert!(tree.subdirs.iter().all(|s| s.name != "link-dir"));
         // ...but the real directory still is.

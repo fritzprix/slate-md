@@ -279,8 +279,10 @@ impl SlateApp {
     }
 
     /// Recursive rows: subdirectories first (each followed by its own
-    /// expanded children), then Markdown files — the conventional explorer
-    /// order, each group sorted by name / path (`workspace::scan_tree`).
+    /// expanded children), then files — the conventional explorer order,
+    /// each group sorted by name / path (`workspace::scan_tree`). Issue
+    /// #114: the file group holds every non-hidden file; the non-Markdown
+    /// rows are muted by [`Self::file_row`].
     pub(crate) fn tree_rows(
         &self,
         node: &DirNode,
@@ -402,6 +404,12 @@ impl SlateApp {
     /// row's right edge. Clicking opens the file through the shell's
     /// [`Self::request_open_file`] (single-pane model, decision #8: it
     /// replaces the current document; a dirty buffer confirms first).
+    ///
+    /// Issue #114: the scan lists every non-hidden file, so a row can
+    /// also be a file this editor cannot open. Non-Markdown rows get a
+    /// distinct ◇ glyph and a muted italic label, and their click shows
+    /// the shared "Markdown-only editor" toast (`show_toast`, chrome.rs)
+    /// instead of touching the document.
     pub(crate) fn file_row(
         &self,
         path: &Path,
@@ -418,8 +426,16 @@ impl SlateApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);
-        div()
+        // Issue #114: only Markdown rows open; the other listed files
+        // are muted, and their click explains via the shared toast.
+        let markdown = workspace::is_markdown_file(&path);
+        // The headless tests probe rows by this selector; the
+        // `debug_selector` closure owns its capture, so the path is
+        // cloned for it.
+        let probe_path = path.clone();
+        let mut row = div()
             .id(format!("file-row-{}", path.display()))
+            .debug_selector(move || format!("file-row-{}", probe_path.display()))
             .flex()
             .flex_row()
             .items_center()
@@ -444,9 +460,25 @@ impl SlateApp {
                         c.ink
                     }))
             })
-            .when(!is_open, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
-            .child("📄")
-            .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label))
+            .when(!is_open, |this| this.hover(|style| style.bg(rgb(c.hover_wash))));
+        if markdown {
+            row = row
+                .child("📄")
+                .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label));
+        } else {
+            // Issue #114: the non-Markdown indicator — a distinct glyph
+            // plus the muted italic label (`muted`, the chrome color
+            // the empty states use).
+            row = row.child("◇").child(
+                div()
+                    .id(format!("file-name-{}", path.display()))
+                    .flex_1()
+                    .italic()
+                    .text_color(rgb(c.muted))
+                    .child(label),
+            );
+        }
+        row = row
             .when(is_dirty_row, |this| {
                 this.child(
                     div()
@@ -458,11 +490,17 @@ impl SlateApp {
                 )
             })
             .on_click(move |_, window, cx| {
-                entity.update(cx, |this, cx| {
-                    this.request_open_file(path.clone(), window, cx)
-                })
-            })
-            .into_any_element()
+                if markdown {
+                    entity.update(cx, |this, cx| {
+                        this.request_open_file(path.clone(), window, cx)
+                    });
+                } else {
+                    // Issue #114: the click explains instead of opening —
+                    // the document stays exactly as it was.
+                    entity.update(cx, |this, cx| this.show_toast(TOAST_NOT_MARKDOWN, cx));
+                }
+            });
+        row.into_any_element()
     }
 
 }

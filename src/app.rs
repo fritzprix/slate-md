@@ -180,7 +180,8 @@ pub struct SlateApp {
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
-    /// expand/collapse, only `.md`/`.markdown` files are listed.
+    /// expand/collapse. Issue #114: every non-hidden file is listed —
+    /// the explorer greys the non-Markdown rows instead of hiding them.
     tree: Option<DirNode>,
     /// Directories the user has expanded (the root starts expanded).
     expanded: HashSet<PathBuf>,
@@ -222,6 +223,16 @@ pub struct SlateApp {
     /// meantime), and dropped by `open_file` when a different document
     /// is opened instead.
     pending_fragment: Option<(PathBuf, String)>,
+    /// Issue #114: the shared bottom-right toast message, if visible.
+    /// Set by `show_toast` (chrome.rs) with an auto-dismiss timer;
+    /// issues #115/#116 (drag-and-drop feedback) reuse the same state
+    /// and renderer.
+    toast: Option<String>,
+    /// Issue #114: the single pending toast auto-dismiss wake —
+    /// assigning a new task drops (and thereby cancels) the previous
+    /// one, the pattern `PreviewView::stamp_edit` uses for the preview
+    /// debounce (issue #71).
+    toast_task: Option<Task<()>>,
 }
 
 impl SlateApp {
@@ -358,6 +369,8 @@ impl SlateApp {
             },
             rendered_store: markdown_render::AnchorStore::new(ScrollHandle::new()),
             pending_fragment: None,
+            toast: None,
+            toast_task: None,
         }
     }
 
@@ -1050,6 +1063,12 @@ impl Render for SlateApp {
         }
         if let Some(dialog) = dialog {
             root = root.child(dialog);
+        }
+        // Issue #114: the shared toast is the last child — it paints
+        // above the menus and the dialog backdrop, pinned bottom-right
+        // by `toast_notice`'s absolute positioning.
+        if self.toast.is_some() {
+            root = root.child(self.toast_notice());
         }
         root
     }
