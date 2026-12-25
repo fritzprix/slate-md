@@ -61,7 +61,7 @@ use crate::theme_state::ThemeState;
 use crate::ui_state;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
-use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
+use crate::{CancelMenu, CloseFile, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
 
 use crate::close_flow::{
     decide_close, dialog_title, CloseDecision, CloseIntent, DialogChoice, PendingClose,
@@ -73,6 +73,7 @@ use crate::close_flow::{
 mod block_edit;
 mod chrome;
 mod explorer;
+mod file_menu;
 mod folder_menu;
 #[cfg(test)]
 mod headless_tests;
@@ -197,6 +198,11 @@ pub struct SlateApp {
     /// theme list, the per-file rescan errors, and the last operation
     /// message. `None` = menu closed.
     theme_menu: Option<ThemeMenu>,
+    /// Issue #113: the File dropdown (menu bar) is open.
+    file_menu_open: bool,
+    /// Issue #113: the "Open Recent ▸" submenu inside the File
+    /// dropdown is expanded. Reset whenever the dropdown closes.
+    recent_submenu_open: bool,
     /// Issue #66: the inline new-file input pending in the explorer —
     /// its target folder and single-line input state. `None` = no
     /// input open; the OS new-path dialog is gone.
@@ -338,6 +344,10 @@ impl SlateApp {
             pending_close: None,
             folder_menu: None,
             theme_menu: None,
+            // Issue #113: the File menu and its recent submenu start
+            // closed.
+            file_menu_open: false,
+            recent_submenu_open: false,
             pending_new_file: None,
             // Issue #63: load the recent-folders list at startup; an
             // unresolvable config dir (or missing/invalid file) leaves
@@ -353,11 +363,42 @@ impl SlateApp {
 
     // ----- actions -------------------------------------------------------
 
-    fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         // Issue #10: ⌘S during an inline block edit saves the spliced
         // source, so fold the open edit into the buffer first.
         self.commit_block_edit(window, cx);
         let _ = self.save_active(cx);
+    }
+
+    /// Issue #113: the Close File action — ⌘W / Ctrl+W and the File
+    /// menu's "Close File" row. A dirty document confirms first
+    /// (decision #12, extended by issue #113); a clean one returns to
+    /// the document empty state; with no document open the action is a
+    /// no-op (the menu row renders disabled regardless).
+    pub(crate) fn on_close_file(
+        &mut self,
+        _: &CloseFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Same fold-first contract as [`Self::on_quit`]: the dirty
+        // check must see an open inline block edit.
+        self.commit_block_edit(window, cx);
+        match decide_close(
+            CloseIntent::CloseDocument,
+            self.document.is_some(),
+            self.is_dirty(cx),
+        ) {
+            CloseDecision::Proceed => {
+                if self.document.is_some() {
+                    self.close_document(window, cx);
+                }
+            }
+            CloseDecision::Confirm(_) => {
+                self.pending_close = Some(PendingClose::CloseDocument);
+                cx.notify();
+            }
+        }
     }
 
     fn on_mode_split(&mut self, _: &ModeSplit, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,8 +423,8 @@ impl SlateApp {
     /// it without creating a file), then the diagram zoom viewer when
     /// it is open (issue #12 — the topmost overlay, and the document
     /// was never touched), otherwise dismisses the folder context menu
-    /// (issue #7, decision #11) or the theme picker (issue #91) and
-    /// commits an open inline block edit
+    /// (issue #7, decision #11), the theme picker (issue #91), or the
+    /// File menu (issue #113) and commits an open inline block edit
     /// (issue #10: "Blur / Escape / Ctrl-Cmd+Enter splices source back"
     /// — the hint line's "cancel" names leaving edit mode; the splice
     /// is the result).
@@ -406,6 +447,9 @@ impl SlateApp {
         self.commit_block_edit(window, cx);
         self.close_folder_menu(cx);
         self.close_theme_menu(cx);
+        // Issue #113: the File dropdown (and its recent submenu) closes
+        // with the other overlays.
+        self.close_file_menu(cx);
     }
 
     /// Mode bar buttons and ⌘1/⌘2/⌘3 keycaps switch the pane instantly
@@ -520,13 +564,16 @@ impl SlateApp {
             self.is_dirty(cx),
         ) {
             CloseDecision::Proceed => self.open_file(path, window, cx),
-            CloseDecision::Confirm(CloseIntent::OpenFile(target)) => {
-                self.pending_close = Some(PendingClose::SwitchTo(target));
-                cx.notify();
-            }
-            CloseDecision::Confirm(CloseIntent::Quit) => {
-                // Not produced by the open-file path; kept exhaustive.
-                self.pending_close = Some(PendingClose::Quit);
+            CloseDecision::Confirm(intent) => {
+                // The open-file path only produces the first two; the
+                // issue #113 intents are mapped so the match stays
+                // exhaustive without a catch-all.
+                self.pending_close = Some(match intent {
+                    CloseIntent::OpenFile(target) => PendingClose::SwitchTo(target),
+                    CloseIntent::Quit => PendingClose::Quit,
+                    CloseIntent::CloseDocument => PendingClose::CloseDocument,
+                    CloseIntent::SwitchFolder(dir) => PendingClose::SwitchFolder(dir),
+                });
                 cx.notify();
             }
         }
@@ -614,6 +661,34 @@ impl SlateApp {
         // them); clear the window and force a fresh parse for the
         // newly opened file, and notify the cached preview view so it
         // re-renders the new document without waiting for a pause.
+        self.preview_view.update(cx, |pv, cx| {
+            pv.last_edit_at = None;
+            pv.parse_now = true;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Issue #113: close the open document — the [`Self::on_close_file`]
+    /// Proceed path and the dialog's resolution
+    /// (`complete_close`). Reverses [`Self::open_file`]: empty buffer,
+    /// the document empty state, document-bound overlays dismissed.
+    pub(crate) fn close_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Idempotent guard like `open_file`: fold any open inline
+        // block edit before the buffer is cleared.
+        self.commit_block_edit(window, cx);
+        self.document = None;
+        // Issue #12: the zoom viewer belongs to the document.
+        self.zoom_viewer = None;
+        self.hovered_block = None;
+        // Issue #64: a queued fragment targets the closing document.
+        self.pending_fragment = None;
+        self.editor_state.update(cx, |state, state_cx| {
+            state.set_value(String::new(), window, state_cx);
+        });
+        // Mirror `open_file`'s preview refresh: the empty state shows
+        // regardless of mode, but the cached preview must drop the old
+        // document's parse tree.
         self.preview_view.update(cx, |pv, cx| {
             pv.last_edit_at = None;
             pv.parse_now = true;
@@ -848,6 +923,10 @@ impl Render for SlateApp {
             self.editor_gutter = editor_theme::gutter_style(variant);
         }
         let mode_bar = self.mode_bar(variant);
+        // Issue #113: the 30px in-window menu bar renders above the
+        // mode bar — the `File` trigger lives here; the dropdown
+        // itself is an overlay added to the root below.
+        let menu_bar = self.menu_bar();
         // The rendered preview (issue #2) is built once per frame for the
         // modes that show it; other modes pass `None` and stay
         // allocation-free. Issue #71: Split Edit embeds the preview as
@@ -907,6 +986,13 @@ impl Render for SlateApp {
         } else {
             None
         };
+        // Issue #113: the File dropdown renders in the same stack —
+        // above the shell, below the dialog.
+        let file_menu_overlay = if self.file_menu_open {
+            Some(self.file_menu_overlay())
+        } else {
+            None
+        };
         let dialog = if self.pending_close.is_some() {
             Some(self.close_dialog())
         } else {
@@ -924,6 +1010,8 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_open_folder))
             .on_action(cx.listener(Self::on_new_file))
             .on_action(cx.listener(Self::on_save))
+            // Issue #113: ⌘W / Ctrl+W closes the document.
+            .on_action(cx.listener(Self::on_close_file))
             .on_action(cx.listener(Self::on_mode_split))
             .on_action(cx.listener(Self::on_mode_raw))
             .on_action(cx.listener(Self::on_mode_rendered))
@@ -931,6 +1019,7 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_cancel_menu))
             // Issue #99: Ctrl/Cmd+B toggles the explorer.
             .on_action(cx.listener(Self::on_toggle_explorer));
+        root = root.child(menu_bar.into_any_element());
         root = root.child(mode_bar);
         // Issue #100 item 2: the main split and the Settings panel
         // share one flex row under the mode bar. The panel is a fixed
@@ -954,6 +1043,9 @@ impl Render for SlateApp {
             root = root.child(menu);
         }
         if let Some(menu) = theme_menu_overlay {
+            root = root.child(menu);
+        }
+        if let Some(menu) = file_menu_overlay {
             root = root.child(menu);
         }
         if let Some(dialog) = dialog {

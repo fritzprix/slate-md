@@ -65,12 +65,40 @@ impl SlateApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(dir) = paths.first().cloned() {
                     cx.update(|cx| {
-                        let _ = entity.update(cx, |this, cx| this.set_workspace_root(dir, cx));
+                        // Issue #113: the prompt's resolution routes
+                        // through the dirty-document guard like the
+                        // File menu's recent rows — the async context
+                        // carries no `Window`, and the switch destroys
+                        // no buffer, so none is needed.
+                        let _ = entity.update(cx, |this, cx| this.request_switch_folder(dir, cx));
                     });
                 }
             }
         })
         .detach();
+    }
+
+    /// Issue #113: switch the workspace with the dirty-document guard
+    /// (decision #12, extended): a dirty document confirms first via
+    /// the unsaved-changes dialog; a clean or absent one switches at
+    /// once. The open document *survives* the switch — this confirmation
+    /// guards the context change, not a buffer replacement — so no
+    /// inline block edit is folded first (nothing is destroyed; the
+    /// check reads the buffer as it stands, unlike [`Self::on_quit`]).
+    /// Used by `Open Folder…` (explorer empty state, mode-bar shortcut,
+    /// and the File menu row) and the File menu's `Open Recent ▸` rows.
+    pub(crate) fn request_switch_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        match decide_close(
+            CloseIntent::SwitchFolder(dir.clone()),
+            self.document.is_some(),
+            self.is_dirty(cx),
+        ) {
+            CloseDecision::Proceed => self.set_workspace_root(dir, cx),
+            CloseDecision::Confirm(_) => {
+                self.pending_close = Some(PendingClose::SwitchFolder(dir));
+                cx.notify();
+            }
+        }
     }
 
     pub(crate) fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {

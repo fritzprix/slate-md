@@ -39,14 +39,22 @@ pub fn dialog_title(file_name: &str) -> String {
 
 // ----- close/quit decision logic -----
 
-/// What triggered a document close: replacing it with another file
-/// (single-pane model, decision #8) or quitting the app (⌘Q / ✕).
+/// What triggered a close or context switch: replacing the document
+/// with another file (single-pane model, decision #8), quitting the
+/// app (⌘Q / ✕), closing the document back to the empty state
+/// (issue #113 `CloseFile`), or switching the workspace folder
+/// (issue #113 `Open Folder…` / `Open Recent ▸`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseIntent {
     /// Open `path`, replacing the current document.
     OpenFile(PathBuf),
     /// Quit the application.
     Quit,
+    /// Close the current document (issue #113).
+    CloseDocument,
+    /// Switch the workspace to this folder (issue #113); the open
+    /// document survives the switch.
+    SwitchFolder(PathBuf),
 }
 
 /// Outcome of [`decide_close`].
@@ -58,9 +66,13 @@ pub enum CloseDecision {
     Confirm(CloseIntent),
 }
 
-/// Decision #12 (option A): a dirty document is never replaced — and the
-/// app never quits — without an explicit per-file Save / Don't Save /
-/// Cancel dialog. A clean or absent document proceeds silently.
+/// Decision #12 (option A): a dirty document is never replaced, closed,
+/// left behind by a workspace switch, or quit without an explicit
+/// per-file Save / Don't Save / Cancel dialog. A clean or absent
+/// document proceeds silently. Issue #113 extends the guarded set with
+/// [`CloseIntent::CloseDocument`] and [`CloseIntent::SwitchFolder`];
+/// the decision itself stays intent-agnostic — it keys on the document
+/// state alone.
 pub fn decide_close(intent: CloseIntent, has_document: bool, dirty: bool) -> CloseDecision {
     match (has_document, dirty) {
         (false, _) | (true, false) => CloseDecision::Proceed,
@@ -86,6 +98,11 @@ pub enum PendingClose {
     SwitchTo(PathBuf),
     /// Quit the app once confirmed.
     Quit,
+    /// Close the document once confirmed (issue #113).
+    CloseDocument,
+    /// Switch the workspace folder once confirmed (issue #113); the
+    /// document survives the switch.
+    SwitchFolder(PathBuf),
 }
 
 #[cfg(test)]
@@ -161,11 +178,54 @@ mod tests {
     }
 
     #[test]
+    fn dirty_document_confirms_before_close_and_folder_switch() {
+        assert_eq!(
+            decide_close(CloseIntent::CloseDocument, true, true),
+            CloseDecision::Confirm(CloseIntent::CloseDocument)
+        );
+        let switch = CloseIntent::SwitchFolder("/w/other".into());
+        assert_eq!(
+            decide_close(switch.clone(), true, true),
+            CloseDecision::Confirm(switch)
+        );
+    }
+
+    #[test]
+    fn clean_document_proceeds_for_close_and_folder_switch() {
+        assert_eq!(
+            decide_close(CloseIntent::CloseDocument, true, false),
+            CloseDecision::Proceed
+        );
+        let switch = CloseIntent::SwitchFolder("/w/other".into());
+        assert_eq!(
+            decide_close(switch.clone(), false, false),
+            CloseDecision::Proceed
+        );
+        // Issue #113: Close File with nothing open and a folder switch
+        // from the empty state are both no-guards — the decision keys
+        // on the document state alone.
+        assert_eq!(
+            decide_close(CloseIntent::CloseDocument, false, false),
+            CloseDecision::Proceed
+        );
+    }
+
+    #[test]
     fn pending_close_variants_carry_their_target() {
         assert_eq!(
             PendingClose::SwitchTo("/w/a.md".into()),
             PendingClose::SwitchTo("/w/a.md".into())
         );
         assert_ne!(PendingClose::Quit, PendingClose::SwitchTo("/w/a.md".into()));
+        assert_eq!(PendingClose::CloseDocument, PendingClose::CloseDocument);
+        assert_ne!(PendingClose::CloseDocument, PendingClose::Quit);
+        assert_eq!(
+            PendingClose::SwitchFolder("/w/a".into()),
+            PendingClose::SwitchFolder("/w/a".into())
+        );
+        assert_ne!(
+            PendingClose::SwitchFolder("/w/a".into()),
+            PendingClose::SwitchTo("/w/a".into())
+        );
     }
 }

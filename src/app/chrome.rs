@@ -133,6 +133,10 @@ pub(crate) const PREVIEW_PADDING_Y: f32 = 40.0;
 /// literal in `mode_bar`).
 pub(crate) const MODE_BAR_H: f32 = 46.0;
 
+/// Issue #113: menu-bar height — the 30px in-window menu row above the
+/// mode bar; the File dropdown anchors its panel just below it.
+pub(crate) const MENU_BAR_H: f32 = 30.0;
+
 impl SlateApp {
     /// ⌘Q / Ctrl+Q: confirm first when the document is dirty
     /// (decision #12); otherwise quit immediately.
@@ -205,7 +209,63 @@ impl SlateApp {
         match pending {
             PendingClose::SwitchTo(path) => self.open_file(path, window, cx),
             PendingClose::Quit => cx.quit(),
+            // Issue #113: Close File and the workspace switch resolve
+            // through the same dialog. `close_document` folds an open
+            // block edit itself; the folder switch keeps the document
+            // open — nothing is destroyed, so the fold-first contract
+            // does not apply here (`request_switch_folder` decided on
+            // the buffer as it stands).
+            PendingClose::CloseDocument => self.close_document(window, cx),
+            PendingClose::SwitchFolder(dir) => self.set_workspace_root(dir, cx),
         }
+    }
+
+    /// Issue #113: the 30px in-window menu bar — the `File` trigger at
+    /// the left edge, above the mode bar. View/Help menus and the macOS
+    /// native menu bar are out of scope (issue #113); the row's chrome
+    /// reads `ThemeColors` like every other bar, so Light, Dark, and
+    /// custom themes all serve it.
+    pub(crate) fn menu_bar(&self) -> AnyElement {
+        let c = self.theme_colors;
+        div()
+            .id("menu-bar")
+            // Issue #113: test-build probe — the headless tests assert
+            // the 30px row and the trigger inside it.
+            .debug_selector(|| "menu-bar".to_string())
+            .h(px(MENU_BAR_H))
+            .flex()
+            .flex_row()
+            .items_center()
+            .px_2()
+            .bg(rgb(c.panel_bg))
+            .border_b_1()
+            .border_color(rgb(c.hairline))
+            .text_color(rgb(c.ink))
+            .child(self.file_trigger_button())
+            .into_any_element()
+    }
+
+    /// Issue #113: the `File` trigger — toggles the dropdown overlay
+    /// (file_menu.rs). Styled as a quiet menu-bar entry: no border,
+    /// hover wash; the wash persists while the menu is open so the
+    /// trigger reads as pressed.
+    pub(crate) fn file_trigger_button(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        let open = self.file_menu_open;
+        div()
+            .id("file-menu-trigger")
+            .debug_selector(|| "file-menu-trigger".to_string())
+            .px_2()
+            .py(px(2.))
+            .rounded_sm()
+            .cursor_pointer()
+            .text_sm()
+            .bg(rgb(if open { c.hover_wash } else { c.panel_bg }))
+            .hover(|style| style.bg(rgb(c.hover_wash)))
+            .child("File")
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.toggle_file_menu(cx)))
+            .into_any_element()
     }
 
     // ----- inline block editing (issue #10) --------------------------------

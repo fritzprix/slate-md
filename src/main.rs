@@ -50,6 +50,7 @@ actions!(
         OpenFolder,
         NewFile,
         SaveFile,
+        CloseFile,
         ModeSplit,
         ModeRaw,
         ModeRendered,
@@ -105,6 +106,11 @@ fn main() {
             KeyBinding::new("cmd-n", NewFile, None),
             KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("cmd-s", SaveFile, None),
+            // Close the open document (issue #113). A dirty document
+            // confirms first (decision #12); the File menu's "Close
+            // File" row dispatches the same action.
+            KeyBinding::new("cmd-w", CloseFile, None),
+            KeyBinding::new("ctrl-w", CloseFile, None),
             // View-mode switching (Ctrl/Cmd + 1..3). The keycaps inside
             // the mode buttons show the ⌘ notation from the mockups
             // (decision #1, option C); both platform modifiers work.
