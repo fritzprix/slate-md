@@ -261,6 +261,16 @@ jobs:
           </plist>
           EOF
           plutil -lint "$app/Info.plist"
+          # Issue #109: the macos-x86_64 entry cross-compiles, so the runner
+          # additionally holds the x86_64 target tree plus the host
+          # proc-macro tree on top of the restored cargo cache; two release
+          # runs died here with `hdiutil: create failed - No space left on
+          # device`. The .app bundle and the dist/ inputs are fully staged
+          # by now, and no later step in this job touches target/ or the
+          # cargo caches (only dist/* is uploaded), so reclaim the
+          # gigabytes hdiutil's UDZO temp space needs.
+          rm -rf target
+          rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git"
           hdiutil create -volname "slate-md" -srcfolder dmg-stage -ov -format UDZO \
             "dist/slate-md-${version}-${{ matrix.artifact }}.dmg"
           ls -lh dist/
