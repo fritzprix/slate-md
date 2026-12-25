@@ -23,7 +23,9 @@ pub struct CopySummary {
     /// Top-level items copied successfully (renamed ones included).
     pub copied: usize,
     /// `(original name, new name)` pairs of the items whose destination
-    /// name already existed and got a `" (2)"`-style suffix.
+    /// name already existed and got a `" (2)"`-style suffix — recorded
+    /// only when the copy actually succeeded (a clashing item that
+    /// fails is rolled back and lands in [`CopySummary::failed`] only).
     pub renamed: Vec<(String, String)>,
     /// Names of the items that could not be copied (guard rejection,
     /// missing source, or an I/O error).
@@ -42,7 +44,8 @@ pub struct CopySummary {
 ///   the extension instead of being overwritten;
 /// - a copy error is recorded in [`CopySummary::failed`] and the
 ///   remaining items still copy; a partially created destination is
-///   removed so a failed copy leaves nothing behind.
+///   removed so a failed copy leaves nothing behind, and the `" (2)"`
+///   rename is not recorded for it either.
 ///
 /// A target that cannot be canonicalized (vanished or unreadable) fails
 /// the whole drop: every source is recorded as failed.
@@ -85,16 +88,22 @@ fn copy_one(target: &Path, src: &Path, summary: &mut CopySummary) {
     let name = display_name(src);
     let plain = target.join(&name);
     let dest = unique_dest(&plain);
-    if dest != plain {
-        summary.renamed.push((name.clone(), display_name(&dest)));
-    }
     let result = if meta.is_dir() {
         copy_dir_recursive(&src, &dest)
     } else {
         fs::copy(src, &dest).map(|_| ())
     };
     match result {
-        Ok(()) => summary.copied += 1,
+        Ok(()) => {
+            // Gatekeeper G1 (PR #121): the clash rename is recorded only
+            // once the copy actually succeeded — an item that fails below
+            // is rolled back and must not linger in `renamed` alongside
+            // `failed`.
+            if dest != plain {
+                summary.renamed.push((name, display_name(&dest)));
+            }
+            summary.copied += 1;
+        }
         Err(_) => {
             // `dest` was freshly created by this call (unique_dest
             // guarantees it did not exist), so removing the partial
@@ -437,6 +446,52 @@ mod tests {
 
         assert_eq!(summary.copied, 0);
         assert_eq!(summary.failed, vec!["a.md".to_string(), "b.md".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Gatekeeper G1 (PR #121): a clashing item whose copy fails is
+    /// rolled back — the `" (2)"` rename must not linger in `renamed`
+    /// next to `failed`. The chmod-000 source makes `fs::copy` fail with
+    /// EACCES after `unique_dest` picked the suffixed name (unix only;
+    /// a root test run would bypass the permission bits).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_clashing_copy_is_not_recorded_as_renamed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("rollback");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        // The clash: `spec.md` exists, so the drop targets `spec (2).md`.
+        touch(&target.join("spec.md"), "original\n");
+
+        let src = root.join("src");
+        let unreadable = src.join("spec.md");
+        touch(&unreadable, "dropped\n");
+        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&unreadable, perms).unwrap();
+
+        let summary = copy_into_target(&target, &[unreadable.clone()]);
+
+        assert_eq!(summary.copied, 0);
+        assert!(
+            summary.renamed.is_empty(),
+            "the rolled-back clash must not linger in `renamed`: {:?}",
+            summary.renamed
+        );
+        assert_eq!(summary.failed, vec!["spec.md".to_string()]);
+        // The failed copy leaves nothing behind and the original survives.
+        assert!(!target.join("spec (2).md").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("spec.md")).unwrap(),
+            "original\n"
+        );
+
+        // Restore the mode so cleanup walks the tree anywhere.
+        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&unreadable, perms).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    Entity, ExternalPaths, FileDropEvent, Focusable, KeyBinding, Modifiers, Pixels, Point, Size,
-    TestAppContext, VisualTestContext, px,
+    Entity, ExternalPaths, FileDropEvent, Focusable, KeyBinding, Modifiers, MouseButton,
+    MouseMoveEvent, Pixels, Point, Size, TestAppContext, VisualTestContext, px,
 };
 use gpui_component::{Theme, ThemeMode};
 
@@ -3057,5 +3057,135 @@ fn drag_exit_clears_highlight_and_pending_expansion(cx: &mut TestAppContext) {
     let expanded = cx.update(|_, app_cx| app.read(app_cx).expanded.contains(&fx.docs));
     assert!(!expanded, "the cancelled wake never fired");
 
+    fx.cleanup();
+}
+
+/// Gatekeeper G2 (PR #121): an ordinary held-button mouse drag — no
+/// platform drag armed, `active_drag` is None — must not set
+/// `drop_hover`. Before the fix the move listeners armed the highlight
+/// on any held-button move and the render sweep cleared it again on the
+/// next frame, churning re-renders on splitter/selection drags across
+/// the explorer.
+#[gpui::test]
+fn held_button_move_without_an_active_drag_does_not_highlight(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let fx = DropFixture::new("115g2");
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.set_workspace_root(fx.dir.clone(), cx)
+        });
+    });
+    draw_frame(&app, cx);
+
+    let center = probe_center(
+        cx,
+        leak_selector(format!("folder-row-{}", fx.docs.display())),
+    );
+    // A left-button-held move with no platform drag behind it.
+    cx.simulate_event(MouseMoveEvent {
+        position: center,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    // The state is read before any render: the sweep would clear the
+    // highlight on the next frame, so only an immediate read can tell
+    // "never set" from "set and swept".
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert!(
+        hover.is_none(),
+        "an ordinary drag must not arm the drop highlight"
+    );
+
+    // Control: the same position with a platform drag armed does
+    // highlight — the G2 gate keeps the issue #115 behavior.
+    cx.simulate_event(FileDropEvent::Entered {
+        position: center,
+        paths: ExternalPaths([fx.note()].into_iter().collect()),
+    });
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert_eq!(
+        hover.as_ref(),
+        Some(&fx.docs),
+        "the armed drag still highlights"
+    );
+
+    cx.simulate_event(FileDropEvent::Exited);
+    draw_frame(&app, cx);
+    fx.cleanup();
+}
+
+/// Gatekeeper G3 (PR #121): an active drag moving off a folder row onto
+/// a rejected explorer area — a file row, then the empty space below
+/// the tree — clears the highlight and cancels the pending auto-expand
+/// wake. gpui keeps `active_drag` armed while the drag stays inside the
+/// window, so the render-time sweep never fires for this case.
+#[gpui::test]
+fn drag_over_rejected_explorer_areas_clears_highlight_and_wake(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let fx = DropFixture::new("115g3");
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.set_workspace_root(fx.dir.clone(), cx)
+        });
+    });
+    draw_frame(&app, cx);
+
+    let drag = |position: Point<Pixels>| FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([fx.note()].into_iter().collect()),
+    };
+
+    // Hover the collapsed `docs` row: highlight + pending wake.
+    let row = probe_center(
+        cx,
+        leak_selector(format!("folder-row-{}", fx.docs.display())),
+    );
+    cx.simulate_event(drag(row));
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert_eq!(hover.as_ref(), Some(&fx.docs));
+
+    // Move onto a file row — a rejected target inside the tree.
+    let file = probe_center(
+        cx,
+        leak_selector(format!("file-row-{}", fx.dir.join("a.md").display())),
+    );
+    cx.simulate_event(drag(file));
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert!(hover.is_none(), "a file row clears the stale highlight");
+
+    // Move onto the empty space below the tree — the pane's remaining
+    // area is covered by the flex-filled tree container.
+    let pane = cx.debug_bounds("explorer-pane").expect("pane probed");
+    let empty = Point::new(
+        px(px_f32(pane.origin.x) + px_f32(pane.size.width) / 2.0),
+        px(px_f32(pane.origin.y) + px_f32(pane.size.height) - 4.0),
+    );
+    cx.simulate_event(drag(empty));
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert!(hover.is_none(), "the empty tree space clears the highlight");
+
+    // Past both dwells: the cancelled wakes expanded nothing.
+    cx.background_executor
+        .advance_clock(EXTERNAL_DROP_EXPAND_DWELL + Duration::from_millis(200));
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let expanded = cx.update(|_, app_cx| app.read(app_cx).expanded.contains(&fx.docs));
+    assert!(!expanded, "the cancelled wake never fired");
+
+    // Control: re-hovering the folder row re-arms highlight and wake.
+    cx.simulate_event(drag(row));
+    let hover = cx.update(|_, app_cx| app.read(app_cx).drop_hover.clone());
+    assert_eq!(
+        hover.as_ref(),
+        Some(&fx.docs),
+        "re-hover re-arms the highlight"
+    );
+
+    cx.simulate_event(FileDropEvent::Exited);
+    draw_frame(&app, cx);
     fx.cleanup();
 }

@@ -288,11 +288,20 @@ impl SlateApp {
             .on_mouse_move(move |event, _window, cx| {
                 // Issue #115: only a held-button move (an external drag,
                 // gpui-0.3.0 `src/window.rs:6683-6696`) highlights.
-                if event.pressed_button.is_some() {
+                // Gatekeeper G2 (PR #121): an active platform drag must
+                // back the held button — an ordinary splitter/selection
+                // drag carries a pressed button but arms no `active_drag`,
+                // and highlighting for it only lets the render sweep
+                // clear it again (re-render churn).
+                if event.pressed_button.is_some() && cx.has_active_drag() {
                     if let Some(root) = root_hover.clone() {
                         entity_hover
                             .update(cx, move |this, cx| this.begin_external_drag_hover(root, cx));
                     }
+                    // The drag hover is handled here: stop the move from
+                    // bubbling on to the tree's rejected-area clear
+                    // listener (gatekeeper G3).
+                    cx.stop_propagation();
                 }
             })
             .on_drop::<ExternalPaths>(move |paths, _window, cx| {
@@ -312,12 +321,26 @@ impl SlateApp {
             Some(tree) => self.tree_rows(tree, 0, tint, dirty),
             None => Vec::new(),
         };
+        // Gatekeeper G3 (PR #121): the empty space around the tree rows
+        // is a rejected drop target — an active drag moving over it
+        // clears a stale folder highlight and cancels its pending
+        // auto-expand wake (gpui keeps `active_drag` armed while the
+        // drag stays inside the window, so the render sweep never
+        // fires). The row listeners stop propagation for handled
+        // drag-hover moves, so this only fires over the container's own
+        // background.
+        let entity = self.entity.clone();
         div()
             .id("explorer-tree")
             .flex_1()
             .flex_col()
             .overflow_y_scroll()
             .px_1()
+            .on_mouse_move(move |_event, _window, cx| {
+                if cx.has_active_drag() {
+                    entity.update(cx, |this, cx| this.clear_external_drag_hover(cx));
+                }
+            })
             .children(rows)
             .into_any_element()
     }
@@ -468,11 +491,18 @@ impl SlateApp {
                 // with the left button held (gpui-0.3.0
                 // `src/window.rs:6683-6696`); a plain hover carries no
                 // pressed button and must not highlight.
-                if event.pressed_button.is_some() {
+                // Gatekeeper G2 (PR #121): an active platform drag must
+                // back the held button — ordinary held-button drags arm
+                // no `active_drag` and would churn the render sweep.
+                if event.pressed_button.is_some() && cx.has_active_drag() {
                     let target = dir_hover.clone();
                     entity_hover.update(cx, move |this, cx| {
                         this.begin_external_drag_hover(target, cx)
                     });
+                    // The drag hover is handled here: stop the move from
+                    // bubbling on to the tree's rejected-area clear
+                    // listener (gatekeeper G3).
+                    cx.stop_propagation();
                 }
             })
             .on_drop::<ExternalPaths>(move |paths, _window, cx| {
@@ -507,6 +537,10 @@ impl SlateApp {
     ) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
+        // Gatekeeper G3 (PR #121): a second handle for the rejected-area
+        // drag-hover clear listener below (`entity` is moved into the
+        // click listener).
+        let entity_hover = self.entity.clone();
         let path = path.to_path_buf();
         let label = path
             .file_name()
@@ -587,6 +621,14 @@ impl SlateApp {
                     entity.update(cx, |this, cx| this.show_toast(TOAST_NOT_MARKDOWN, cx));
                 }
             });
+        // Gatekeeper G3 (PR #121): a file row is a rejected drop target —
+        // an active drag moving over it clears a stale folder highlight
+        // and cancels its pending auto-expand wake.
+        row = row.on_mouse_move(move |_event, _window, cx| {
+            if cx.has_active_drag() {
+                entity_hover.update(cx, |this, cx| this.clear_external_drag_hover(cx));
+            }
+        });
         row.into_any_element()
     }
 
@@ -624,6 +666,24 @@ impl SlateApp {
                 });
             }));
         }
+        cx.notify();
+    }
+
+    /// Issue #115 / gatekeeper G3 (PR #121): an active drag moved off a
+    /// drop target onto a rejected explorer area — a [`Self::file_row`]
+    /// or the empty space around the tree — while staying inside the
+    /// window. gpui keeps `active_drag` armed for the whole drag, so the
+    /// render-time sweep in `SlateApp::render` never fires; the stale
+    /// highlight and its pending auto-expand wake are cleared here
+    /// instead. A no-op (no `notify`) when nothing is hovered.
+    pub(crate) fn clear_external_drag_hover(&mut self, cx: &mut Context<Self>) {
+        if self.drop_hover.is_none() && self.drop_hover_task.is_none() {
+            return;
+        }
+        self.drop_hover = None;
+        // Dropping the task cancels the pending expansion (the
+        // `toast_task` pattern).
+        self.drop_hover_task = None;
         cx.notify();
     }
 
