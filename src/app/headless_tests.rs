@@ -38,7 +38,10 @@ use crate::theme_manage;
 use crate::theme_state::{THEME_STATE_FILE, ThemeState};
 use crate::ui_state::{UI_STATE_FILE, UiState};
 use crate::view_mode::ViewMode;
-use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
+use crate::{
+    CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile,
+    ToggleExplorer,
+};
 
 use super::{SlateApp, ThemeColors};
 
@@ -1030,6 +1033,110 @@ fn png_size(bytes: &[u8]) -> (u32, u32) {
 /// `Pixels` is opaque outside gpui; `f32::from` is its public accessor.
 fn px_f32(v: gpui::Pixels) -> f32 {
     f32::from(v)
+}
+
+// ----- issue #99: explorer collapse/expand ------------------------------
+//
+// Probe mechanics: the mode bar's toggle button, the explorer pane and
+// the document column carry `.debug_selector(...)`, so
+// `VisualTestContext::debug_bounds` reads their laid-out bounds after
+// `draw_frame`. A collapsed panel never paints, so its selector is
+// absent from the frame's per-frame bounds map — `debug_bounds`
+// returning `None` *is* the hidden assertion. The window is the
+// 1920×1080 test display: the explorer's default is 20% = 384 px.
+
+/// Issue #99 (acceptance 2): the ☰ button hides the explorer and the
+/// document column takes the freed width; a second click shows the
+/// explorer again at its previous width (the hidden panel keeps its
+/// preferred size in `ResizableState`).
+#[gpui::test]
+fn explorer_toggle_hides_and_restores(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    let pane = cx.debug_bounds("explorer-pane").expect("pane probed");
+    let pane_w = px_f32(pane.size.width);
+    assert!((pane_w - 384.0).abs() < 2.0, "default width {pane_w}");
+    let col_before = px_f32(
+        cx.debug_bounds("document-column")
+            .expect("column probed")
+            .size
+            .width,
+    );
+
+    click_center(cx, "explorer-toggle");
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-pane").is_none(),
+        "pane hidden after the toggle"
+    );
+    let col_after = px_f32(
+        cx.debug_bounds("document-column")
+            .expect("column probed")
+            .size
+            .width,
+    );
+    assert!(
+        col_after > col_before + 300.0,
+        "column widened: {col_before} -> {col_after}"
+    );
+
+    // Second click: back at the previous width.
+    click_center(cx, "explorer-toggle");
+    draw_frame(&app, cx);
+    let pane2 = cx.debug_bounds("explorer-pane").expect("pane restored");
+    let restored = px_f32(pane2.size.width);
+    assert!(
+        (restored - pane_w).abs() < 2.0,
+        "restored {restored} vs {pane_w}"
+    );
+}
+
+/// Issue #99 (acceptance 3 + test spec 2): both entry points toggle —
+/// the ☰ button click and the `ToggleExplorer` action behind the
+/// Ctrl/Cmd+B key bindings.
+#[gpui::test]
+fn explorer_toggle_button_and_shortcut(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-pane").is_some(),
+        "pane starts shown"
+    );
+
+    // The shortcut: the Ctrl/Cmd+B bindings dispatch this action.
+    cx.dispatch_action(ToggleExplorer);
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-pane").is_none(),
+        "action hides the pane"
+    );
+    cx.dispatch_action(ToggleExplorer);
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-pane").is_some(),
+        "second action shows it again"
+    );
+
+    // The button.
+    click_center(cx, "explorer-toggle");
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-pane").is_none(),
+        "button hides the pane"
+    );
+}
+
+/// Clicks the centre of whatever `selector` currently probes.
+fn click_center(cx: &mut VisualTestContext, selector: &'static str) {
+    let b = cx.debug_bounds(selector).expect("selector probed");
+    let center = Point::new(
+        px(px_f32(b.origin.x) + px_f32(b.size.width) / 2.0),
+        px(px_f32(b.origin.y) + px_f32(b.size.height) / 2.0),
+    );
+    cx.simulate_click(center, Modifiers::none());
 }
 
 /// A display-math source whose engine PNG is far wider than the 544px

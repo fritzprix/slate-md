@@ -16,6 +16,13 @@ rust-version = "1.89"
 # syntect theme.
 gpui = "0.3.0"
 gpui-component = { version = "1.0.0", features = ["syntect"] }
+# Issue #99: the resize-handle renderer types (ResizeHandleRenderer /
+# ResizeHandleContext / ResizeHandleState) are not re-exported by
+# gpui-component, so the stronger main-split hover cue names them
+# directly. Version-matched to the 1.0.0 gpui-component 1.0.0 already
+# resolves (Cargo.lock) — the issue #1 gpui ↔ gpui-component pin is
+# untouched.
+gpui-base = "1.0.0"
 
 # gpui_platform selects the native backend for the current target.
 # Feature set per the gpui.rs installation docs; Windows uses Win32 +

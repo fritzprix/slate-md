@@ -61,7 +61,7 @@ use crate::theme_state::ThemeState;
 use crate::ui_state;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
-use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
+use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
 
 use crate::close_flow::{
     decide_close, dialog_title, CloseDecision, CloseIntent, DialogChoice, PendingClose,
@@ -109,6 +109,10 @@ pub struct SlateApp {
     focus_handle: FocusHandle,
     /// Persists the user's drag sizes for the main 1:4 split.
     resize_state: Entity<ResizableState>,
+    /// Issue #99: the explorer is collapsed (hidden) — toggled by the
+    /// mode bar's ☰ button and Ctrl/Cmd+B. Not persisted (issue #99
+    /// keeps that out of scope).
+    explorer_collapsed: bool,
     /// The shared editing engine behind every editor surface.
     editor_state: Entity<EditorState>,
     /// Issue #81: the per-editor gutter override (line-number colors) for
@@ -287,6 +291,7 @@ impl SlateApp {
             entity: cx.entity(),
             focus_handle,
             resize_state,
+            explorer_collapsed: false,
             editor_state,
             editor_gutter: GutterStyle::default(),
             editor_variant: None,
@@ -637,7 +642,9 @@ impl SlateApp {
         let mut column = div()
             .id("document-column")
             // Issue #98: test-build probe for the zoom modal's fill
-            // assertions (no-op outside debug/test builds).
+            // assertions (no-op outside debug/test builds). Issue #99:
+            // the headless tests also read the column bounds to assert
+            // the toggle widens it.
             .debug_selector(|| "document-column".to_string())
             .size_full()
             .flex()
@@ -728,6 +735,25 @@ impl SlateApp {
     /// The main 1:4 split (issue #1; §5.1 "fixed by #1"): explorer 20%
     /// by default, draggable within a usable range. `preview` carries the
     /// issue #2 rendered preview for the modes that show it.
+    /// Issue #99: collapse or expand the explorer. A hidden panel
+    /// keeps its preferred size in [`ResizableState`] (gpui-base
+    /// `src/resizable/mod.rs` reports preferred sizes while a panel is
+    /// hidden), so expanding again restores the width the user had
+    /// before collapsing.
+    pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
+        self.explorer_collapsed = !self.explorer_collapsed;
+        cx.notify();
+    }
+
+    fn on_toggle_explorer(
+        &mut self,
+        _: &ToggleExplorer,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_explorer(cx);
+    }
+
     fn main_split(
         &self,
         window: &mut Window,
@@ -742,8 +768,19 @@ impl SlateApp {
 
         h_resizable("main-split")
             .with_state(&self.resize_state)
+            // Issue #99: the design system's default hover indicator
+            // (a 20px pill at 0.35 opacity, gpui-component
+            // `src/resizable.rs`) is hard to see against the
+            // explorer's own hairline border, so this group's handle
+            // wears a stronger hover cue. The hit area, cursor, drag
+            // and size range stay the built-in ones.
+            .with_handle_appearance(main_split_handle_appearance())
             .child(
                 resizable_panel()
+                    // Issue #99: collapsing hides the panel; the state
+                    // keeps its preferred size, so re-expanding
+                    // restores the user's width.
+                    .visible(!self.explorer_collapsed)
                     .size(px(explorer))
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
                     .child(self.explorer_pane(dark, dirty)),
@@ -871,7 +908,9 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_mode_raw))
             .on_action(cx.listener(Self::on_mode_rendered))
             .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_cancel_menu));
+            .on_action(cx.listener(Self::on_cancel_menu))
+            // Issue #99: Ctrl/Cmd+B toggles the explorer.
+            .on_action(cx.listener(Self::on_toggle_explorer));
         root = root.child(mode_bar).child(split);
         if let Some(menu) = menu_overlay {
             root = root.child(menu);
