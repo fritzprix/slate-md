@@ -267,8 +267,11 @@ impl SlateApp {
                     // Issue #91: the theme picker entry point sits in
                     // the right slot, left of the Light|Dark segment —
                     // the segment stays the only variant control.
+                    // Issue #100: the ⚙ Settings button closes the
+                    // row — [Themes] [Light | Dark] [⚙].
                     .child(self.theme_button())
-                    .child(self.variant_segment(variant)),
+                    .child(self.variant_segment(variant))
+                    .child(self.settings_button()),
             )
             .into_any_element()
     }
@@ -283,6 +286,7 @@ impl SlateApp {
         let entity = self.entity.clone();
         div()
             .id("theme-button")
+            .debug_selector(|| "theme-button".to_string())
             .flex()
             .items_center()
             .px_2()
@@ -331,6 +335,32 @@ impl SlateApp {
             .hover(|style| style.bg(rgb(c.hover_wash)))
             .child("☰")
             .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.toggle_explorer(cx)))
+            .into_any_element()
+    }
+
+    /// Issue #100 item 1: the `⚙` button — opens and closes the
+    /// right-side Settings panel. Styled exactly like `theme_button`
+    /// so the right slot reads as one control cluster; the top-bar
+    /// order stays [Themes] [Light | Dark] [⚙].
+    pub(crate) fn settings_button(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        div()
+            .id("settings-button")
+            .debug_selector(|| "settings-button".to_string())
+            .flex()
+            .items_center()
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.surface))
+            .cursor_pointer()
+            .text_xs()
+            .hover(|style| style.bg(rgb(c.hover_wash)))
+            .child("⚙")
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.toggle_settings(cx)))
             .into_any_element()
     }
 
