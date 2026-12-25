@@ -13,8 +13,14 @@
 //! `.md`/`.markdown` tree with the open-file row state and both
 //! create-file entry points (header button + folder context menu; Escape
 //! dismisses the menu via `CancelMenu`).
+//!
+//! Issue #117 adds command-line startup: `slate-md <path>...` parses in
+//! `src/cli.rs` (pure, unit-tested) before GPUI starts, so `--help`,
+//! `--version` and invalid paths exit without a window; a validated
+//! directory / Markdown-file target rides into `SlateApp::new_with_target`.
 
 mod app;
+mod cli;
 mod close_flow;
 mod doc;
 mod editor_highlight;
@@ -61,7 +67,33 @@ actions!(
 );
 
 fn main() {
-    application().run(|cx: &mut App| {
+    // Issue #117: CLI parsing runs before GPUI starts — `--help`,
+    // `--version` and invalid paths exit here without opening a window;
+    // only a validated `Run` action reaches `application()`.
+    let action = cli::parse_args(&std::env::args_os().skip(1).collect::<Vec<_>>());
+    let initial_target = match action {
+        cli::CliAction::Help => {
+            print!("{}", cli::USAGE);
+            std::process::exit(0);
+        }
+        cli::CliAction::Version => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        cli::CliAction::Fail(message) => {
+            eprintln!("slate-md: {message}");
+            std::process::exit(1);
+        }
+        cli::CliAction::Run { target, ignored } => {
+            // Multiple paths: the last one wins; the earlier ones are
+            // reported as ignored on stderr.
+            for path in &ignored {
+                eprintln!("slate-md: ignoring {} — the last path wins", path.display());
+            }
+            target
+        }
+    };
+    application().run(move |cx: &mut App| {
         // Initialize the gpui-component design system (themes, input
         // engine, menus, ...). Required before any component is rendered.
         gpui_component::init(cx);
@@ -156,7 +188,10 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let app = cx.new(|cx| SlateApp::new(window, cx));
+                // Issue #117: the validated CLI target (if any) rides
+                // into the startup constructor; `None` keeps the current
+                // empty-state startup.
+                let app = cx.new(|cx| SlateApp::new_with_target(window, cx, initial_target));
                 // Native title-bar close (✕): interrupt the close while a
                 // document is dirty and ask via the dialog; the dialog's
                 // Save / Don't Save finishes the quit. (⌘Q goes through
