@@ -76,5 +76,8 @@ entry and icon included). Portable: `slate-md-v0.4.0-linux-x86_64.tar.gz`.
 - **Unsigned binaries**: see caveats per platform above.
 - **Verify downloads** (optional): compare `sha256sum` of each asset against
   the checksums published with the release.
+- **Linux glibc floor**: Linux release binaries are built on Ubuntu 24.04 and
+  require **glibc ≥ 2.39** (Ubuntu 24.04 or newer; 22.04 and older are not
+  supported). Issue #111.
 - **From source**: Rust 1.89+ (`cargo build --release`); tests run headless
   (`cargo test`) with no display server required.
