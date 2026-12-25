@@ -17,6 +17,7 @@
 //! make the `#[test]` that `#[gpui::test]` generates resolve back to
 //! `#[gpui::test]` ("recursion limit reached while expanding `#[test]`").
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use gpui::{
 };
 use gpui_component::{Theme, ThemeMode};
 
+use crate::cli;
 use crate::close_flow::{DialogChoice, PendingClose};
 use crate::editor_theme;
 use crate::markdown_render::ReadingWidth;
@@ -2623,4 +2625,62 @@ fn open_recent_lists_and_switches_workspace(cx: &mut TestAppContext) {
     cleanup_temp_md(&file);
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
+}
+
+// ----- issue #117: CLI startup target ----------------------------------
+//
+// The parser itself is unit-tested in `src/cli.rs`; this startup test
+// drives the real `parse_args` → `SlateApp::new_with_target` path: the
+// validated Markdown file resolves to `{ parent root, file }`, and the
+// constructor applies it — explorer root + `RecentFolders` record +
+// document pane.
+
+/// Issue #117 (acceptance 2 + 3): `slate-md <file.md>` startup — the
+/// canonical parent directory becomes the explorer root (recorded in
+/// `RecentFolders`) and the file loads into the document pane.
+#[gpui::test]
+fn cli_target_startup_opens_root_and_document(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let dir = unique_temp_dir("cli117");
+    fs::create_dir_all(&dir).unwrap();
+    let md = dir.join("doc.md");
+    fs::write(&md, "# cli\n").unwrap();
+
+    // The real parser resolves the path (canonical root + file)...
+    let action = cli::parse_args(&[OsString::from(md.as_os_str())]);
+    let target = match action {
+        cli::CliAction::Run {
+            target: Some(target),
+            ignored,
+        } => {
+            assert!(ignored.is_empty());
+            target
+        }
+        other => panic!("expected a run target, got {other:?}"),
+    };
+
+    let (app, cx) =
+        cx.add_window_view(move |window, cx| SlateApp::new_with_target(window, cx, Some(target)));
+    draw_frame(&app, cx);
+
+    let root = fs::canonicalize(&dir).unwrap();
+    // `Document.path` holds the parser's canonical file path — on Windows
+    // that is a verbatim `\\?\` path, so compare canonical forms on both
+    // sides (canonicalize of the same input is idempotent).
+    let md_canonical = fs::canonicalize(&md).unwrap();
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.workspace_root.as_deref(), Some(root.as_path()));
+        assert_eq!(
+            shell.document.as_ref().map(|d| d.path.clone()),
+            Some(md_canonical)
+        );
+        assert!(
+            shell.recent.folders().contains(&root),
+            "root recorded in RecentFolders"
+        );
+    });
+    assert_eq!(editor_text(&app, cx), "# cli\n");
+
+    fs::remove_dir_all(&dir).ok();
 }

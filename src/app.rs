@@ -44,6 +44,7 @@ use gpui::*;
 use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, InputState};
 use gpui_component::{h_resizable, resizable_panel, ResizableState, Theme, ThemeMode};
 
+use crate::cli::CliTarget;
 use crate::doc::Document;
 use crate::editor_highlight;
 use crate::editor_theme;
@@ -372,6 +373,28 @@ impl SlateApp {
             toast: None,
             toast_task: None,
         }
+    }
+
+    /// Issue #117: startup constructor with the optional CLI target
+    /// `main` validated before GPUI started. `Some(target)` applies it
+    /// the same way the UI would: the canonical root becomes the
+    /// workspace root (recorded in [`recent::RecentFolders`] through
+    /// [`Self::set_workspace_root`]) and the Markdown file, when
+    /// present, opens in the document pane. `None` is exactly
+    /// [`Self::new`].
+    pub fn new_with_target(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        target: Option<CliTarget>,
+    ) -> Self {
+        let mut app = Self::new(window, cx);
+        if let Some(target) = target {
+            app.set_workspace_root(target.root, cx);
+            if let Some(file) = target.file {
+                app.open_file(file, window, cx);
+            }
+        }
+        app
     }
 
     // ----- actions -------------------------------------------------------
