@@ -281,16 +281,11 @@ jobs:
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications \
             AppDir/usr/share/icons/hicolor/256x256/apps toolbin
           cp "target/${{ matrix.target }}/release/slate-md" AppDir/usr/bin/
-          cat > AppDir/slate-md.desktop <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=slate-md
-          Comment=Lightweight native Markdown editor
-          Exec=slate-md
-          Icon=slate-md
-          Terminal=false
-          Categories=Utility;TextEditor;
-          EOF
+          # Issue #102: the desktop entry is a checked-in asset now (the
+          # .deb installs the same file); it carries
+          # StartupWMClass=slate-md so the shell groups the window
+          # (WM_CLASS on X11 / xdg app id on Wayland) with the entry.
+          cp assets/slate-md.desktop AppDir/slate-md.desktop
           # linuxdeploy requires the Icon= entry (hard error without it);
           # appimagetool needs the PNG at the AppDir root, named after
           # Icon=, to create .DirIcon itself. Ship the placeholder icon in

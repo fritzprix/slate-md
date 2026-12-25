@@ -34,6 +34,8 @@ mod ui_state;
 mod view_mode;
 mod workspace;
 
+use std::sync::Arc;
+
 use gpui::prelude::*;
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size};
 use gpui_component::{Theme, ThemeMode};
@@ -136,6 +138,15 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 focus: true,
                 show: true,
+                // Issue #102: desktop-shell identity + icon. `app_id` is
+                // written to WM_CLASS on X11 and passed to
+                // `xdg_toplevel.set_app_id` on Wayland — how the shell
+                // matches the installed `slate-md.desktop`
+                // (`StartupWMClass=slate-md`). `icon` feeds `_NET_WM_ICON`
+                // on X11. A decode failure yields `None`: the window
+                // still opens, iconless.
+                app_id: Some("slate-md".to_string()),
+                icon: load_window_icon(),
                 ..Default::default()
             },
             |window, cx| {
@@ -161,4 +172,31 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+/// Issue #102: decode the checked-in window icon for
+/// `WindowOptions.icon` (`Option<Arc<image::RgbaImage>>` → X11
+/// `_NET_WM_ICON`). The PNG is embedded at compile time, so a decode
+/// failure means a corrupt asset — never panic in the window path:
+/// return `None` and let the window open without an icon.
+fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
+    let decoded = image::load_from_memory_with_format(
+        include_bytes!("../assets/slate-md-icon.png"),
+        image::ImageFormat::Png,
+    )
+    .ok()?;
+    Some(Arc::new(decoded.into_rgba8()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #102: the embedded icon decodes to the 256×256 RGBA PNG
+    /// checked in at `assets/slate-md-icon.png`.
+    #[test]
+    fn window_icon_decodes_to_256x256() {
+        let icon = load_window_icon().expect("assets/slate-md-icon.png must decode");
+        assert_eq!(icon.dimensions(), (256, 256));
+    }
 }

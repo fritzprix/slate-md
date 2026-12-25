@@ -6634,6 +6634,7 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui_platform",
+ "image",
  "latex-rust",
  "merman",
  "merman-export",

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=slate-md
+Comment=Lightweight native Markdown editor
+Exec=slate-md
+Icon=slate-md
+Terminal=false
+Categories=Utility;TextEditor;
+StartupWMClass=slate-md
