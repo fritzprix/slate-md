@@ -276,7 +276,8 @@ jobs:
           # gigabytes hdiutil's UDZO temp space needs.
           rm -rf target
           rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git"
-          hdiutil create -volname "slate-md" -srcfolder dmg-stage -ov -format UDZO \
+          dmg_mb=$(( $(du -sm dmg-stage | awk '{print $1}') + 64 ))
+          hdiutil create -volname "slate-md" -srcfolder dmg-stage -size "${dmg_mb}m" -ov -format UDZO \
             "dist/slate-md-${version}-${{ matrix.artifact }}.dmg"
           ls -lh dist/
 
