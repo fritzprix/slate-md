@@ -2664,12 +2664,16 @@ fn cli_target_startup_opens_root_and_document(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
 
     let root = fs::canonicalize(&dir).unwrap();
+    // `Document.path` holds the parser's canonical file path — on Windows
+    // that is a verbatim `\\?\` path, so compare canonical forms on both
+    // sides (canonicalize of the same input is idempotent).
+    let md_canonical = fs::canonicalize(&md).unwrap();
     cx.update(|_, app_cx| {
         let shell = app.read(app_cx);
         assert_eq!(shell.workspace_root.as_deref(), Some(root.as_path()));
         assert_eq!(
             shell.document.as_ref().map(|d| d.path.clone()),
-            Some(md.clone())
+            Some(md_canonical)
         );
         assert!(
             shell.recent.folders().contains(&root),
