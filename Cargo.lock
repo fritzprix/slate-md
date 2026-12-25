@@ -6631,6 +6631,7 @@ version = "0.3.0"
 dependencies = [
  "fontdb 0.24.0",
  "gpui",
+ "gpui-base",
  "gpui-component",
  "gpui_platform",
  "latex-rust",

@@ -44,7 +44,17 @@ use app::SlateApp;
 // Keyboard-driven actions, bound below. `None` context = application-wide.
 actions!(
     slate_md,
-    [OpenFolder, NewFile, SaveFile, ModeSplit, ModeRaw, ModeRendered, QuitApp, CancelMenu]
+    [
+        OpenFolder,
+        NewFile,
+        SaveFile,
+        ModeSplit,
+        ModeRaw,
+        ModeRendered,
+        QuitApp,
+        CancelMenu,
+        ToggleExplorer
+    ]
 );
 
 fn main() {
@@ -102,6 +112,17 @@ fn main() {
             KeyBinding::new("cmd-2", ModeRaw, None),
             KeyBinding::new("ctrl-3", ModeRendered, None),
             KeyBinding::new("cmd-3", ModeRendered, None),
+            // Explorer collapse/expand (issue #99). Cmd+B is the macOS
+            // entry point next to the mode bar's ☰ button; Ctrl+B is
+            // scoped to Linux/Windows because gpui-base's Input context
+            // binds ctrl-b to MoveLeft in a focused macOS editor, and
+            // app-level bindings win equal-depth keymap ties by
+            // registration order (gpui 0.3.0 `src/keymap.rs` — the last
+            // binding added is the highest-precedence one), which would
+            // silently steal cursor-left from every macOS editor.
+            KeyBinding::new("cmd-b", ToggleExplorer, None),
+            #[cfg(not(target_os = "macos"))]
+            KeyBinding::new("ctrl-b", ToggleExplorer, None),
             // Quit (⌘Q). A dirty document confirms first (decision #12).
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),

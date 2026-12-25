@@ -1,9 +1,13 @@
-use gpui::{
-    div, px, rgb, AnyElement, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Styled, Window,
-};
-use gpui_component::input::Input;
+use std::rc::Rc;
+
 use super::*;
+use gpui::{
+    AnyElement, App, Axis, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled,
+    Window, div, px, rgb,
+};
+use gpui_base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
+use gpui_component::input::Input;
+use gpui_component::theme::ActiveTheme as _;
 
 /// Open-file row tint, light theme (design doc §6).
 pub(crate) const OPEN_ROW_TINT: u32 = 0xdbeafe;
@@ -98,6 +102,10 @@ impl SlateApp {
         let c = self.theme_colors;
         let pane = div()
             .id("explorer-pane")
+            // Issue #99: test-build probe — the headless tests assert
+            // the pane's bounds while shown and its absence while
+            // collapsed (a hidden panel never paints).
+            .debug_selector(|| "explorer-pane".to_string())
             .size_full()
             .flex()
             .flex_col()
@@ -466,4 +474,54 @@ fn recent_row(folder: PathBuf, entity: Entity<SlateApp>, colors: ThemeColors) ->
         .child(div().child(name))
         .child(div().text_color(rgb(colors.muted)).child(path))
         .into_any_element()
+}
+
+/// Issue #99: the main-split handle's painted part. The design system's
+/// default hover indicator (gpui-component `src/resizable.rs`: a 20px
+/// pill at 0.35 opacity) is hard to see against the explorer's own
+/// hairline border; this cue is wider, near-opaque and accent-coloured,
+/// while Pressed and Dragging keep the design system's lengths and
+/// opacities so the drag feel is unchanged. The hit area, cursor and
+/// drag belong to the built-in handle — only the paint is replaced.
+pub(crate) fn main_split_handle_appearance() -> ResizeHandleRenderer {
+    Rc::new(
+        |handle: &ResizeHandleContext, _window: &mut Window, cx: &mut App| {
+            let axis = handle.axis();
+            let (length, opacity) = match handle.state() {
+                ResizeHandleState::Idle => (px(0.), 0.),
+                ResizeHandleState::Hovered => (px(32.), 0.85),
+                ResizeHandleState::Pressed => (px(28.), 0.6),
+                ResizeHandleState::Dragging => (px(44.), 0.9),
+            };
+            Some(
+                div()
+                    // The hairline fills the handle's content area exactly
+                    // — the same geometry the design system's renderer
+                    // uses.
+                    .flex_none()
+                    .flex()
+                    .bg(cx.theme().border)
+                    .map(|line| match axis {
+                        Axis::Horizontal => line.w(px(1.)).h_full().items_center(),
+                        _ => line.h(px(1.)).w_full().items_start().justify_center(),
+                    })
+                    .when(length > px(0.5), |line| {
+                        // A 3px pill straddling the 1px hairline (half the
+                        // overhang pulled back) — the design system's
+                        // INDICATOR_THICKNESS geometry.
+                        let pill = div()
+                            .flex_none()
+                            .rounded(cx.theme().radius_full())
+                            .bg(cx.theme().accent)
+                            .opacity(opacity)
+                            .map(|pill| match axis {
+                                Axis::Horizontal => pill.w(px(3.)).h(length).ml(px(-1.)),
+                                _ => pill.h(px(3.)).w(length).mt(px(-1.)),
+                            });
+                        line.child(pill)
+                    })
+                    .into_any_element(),
+            )
+        },
+    )
 }

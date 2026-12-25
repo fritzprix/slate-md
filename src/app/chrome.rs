@@ -236,7 +236,16 @@ impl SlateApp {
             // Issue #82 (design §6.1): the equal `flex_1` side slots keep
             // the ViewMode group centered regardless of the segment's
             // width.
-            .child(div().id("mode-bar-left").flex_1())
+            // Issue #99: the ☰ explorer toggle sits in the left slot;
+            // the equal `flex_1` slots keep the ViewMode group centered.
+            .child(
+                div()
+                    .id("mode-bar-left")
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .child(self.explorer_toggle_button()),
+            )
             .child(
                 div()
                     .id("mode-segment-group")
@@ -295,6 +304,33 @@ impl SlateApp {
                     }
                 })
             })
+            .into_any_element()
+    }
+
+    /// Issue #99: the ☰ explorer toggle — hides and shows the explorer
+    /// (Ctrl/Cmd+B dispatches the same action). Styled like the Themes
+    /// button so the chrome's two entry points read as one family.
+    pub(crate) fn explorer_toggle_button(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        div()
+            .id("explorer-toggle")
+            // Issue #99: test-build probe — the headless tests click
+            // the button's centre and assert the pane's bounds.
+            .debug_selector(|| "explorer-toggle".to_string())
+            .flex()
+            .items_center()
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.surface))
+            .cursor_pointer()
+            .text_xs()
+            .hover(|style| style.bg(rgb(c.hover_wash)))
+            .child("☰")
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.toggle_explorer(cx)))
             .into_any_element()
     }
 
