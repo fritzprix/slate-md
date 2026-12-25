@@ -30,6 +30,7 @@ mod surfaces;
 mod theme;
 mod theme_manage;
 mod theme_state;
+mod ui_state;
 mod view_mode;
 mod workspace;
 

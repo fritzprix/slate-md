@@ -49,7 +49,7 @@ mod palette;
 #[cfg(test)]
 mod tests;
 
-pub use palette::Palette;
+pub use palette::{Palette, ReadingWidth};
 pub(crate) use blocks::*;
 pub(crate) use code::*;
 pub(crate) use inlines::*;
@@ -117,6 +117,7 @@ impl AnchorStore {
 pub fn preview(
     blocks: &[Block],
     palette: &Palette,
+    width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
     on_link: &LinkDispatcher,
@@ -134,7 +135,7 @@ pub fn preview(
         .flex_col()
         .items_center();
     root.child(column(
-        blocks, palette, diagrams, surfaces, on_link, store, cx,
+        blocks, palette, width, diagrams, surfaces, on_link, store, cx,
     ))
 }
 
@@ -148,19 +149,25 @@ pub fn begin_render() {
 
 /// Empty measure-capped column with the confirmed body typography.
 /// Full Rendered (issue #10) fills this with per-block edit rows.
-pub fn measure_column(palette: &Palette, cx: &App) -> Stateful<Div> {
+/// Issue #97: the cap follows the `ReadingWidth` preset — `Full`
+/// leaves it off so the column fills the pane inside the padding.
+pub fn measure_column(palette: &Palette, width: ReadingWidth, cx: &App) -> Stateful<Div> {
     let mut column = div()
         .id("md-column")
         // Issue #95: headless layout tests read this column's bounds via
         // `VisualTestContext::debug_bounds`; a no-op outside test builds.
         .debug_selector(|| "md-column".to_string())
         .w_full()
-        .max_w(px(COL_MAX))
         .flex()
         .flex_col()
         .text_color(rgb(palette.ink))
         .text_size(px(BASE_SIZE))
         .line_height(px(BASE_LH));
+    // Issue #97: the preset's pixel cap; `Full` (cap `None`) keeps the
+    // bare `.w_full()` above.
+    if let Some(cap) = width.cap() {
+        column = column.max_w(px(cap));
+    }
     // Serif body typography where the machine has a serif installed;
     // otherwise inherit the app's UI font (never name a missing family:
     // gpui panics on it).
@@ -171,10 +178,12 @@ pub fn measure_column(palette: &Palette, cx: &App) -> Stateful<Div> {
 }
 
 /// Render one top-level block with the same typography as [`column`].
-/// Call [`begin_render`] once before a sequence of these.
+/// Call [`begin_render`] once before a sequence of these. Issue #97:
+/// `width` feeds the [`Ctx`] the figure cards read their cap from.
 pub fn render_block(
     block: &Block,
     palette: &Palette,
+    width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
     on_link: &LinkDispatcher,
@@ -185,6 +194,7 @@ pub fn render_block(
     let ctx = Ctx {
         pal: palette,
         mono: &mono,
+        width,
         diagrams,
         surfaces,
         tight: false,
@@ -194,15 +204,17 @@ pub fn render_block(
     block_element(block, &ctx)
 }
 
-/// The rendered document column: full-width up to the 68ch measure cap
-/// (mockup option A — G3: a cap, not a fixed width, so narrow panes
-/// cannot clip it) with the confirmed body typography (probed serif,
-/// 16px / 1.85 leading, theme ink). Exposed so the Split Edit pane
-/// (issue #8) can host the same column inside its scroll-synced
-/// surface. Pure function of `(blocks, palette, diagrams, surfaces, theme)`.
+/// The rendered document column: full-width up to the active
+/// [`ReadingWidth`] preset's cap (mockup option A — G3: a cap, not a
+/// fixed width, so narrow panes cannot clip it) with the confirmed
+/// body typography (probed serif, 16px / 1.85 leading, theme ink).
+/// Exposed so the Split Edit pane (issue #8) can host the same column
+/// inside its scroll-synced surface. Pure function of
+/// `(blocks, palette, width, diagrams, surfaces, theme)`.
 pub fn column(
     blocks: &[Block],
     palette: &Palette,
+    width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
     on_link: &LinkDispatcher,
@@ -217,6 +229,7 @@ pub fn column(
     let ctx = Ctx {
         pal: palette,
         mono: &mono,
+        width,
         diagrams,
         surfaces,
         tight: false,
@@ -224,7 +237,7 @@ pub fn column(
         store,
     };
 
-    let mut column = measure_column(palette, cx);
+    let mut column = measure_column(palette, width, cx);
     for block in blocks {
         column = column.child(block_element(block, &ctx));
     }

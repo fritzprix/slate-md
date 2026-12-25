@@ -50,6 +50,7 @@ use crate::editor_theme;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
+use crate::markdown_render::ReadingWidth;
 use crate::plantuml;
 use crate::recent;
 use crate::rendered;
@@ -57,6 +58,7 @@ use crate::scroll_sync;
 use crate::surfaces;
 use crate::theme::VariantKind;
 use crate::theme_state::ThemeState;
+use crate::ui_state;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile};
@@ -157,6 +159,10 @@ pub struct SlateApp {
     zoom_viewer: Option<ZoomViewer>,
     /// Current document pane mode.
     mode: ViewMode,
+    /// Issue #97: the reading width preset capping the rendered column
+    /// and the figure cards; persisted to `<config>/ui-state.toml`
+    /// (`crate::ui_state`) and restored at startup.
+    reading_width: ReadingWidth,
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
@@ -296,6 +302,16 @@ impl SlateApp {
             theme_colors: ThemeColors::active(cx),
             zoom_viewer: None,
             mode: ViewMode::SplitEdit,
+            // Issue #97: restore the persisted reading width; a
+            // missing, unreadable, or invalid `ui-state.toml` (or an
+            // unresolvable config dir) keeps the `Wide` default — the
+            // `theme-state.toml` best-effort contract.
+            reading_width: match recent::config_dir() {
+                Some(dir) => ui_state::UiState::load(&dir)
+                    .map(|state| state.reading_width)
+                    .unwrap_or_default(),
+                None => ReadingWidth::default(),
+            },
             workspace_root: None,
             tree: None,
             expanded: HashSet::new(),
@@ -391,6 +407,28 @@ impl SlateApp {
         // (the close dialog was dismissed, or the target has no
         // heading) must not fire on the next document.
         self.pending_fragment = None;
+        cx.notify();
+    }
+
+    /// Issue #97: the reading width preset setter — the contract the
+    /// headless tests drive and the (out-of-scope) Settings panel will
+    /// call: store the preset, persist it best-effort to
+    /// `<config>/ui-state.toml` (a failed save never blocks the change
+    /// — the `ThemeState` contract), and redraw both preview surfaces
+    /// at once. The cached `PreviewView` only rebuilds on its own
+    /// notifies (issue #71), so it gets a direct notify like
+    /// [`Self::set_mode`] issues; the shell notify repaints the Full
+    /// Rendered pane.
+    #[allow(dead_code)] // the Settings panel UI is out of issue #97's scope
+    fn set_reading_width(&mut self, width: ReadingWidth, cx: &mut Context<Self>) {
+        self.reading_width = width;
+        if let Some(dir) = recent::config_dir() {
+            let state = ui_state::UiState {
+                reading_width: width,
+            };
+            let _ = state.save(&dir);
+        }
+        self.preview_view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
