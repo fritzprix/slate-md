@@ -1868,3 +1868,204 @@ fn backdrop_click_closes_and_modal_click_does_not(cx: &mut TestAppContext) {
     cx.dispatch_action(CancelMenu);
     assert!(!viewer_open(&app, cx), "Escape closes");
 }
+
+// ----- Issue #100: the right-side Settings panel -----------------------
+
+/// Clicks the element carrying `selector`'s debug probe (its bounds'
+/// center). The panel and its rows are plain in-flow children of the
+/// body row — no overlay, no click catcher — so a bounds click is the
+/// real interaction.
+fn click_probe(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("no probe for {selector:?}"));
+    let center = Point::new(
+        px(px_f32(bounds.origin.x) + px_f32(bounds.size.width) / 2.0),
+        px(px_f32(bounds.origin.y) + px_f32(bounds.size.height) / 2.0),
+    );
+    cx.simulate_click(center, Modifiers::none());
+}
+
+/// The Settings panel's open flag.
+fn settings_open(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|_, app_cx| app.read(app_cx).settings_open)
+}
+
+/// Issue #100 item 5: the `⚙` button opens the panel and a second
+/// click closes it. While open, the panel is a ~300px right-side row
+/// child and the document column stays visible beside it (no dimmed
+/// backdrop exists to test — the panel is plain in-flow).
+#[gpui::test]
+fn settings_button_opens_and_closes_panel(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    assert!(!settings_open(&app, cx), "closed at startup");
+    assert!(
+        cx.debug_bounds("settings-panel").is_none(),
+        "no panel probe while closed"
+    );
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(settings_open(&app, cx), "⚙ opens the panel");
+    let panel = cx.debug_bounds("settings-panel").expect("panel probe");
+    assert!(
+        (px_f32(panel.size.width) - 300.0).abs() <= 2.5,
+        "panel is ~300px wide, got {:?}",
+        panel.size
+    );
+    // The document stays visible beside it.
+    let column = cx.debug_bounds("document-column").expect("document column");
+    assert!(
+        px_f32(column.size.width) > 900.0 && px_f32(column.size.width) < 1500.0,
+        "document column shares the row, got {:?}",
+        column.size
+    );
+    // The top bar keeps [Themes] [Light | Dark] next to the ⚙ — the
+    // Themes button is probe-backed (this PR adds it so the picker's
+    // entry point stays clickable in tests); the segment's own
+    // behavior is covered by the issue #82/#91 tests.
+    assert!(cx.debug_bounds("theme-button").is_some(), "Themes stays");
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "a second click closes");
+    assert!(cx.debug_bounds("settings-panel").is_none());
+}
+
+/// Issue #100 item 5: a Reading width row in the panel changes the
+/// rendered column at once — and persists through the issue #97
+/// setter (`ui-state.toml`).
+#[gpui::test]
+fn settings_reading_width_choice_updates_column(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("settings100.md", "# Heading\n\nParagraph text.\n");
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-width-compact");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let column = cx.debug_bounds("md-column").expect("column bounds");
+    assert!(
+        (px_f32(column.size.width) - 544.0).abs() <= 1.0,
+        "Compact should give the 544px column, got {:?}",
+        column.size
+    );
+
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = UiState::load(&dir).expect("ui-state.toml saved");
+    assert_eq!(state.reading_width, ReadingWidth::Compact);
+    cleanup_temp_md(&file);
+}
+
+/// Issue #100 item 5: a theme row (from the picker's rescan, taken at
+/// open) and a Light/Dark row apply at once and persist as before —
+/// the issue #91 selection contract and the issue #82 switch contract.
+#[gpui::test]
+fn settings_theme_and_variant_choices_apply(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("settings-theme-nord").is_some(),
+        "the scanned user theme gets a row"
+    );
+    assert!(
+        cx.debug_bounds("settings-theme-builtin").is_some(),
+        "the built-in row exists"
+    );
+
+    click_probe(cx, "settings-theme-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(
+            theme::active_user_theme().map(|t| t.id).as_deref(),
+            Some("nord")
+        );
+        assert_eq!(ThemeColors::active(app_cx).accent, 0x2e3440);
+    });
+
+    click_probe(cx, "settings-variant-dark");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        assert_eq!(editor_theme::active_variant(app_cx), VariantKind::Dark);
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord");
+    assert_eq!(state.variant, VariantKind::Dark);
+}
+
+/// Issue #100 item 5: Escape (`CancelMenu`) closes the open panel —
+/// after the earlier items (the new-file input and the zoom viewer,
+/// covered by their own tests) had their turn.
+#[gpui::test]
+fn escape_closes_settings_panel(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(settings_open(&app, cx));
+
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "Escape closes the panel");
+    assert!(cx.debug_bounds("settings-panel").is_none());
+}
+
+/// Issue #100 item 5: the `Themes` button still opens the theme
+/// picker — the panel work leaves the issue #91 entry point untouched.
+/// Closing goes through Escape (the documented dismiss): while the
+/// picker is open its full-window catcher is the frontmost hit target
+/// at the button's position, so a second button click runs the
+/// catcher's close and the button's open-toggle in sequence and the
+/// picker re-opens — pre-existing issue #91/#92 overlay behavior that
+/// issue #100 puts out of scope ("no changes to the Themes picker").
+#[gpui::test]
+fn themes_button_still_opens_picker(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    click_probe(cx, "theme-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        assert!(app.read(app_cx).theme_menu.is_some(), "the picker opens");
+    });
+    assert!(!settings_open(&app, cx), "the ⚙ panel stays closed");
+
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        assert!(
+            app.read(app_cx).theme_menu.is_none(),
+            "Escape closes the picker"
+        );
+    });
+}

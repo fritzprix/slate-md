@@ -74,14 +74,15 @@ mod block_edit;
 mod chrome;
 mod explorer;
 mod folder_menu;
-mod panes;
-mod preview_view;
-mod theme_menu;
-mod zoom_viewer;
 #[cfg(test)]
 mod headless_tests;
+mod panes;
+mod preview_view;
+mod settings_panel;
 #[cfg(test)]
 mod tests;
+mod theme_menu;
+mod zoom_viewer;
 
 pub(crate) use chrome::*;
 pub(crate) use explorer::*;
@@ -167,6 +168,14 @@ pub struct SlateApp {
     /// and the figure cards; persisted to `<config>/ui-state.toml`
     /// (`crate::ui_state`) and restored at startup.
     reading_width: ReadingWidth,
+    /// Issue #100: the right-side Settings panel (the `⚙` button) is
+    /// open. Deliberately not persisted — like the explorer toggle
+    /// (issue #99), the restart state stays minimal.
+    settings_open: bool,
+    /// Issue #100: the user themes scanned when the panel last opened
+    /// (the picker's rescan, `theme_menu.rs`); refreshed on every open
+    /// so a freshly imported theme shows without a restart.
+    settings_themes: Vec<crate::theme::Theme>,
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
@@ -317,6 +326,10 @@ impl SlateApp {
                     .unwrap_or_default(),
                 None => ReadingWidth::default(),
             },
+            // Issue #100: the Settings panel starts closed; its theme
+            // list fills on the first open.
+            settings_open: false,
+            settings_themes: Vec::new(),
             workspace_root: None,
             tree: None,
             expanded: HashSet::new(),
@@ -382,6 +395,14 @@ impl SlateApp {
             self.close_zoom_viewer(cx);
             return;
         }
+        // Issue #100 item 4: the Settings panel closes on Escape once
+        // the earlier items (new-file input, zoom viewer) have had
+        // their turn; the remaining cleanups below keep their order —
+        // each is a no-op when its element is not open.
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
         self.commit_block_edit(window, cx);
         self.close_folder_menu(cx);
         self.close_theme_menu(cx);
@@ -424,7 +445,6 @@ impl SlateApp {
     /// notifies (issue #71), so it gets a direct notify like
     /// [`Self::set_mode`] issues; the shell notify repaints the Full
     /// Rendered pane.
-    #[allow(dead_code)] // the Settings panel UI is out of issue #97's scope
     fn set_reading_width(&mut self, width: ReadingWidth, cx: &mut Context<Self>) {
         self.reading_width = width;
         if let Some(dir) = recent::config_dir() {
@@ -911,7 +931,25 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_cancel_menu))
             // Issue #99: Ctrl/Cmd+B toggles the explorer.
             .on_action(cx.listener(Self::on_toggle_explorer));
-        root = root.child(mode_bar).child(split);
+        root = root.child(mode_bar);
+        // Issue #100 item 2: the main split and the Settings panel
+        // share one flex row under the mode bar. The panel is a fixed
+        // ~300px row child (no backdrop, no click catcher, no dimming)
+        // and the document area takes the rest — visible and usable
+        // beside it. With the panel closed the row is the full width,
+        // so the geometry matches the previous direct-child layout.
+        let mut body = div()
+            .id("body-row")
+            .flex()
+            .flex_row()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .child(div().id("document-area").flex_1().min_w_0().child(split));
+        if self.settings_open {
+            body = body.child(self.settings_panel(cx));
+        }
+        root = root.child(body.into_any_element());
         if let Some(menu) = menu_overlay {
             root = root.child(menu);
         }
