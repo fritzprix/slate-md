@@ -114,17 +114,24 @@ pub fn parse_args(args: &[OsString]) -> CliAction {
 /// Validates one positional path and resolves it to a [`CliTarget`]: a
 /// directory becomes the canonical root; a Markdown file becomes
 /// `{ parent: canonical root, file: canonical file }`. Anything else —
-/// missing, unreadable, not a directory or Markdown file — is a strict
-/// error message for stderr.
+/// missing, unreadable (probed with `read_dir` / `File::open`, since
+/// stat alone succeeds on mode-000 paths), not a directory or Markdown
+/// file — is a strict error message for stderr.
 fn validate(path: &Path) -> Result<CliTarget, String> {
     let canonical = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = fs::metadata(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
     if meta.is_dir() {
+        // Gatekeeper G1 (PR #120): stat alone succeeds on an unreadable
+        // directory (e.g. mode 000), so probe readability — `read_dir`
+        // fails strictly before GPUI starts.
+        fs::read_dir(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
         Ok(CliTarget {
             root: canonical,
             file: None,
         })
     } else if meta.is_file() && is_markdown_file(&canonical) {
+        // Same for unreadable Markdown files: `File::open` fails strictly.
+        fs::File::open(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
         let root = match canonical.parent() {
             Some(parent) => parent.to_path_buf(),
             // Unreachable for an absolute canonical path (the parent of
@@ -146,6 +153,9 @@ fn validate(path: &Path) -> Result<CliTarget, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn temp_root(tag: &str) -> PathBuf {
         let root =
@@ -290,6 +300,36 @@ mod tests {
             }
             other => panic!("expected Run, got {other:?}"),
         }
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Issue #117 (gatekeeper G1, PR #120): an unreadable directory or
+    /// Markdown file fails strictly — `canonicalize`/`metadata` only
+    /// stat and succeed on mode-000 paths. Unix-only: Windows
+    /// `set_permissions` does not enforce mode bits.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_and_file_fail() {
+        let root = temp_root("unreadable");
+        let md = root.join("doc.md");
+        fs::write(&md, "# x\n").unwrap();
+
+        // Unreadable Markdown file: `File::open` hits EACCES.
+        fs::set_permissions(&md, fs::Permissions::from_mode(0o000)).unwrap();
+        match parse_args(&os_args(&[md.to_str().unwrap()])) {
+            CliAction::Fail(message) => assert!(message.contains("doc.md"), "{message}"),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        fs::set_permissions(&md, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Unreadable directory: `read_dir` hits EACCES.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        match parse_args(&os_args(&[root.to_str().unwrap()])) {
+            CliAction::Fail(message) => assert!(message.contains("unreadable"), "{message}"),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
         fs::remove_dir_all(&root).ok();
     }
 }
