@@ -83,7 +83,7 @@ jobs:
       # build-essential also provides dpkg-dev (dpkg-shlibdeps), which the
       # cargo-deb .deb packaging needs for runtime dependencies.
       - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libfontconfig-dev \
@@ -97,7 +97,7 @@ jobs:
         with:
           # Keep the two macOS jobs (arm64 native + x86_64 cross) on
           # separate cache lanes so they do not thrash each other.
-          key: ${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build (release)
         # --locked: release builds must use the committed Cargo.lock as-is;
@@ -282,7 +282,7 @@ jobs:
 
       # Issue #41: Linux AppImage + .deb.
       - name: Installer (linux, AppImage + deb)
-        if: matrix.os == 'ubuntu-latest'
+        if: startsWith(matrix.os, 'ubuntu-')
         shell: bash
         run: |
           set -euo pipefail
