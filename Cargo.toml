@@ -1,6 +1,6 @@
 [package]
 name = "slate-md"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Lightweight native Markdown editor built with GPUI (Mermaid, PlantUML, LaTeX)"
 license = "MIT"
