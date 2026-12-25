@@ -194,15 +194,68 @@ jobs:
       # Issue #41: macOS DMG — hdiutil is built into the macOS runner (zero
       # extra tooling, in keeping with the toolchain-free philosophy); the
       # Applications symlink enables drag-to-Applications install.
+      # Issue #101: the DMG ships a real `slate-md.app` bundle — an
+      # Info.plist plus an .icns built from `assets/slate-md-icon.png`
+      # with the runner's built-in `sips`/`iconutil` — so Finder,
+      # Launchpad, and the Dock show the slate-md icon. No new external
+      # build dependencies.
       - name: Installer (macos, DMG)
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME//\//-}"
-          mkdir -p dmg-stage dist
-          cp "target/${{ matrix.target }}/release/slate-md" dmg-stage/
+          plist_version="${GITHUB_REF_NAME#v}"
+          app="dmg-stage/slate-md.app/Contents"
+          mkdir -p "$app/MacOS" "$app/Resources" dmg-stage dist
+          cp "target/${{ matrix.target }}/release/slate-md" "$app/MacOS/slate-md"
           cp LICENSE README.md dmg-stage/
           ln -s /Applications dmg-stage/Applications
+          # --- .icns from the checked-in 256×256 PNG -------------------
+          # `sips` + `iconutil` ship with macOS (issue #101 background).
+          # The iconset stops at 256 px: every entry is at or below the
+          # source size, so no `sips` upscaling is involved (the issue's
+          # 512-px hypothesis is unverifiable from this repo's Linux CI —
+          # the issue allows omitting those entries, and `iconutil`
+          # accepts the partial set).
+          iconset="$RUNNER_TEMP/slate-md.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 64 128 256; do
+            sips -z "$size" "$size" assets/slate-md-icon.png \
+              --out "$iconset/icon_${size}x${size}.png" >/dev/null
+          done
+          # @2x variants reusing the generated sizes (16@2x=32 … 128@2x=256)
+          cp "$iconset/icon_32x32.png" "$iconset/icon_16x16@2x.png"
+          cp "$iconset/icon_64x64.png" "$iconset/icon_32x32@2x.png"
+          cp "$iconset/icon_128x128.png" "$iconset/icon_64x64@2x.png"
+          cp "$iconset/icon_256x256.png" "$iconset/icon_128x128@2x.png"
+          iconutil -c icns "$iconset" -o "$app/Resources/slate-md.icns"
+          # --- Info.plist (issue #101 item 1) --------------------------
+          cat > "$app/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>slate-md</string>
+            <key>CFBundleDisplayName</key>
+            <string>slate-md</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.fritzprix.slate-md</string>
+            <key>CFBundleExecutable</key>
+            <string>slate-md</string>
+            <key>CFBundleIconFile</key>
+            <string>slate-md</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${plist_version}</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Info.plist"
           hdiutil create -volname "slate-md" -srcfolder dmg-stage -ov -format UDZO \
             "dist/slate-md-${version}-${{ matrix.artifact }}.dmg"
           ls -lh dist/
