@@ -5,27 +5,44 @@ use gpui::{
 use super::*;
 
 // ----- diagram zoom viewer (issue #12; design doc §5.7, decision #6
-// option A) -------------------------------------------------------------
+// option A; reworked by issue #98) ----------------------------------
 //
 // Mockup `diagram-zoom-option-a.html`: dimmed backdrop over the
-// document column, centered 720px panel — bar with the diagram label,
-// − / percentage / + zoom controls and ✕ Close; body with the PNG
-// scaled to `zoom_pct` × the figure width. Escape and ✕ close; the
-// backdrop is deliberately not click-dismissed (mockup notes: "one
-// Escape/✕ to return").
+// document column. Issue #98 replaced the mockup's centered 720×600
+// panel with a modal that fills the document column with a 32px inset
+// on each side: bar with the diagram label, − / percentage / + zoom
+// controls and ✕ Close; body with the PNG **fitted to the body at
+// 100%** (aspect kept, scaled up when the diagram is small),
+// scrollable in both directions when it outgrows the body — the image
+// wrapper's auto margins center it while it fits and collapse to zero
+// when it overflows, so the top and left edges stay reachable. A
+// backdrop click, Escape and ✕ close it; the modal occludes the
+// backdrop, so a click inside never dismisses.
 /// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
 /// Issue #80: stays built-in, like `BACKDROP` — not one of the 13 themed
 /// chrome keys. The modal bar's former `ZOOM_BAR_BG` constant is gone:
 /// the bar reads the resolved `keycap_bg` (the mockup `.mbar` gives both
 /// the same `#f9fafb` in light).
 pub(crate) const ZOOM_BACKDROP: u32 = 0x1118278C;
-/// Modal panel: mockup `.modal` width 720px; the max height keeps the
-/// panel on-screen at 400% zoom (the body scrolls instead).
-pub(crate) const ZOOM_PANEL_W: f32 = 720.0;
-
-pub(crate) const ZOOM_PANEL_MAX_H: f32 = 600.0;
-/// 100% zoom = the figure-card width diagrams render at in the document
-/// column (`markdown_render` COL_MAX); steps of 25%, clamped 25–400%.
+/// Issue #98: the backdrop insets the modal by this much on each side —
+/// the modal fills the document column instead of the mockup's fixed
+/// 720×600 panel (whose `ZOOM_PANEL_W`/`ZOOM_PANEL_MAX_H` constants are
+/// deleted with it).
+pub(crate) const ZOOM_BACKDROP_INSET_PX: f32 = 32.0;
+/// The modal body's own padding; `zoom_body_fit` reserves it on every
+/// side, so the two may never drift apart.
+const ZOOM_BODY_PADDING_PX: f32 = 24.0;
+/// Conservative reserve for the modal bar's height in
+/// `zoom_body_fit`: the bar is `py(8)` + a `text_sm` row + a 1px border
+/// + button chrome, and the row height rides platform font metrics.
+/// 56px is never reached by a 14px `text_sm` row on any bundled font —
+/// an over-reserve only makes the fit smaller, so the diagram always
+/// fits the real body.
+const ZOOM_BAR_RESERVE_PX: f32 = 56.0;
+/// Degenerate fallback: the image width used when a diagram's PNG
+/// header cannot be read (the render engines only emit valid PNGs —
+/// this is paranoia, not policy). Issue #98: 100% zoom no longer means
+/// this width; it means "the diagram fitted to the modal body".
 pub(crate) const ZOOM_BASE_PX: f32 = 544.0;
 
 pub(crate) const ZOOM_STEP_PCT: u32 = 25;
@@ -58,6 +75,37 @@ pub(crate) fn zoom_step(pct: u32, dir: i32) -> u32 {
     }
 }
 
+/// Intrinsic (width, height) from a PNG's IHDR header (bytes 16..24) —
+/// the same read the headless `png_size` helper does. `None` for input
+/// that is not a PNG; callers fall back instead of panicking (UI paths
+/// never panic).
+pub(crate) fn png_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() <= 24 || &bytes[1..4] != b"PNG" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+    ))
+}
+
+/// The zoom modal body's content box for a window (issue #98): the
+/// document column (window minus [`MODE_BAR_H`] and the explorer pane
+/// from [`explorer_width`]) inset by the 32px backdrop padding, minus
+/// the modal's 1px border and the body's [`ZOOM_BODY_PADDING_PX`] on
+/// every side, minus the conservative [`ZOOM_BAR_RESERVE_PX`] for the
+/// modal bar. The reserve only ever makes the fit smaller than the
+/// real body, so a diagram fitted to this box always fits.
+pub(crate) fn zoom_body_fit(window_w: f32, window_h: f32) -> Size<f32> {
+    let column_w = window_w - explorer_width(window_w);
+    let column_h = window_h - MODE_BAR_H;
+    let chrome = 2.0 * (ZOOM_BACKDROP_INSET_PX + 1.0 + ZOOM_BODY_PADDING_PX);
+    Size {
+        width: (column_w - chrome).max(1.0),
+        height: (column_h - chrome - ZOOM_BAR_RESERVE_PX).max(1.0),
+    }
+}
+
 /// The open diagram zoom viewer (issue #12, decision #6 option A): the
 /// rendered PNG snapshot plus the current zoom percentage. The overlay
 /// covers the document column; ✕ / Escape close it — the document
@@ -68,7 +116,11 @@ pub(crate) struct ZoomViewer {
     label: &'static str,
     /// Rendered PNG bytes shown in the modal (frame-snapshot clone).
     image: Arc<[u8]>,
-    /// Current zoom percentage; 100 = [`ZOOM_BASE_PX`] figure width.
+    /// The modal body's content box when the viewer opened (issue
+    /// #98, [`zoom_body_fit`]): 100% zoom shows the diagram scaled to
+    /// fit this box with its aspect ratio kept.
+    fit: Size<f32>,
+    /// Current zoom percentage; 100 = fitted to [`Self::fit`].
     zoom_pct: u32,
 }
 
@@ -121,14 +173,22 @@ impl SlateApp {
     }
 
     /// Full Rendered row click: a diagram block with a ready PNG opens
-    /// the zoom viewer (issue #12); everything else opens inline block
-    /// editing (issue #10) — including diagram fences that are still
-    /// rendering or failed, whose sources stay editable.
+    /// the zoom viewer (issue #12; fitted to the modal body, issue
+    /// #98); everything else opens inline block editing (issue #10) —
+    /// including diagram fences that are still rendering or failed,
+    /// whose sources stay editable.
     pub(crate) fn on_block_click(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((label, image)) = self.current_diagram_image(i, cx) {
+            // Issue #98: 100% zoom means "fitted to the modal body",
+            // so the open computes the body's content box from the
+            // window geometry — the shared explorer/mode-bar sources
+            // keep that computation in sync with the real layout.
+            let bounds = window.bounds().size;
+            let fit = zoom_body_fit(f32::from(bounds.width), f32::from(bounds.height));
             self.zoom_viewer = Some(ZoomViewer {
                 label,
                 image,
+                fit,
                 zoom_pct: ZOOM_DEFAULT_PCT,
             });
             cx.notify();
@@ -153,7 +213,9 @@ impl SlateApp {
         }
     }
 
-    /// ✕ button / Escape: close the viewer. The document was never
+    /// ✕ button / Escape / backdrop click: close the viewer (issue
+    /// #98 added the backdrop click; the modal's `occlude` keeps a
+    /// click inside from reaching it). The document was never
     /// modified, so closing simply restores the previous view.
     pub(crate) fn close_zoom_viewer(&mut self, cx: &mut Context<Self>) {
         if self.zoom_viewer.take().is_some() {
@@ -162,11 +224,13 @@ impl SlateApp {
     }
 
     /// Diagram zoom viewer modal (issue #12, decision #6 option A;
-    /// mockup `diagram-zoom-option-a.html`): a centered 720px panel —
-    /// bar with the diagram label, − / percentage / + zoom controls and
-    /// ✕ Close; the body shows the PNG at `zoom_pct` × the figure
-    /// width, scrollable when it outgrows the panel. Escape and ✕
-    /// close it; the backdrop is deliberately not click-dismissed.
+    /// reworked by issue #98): a modal that fills the document column
+    /// with a 32px inset — bar with the diagram label, − / percentage /
+    /// + zoom controls and ✕ Close; the body shows the PNG fitted to
+    /// the body at 100% (aspect kept, scaled up when small),
+    /// scrollable in both directions when it outgrows the body. A
+    /// backdrop click, Escape and ✕ close it; the modal occludes the
+    /// backdrop, so a click inside never dismisses.
     pub(crate) fn zoom_viewer_overlay(&self) -> AnyElement {
         let Some(viewer) = self.zoom_viewer.as_ref() else {
             return div().id("zoom-viewer-none").into_any_element();
@@ -204,6 +268,8 @@ impl SlateApp {
             let e = entity.clone();
             div()
                 .id("zoom-close")
+                // Issue #98: test-build probe for the ✕-click test.
+                .debug_selector(|| "zoom-close".to_string())
                 .px(px(8.))
                 .py(px(1.))
                 .rounded_sm()
@@ -219,6 +285,52 @@ impl SlateApp {
                 .into_any_element()
         };
 
+        // Issue #98: 100% means "fitted to the modal body" — the
+        // diagram scales to the body box computed when the viewer
+        // opened (aspect kept, scaled up when small); +/− step that
+        // fit size by 25% within the 25–400% limits. Both dimensions
+        // are set explicitly: an `img` element measures from its
+        // decoded texture, which a headless test window never has —
+        // an explicit aspect-matched box renders identically in the
+        // real window and stays measurable in tests.
+        let (fit_w, fit_h) = match png_dims(&viewer.image) {
+            Some((w, h)) if w > 0 && h > 0 => {
+                let scale = (viewer.fit.width / w as f32).min(viewer.fit.height / h as f32);
+                (w as f32 * scale, h as f32 * scale)
+            }
+            // Defensive: a PNG we could not read a size from. A
+            // square box keeps the modal sane; the viewer only ever
+            // opens with bytes plantuml actually rendered.
+            _ => (ZOOM_BASE_PX, ZOOM_BASE_PX),
+        };
+        let image_width = (fit_w * viewer.zoom_pct as f32 / 100.0).max(1.0);
+        let image_height = (fit_h * viewer.zoom_pct as f32 / 100.0).max(1.0);
+
+        // Issue #98: center the image only while it fits the body.
+        // Taffy does not collapse auto margins on overflow — it
+        // centers the overflowing item anyway, pushing the top/left
+        // edges out of scroll reach. An overflowing wrapper sits at
+        // the content's start corner instead (the body is
+        // `items_start`, so nothing stretches it), where scrolling
+        // reaches every edge.
+        let fits_body = image_width <= viewer.fit.width && image_height <= viewer.fit.height;
+        let mut image_wrap = div()
+            .id("zoom-image-wrap")
+            // Issue #98: test-build probe — the wrapper shrink-wraps
+            // the image, so its bounds are the image's bounds.
+            .debug_selector(|| "zoom-image".to_string());
+        if fits_body {
+            image_wrap = image_wrap.m_auto();
+        }
+        let image_wrap = image_wrap.child(
+            img(ImageSource::Image(Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                viewer.image.to_vec(),
+            ))))
+            .w(px(image_width))
+            .h(px(image_height)),
+        );
+
         div()
             .id("zoom-backdrop")
             .absolute()
@@ -226,14 +338,28 @@ impl SlateApp {
             .left_0()
             .size_full()
             .bg(rgba(ZOOM_BACKDROP))
+            // Issue #98: the modal fills the column with a 32px inset;
+            // the backdrop occludes so a dismissing click never also
+            // reaches the document behind it.
+            .p(px(ZOOM_BACKDROP_INSET_PX))
+            .occlude()
+            .on_click({
+                let e = entity.clone();
+                move |_, _, cx| e.update(cx, |this, cx| this.close_zoom_viewer(cx))
+            })
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
                     .id("zoom-modal")
-                    .w(px(ZOOM_PANEL_W))
-                    .max_h(px(ZOOM_PANEL_MAX_H))
+                    .debug_selector(|| "zoom-modal".to_string())
+                    .size_full()
+                    // Issue #98: the modal occludes the backdrop, so a
+                    // click inside it never dismisses (the theme
+                    // picker's pattern — gpui's hit test stops
+                    // collecting behind an occluding element).
+                    .occlude()
                     .flex()
                     .flex_col()
                     .rounded(px(10.))
@@ -274,21 +400,21 @@ impl SlateApp {
                     .child(
                         div()
                             .id("zoom-modal-body")
+                            .debug_selector(|| "zoom-modal-body".to_string())
                             .flex_1()
-                            .p(px(24.))
+                            .p(px(ZOOM_BODY_PADDING_PX))
+                            // Issue #98: items_start (not center) —
+                            // an overflowing image keeps its top and
+                            // left edges at the content corner, where
+                            // scrolling can reach them; the wrapper's
+                            // auto margins (applied only while it
+                            // fits) do the centering.
                             .flex()
-                            .items_center()
-                            .justify_center()
+                            .items_start()
                             .bg(rgb(c.surface))
                             .overflow_x_scroll()
                             .overflow_y_scroll()
-                            .child(
-                                img(ImageSource::Image(Arc::new(Image::from_bytes(
-                                    ImageFormat::Png,
-                                    viewer.image.to_vec(),
-                                ))))
-                                .w(px(ZOOM_BASE_PX * viewer.zoom_pct as f32 / 100.0)),
-                            ),
+                            .child(image_wrap),
                     )
                     .into_any_element(),
             )

@@ -636,6 +636,9 @@ impl SlateApp {
         // visible; it paints last so nothing overlaps it.
         let mut column = div()
             .id("document-column")
+            // Issue #98: test-build probe for the zoom modal's fill
+            // assertions (no-op outside debug/test builds).
+            .debug_selector(|| "document-column".to_string())
             .size_full()
             .flex()
             .flex_col()
@@ -732,21 +735,16 @@ impl SlateApp {
         dirty: bool,
         preview: Option<AnyElement>,
     ) -> AnyElement {
-        let total_width = window.bounds().size.width;
-        let wanted = total_width * EXPLORER_FRACTION;
-        let explorer_width = if wanted < px(MIN_EXPLORER) {
-            px(MIN_EXPLORER)
-        } else if wanted > px(MAX_EXPLORER) {
-            px(MAX_EXPLORER)
-        } else {
-            wanted
-        };
+        // Issue #98: the width formula lives in `explorer_width` so the
+        // zoom viewer's body-fit computation reserves the same pane.
+        let total_width = f32::from(window.bounds().size.width);
+        let explorer = explorer_width(total_width);
 
         h_resizable("main-split")
             .with_state(&self.resize_state)
             .child(
                 resizable_panel()
-                    .size(explorer_width)
+                    .size(px(explorer))
                     .size_range(px(MIN_EXPLORER)..px(MAX_EXPLORER))
                     .child(self.explorer_pane(dark, dirty)),
             )
