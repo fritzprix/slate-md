@@ -17,74 +17,64 @@ Per release, the maintainer:
      leading "v" (`slate-md_0.3.0_amd64.deb`).
 -->
 
-# slate-md `v0.3.0`
+# slate-md `v0.4.0`
 
-**Native PlantUML rendering — no JVM required — plus the first platform installers: Windows setup.exe, macOS DMG, and Linux AppImage + .deb.**
+**Themes at last — built-in Light & Dark plus user themes with a picker and hover preview — alongside a new Settings panel, reading-width presets, and a faster, more robust rendered preview.**
 
 slate-md is a lightweight native Markdown editor built with [GPUI](https://gpui.rs), with first-class offline **Mermaid**, **PlantUML**, and **LaTeX** rendering — no network required.
 
 ## 🚀 What's in this release
 
-- **Native PlantUML rendering, no JVM required** (#47): the common diagram families — sequence, class, component, activity, and more — now render offline in-process via plantuml-core (a pure-Rust Graphviz port) and resvg rasterization. The JVM daemon remains an optional fallback for diagram types the native renderer does not support yet.
-- **Offline-first PlantUML is enforced** (#47): remote `!include` URLs are rejected at parse time and never fetched; deterministic failures (syntax errors, a missing `@start` block) surface without spawning a JVM.
-- **Platform installers for the first time** (#41): Windows Inno Setup `.exe` (per-user install, no admin rights), macOS `.dmg` (drag to Applications), Linux `AppImage` + `.deb` (runtime dependencies resolved automatically). Portable archives ship alongside, unchanged.
-- **Caveats**: binaries and installers remain unsigned — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings on first run. Building from source now requires Rust 1.89+ (MSRV raised from 1.85).
+- **Theme system (#79–#92)**: a minimal, validated theme format (TOML, schema + WCAG contrast warnings) ships built-in **Light** and **Dark** variants. Switch from the mode bar's Light|Dark segment, browse user themes in a picker with **hover preview**, and manage themes (add/edit/delete) from the new management core. Theme colors drive the chrome, editor, syntax highlighting, and preview palette; your choice persists across restarts.
+- **Settings panel (#100)**: a ⚙ button opens a right-side panel with live controls for reading width, theme, and Light/Dark — changes apply instantly and stay in sync with the mode bar.
+- **Reading-width presets (#97)**: the rendered column now defaults to **Wide (960px)** with persisted presets (Narrow / Regular / Wide).
+- **Explorer quality-of-life (#99, #66, #63)**: collapse/expand the tree with **Ctrl+B / Cmd+B** (with a splitter hover cue), create files inline instead of via OS dialog, and recently opened folders show when nothing is open.
+- **Zoom viewer fixes (#98)**: diagrams fill the document column, fit on open, edges stay reachable, and a backdrop click closes.
+- **Rendered-preview robustness (#95, #64, #59, #57, #51)**: Full Rendered mode wraps long text and fits wide figures instead of clipping; relative links resolve against the document folder; narrow-width inline code, list bullets, and blockquotes lay out correctly; rendered views scroll properly.
+- **Performance (#71, #72, #58)**: the preview is a cached child view (no per-keystroke rebuild), syntax highlighting runs in a debounced background pass, and Split Edit re-parses are debounced with a highlight cache — typing stays smooth on long documents.
+- **Mermaid Korean & emoji (#65)**: diagrams render CJK and emoji via system font fallback, offline.
+- **Headless UI test harness (#89)**: structural UI tests (boot, typing, debounce, mode/theme switches, file open) now run in CI without a display server — regressions get caught before release.
+- **Platform polish (#54, #50, #101, #102)**: embedded Windows app icon in exe + installer, platform-correct shortcut labels, macOS packaged as a proper `.app` bundle with `.icns` icon in the DMG, and Linux window app_id + X11 icon + desktop entry/icon in the `.deb`.
+
+> **Caveats**: binaries and installers remain **unsigned** — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings on first run. Building from source requires Rust 1.89+ (effective MSRV via latex-rust). The PlantUML JVM daemon remains an optional fallback for diagram families the native renderer doesn't cover.
 
 | Platform | Installer | Portable |
 |---|---|---|
-| Windows x86_64 | `slate-md-v0.3.0-windows-x86_64-setup.exe` | `slate-md-v0.3.0-windows-x86_64.zip` |
-| macOS Apple Silicon | `slate-md-v0.3.0-macos-aarch64.dmg` | `slate-md-v0.3.0-macos-aarch64.tar.gz` |
-| macOS Intel | `slate-md-v0.3.0-macos-x86_64.dmg` | `slate-md-v0.3.0-macos-x86_64.tar.gz` |
-| Linux x86_64 | `slate-md-v0.3.0-x86_64.AppImage` · `slate-md_0.3.0_amd64.deb` | `slate-md-v0.3.0-linux-x86_64.tar.gz` |
+| Windows x86_64 | `slate-md-v0.4.0-windows-x86_64-setup.exe` | `slate-md-v0.4.0-windows-x86_64.zip` |
+| macOS Apple Silicon | `slate-md-v0.4.0-macos-aarch64.dmg` | `slate-md-v0.4.0-macos-aarch64.tar.gz` |
+| macOS Intel | `slate-md-v0.4.0-macos-x86_64.dmg` | `slate-md-v0.4.0-macos-x86_64.tar.gz` |
+| Linux x86_64 | `slate-md-v0.4.0-x86_64.AppImage` · `slate-md_0.4.0_amd64.deb` | `slate-md-v0.4.0-linux-x86_64.tar.gz` |
 
 ## 📦 Installation
 
 ### Windows (x86_64)
 
-Run the installer `slate-md-v0.3.0-windows-x86_64-setup.exe` — it installs
-per-user (no admin required), adds a Start Menu entry, and offers an optional
-desktop icon. Prefer portable? Extract `slate-md-v0.3.0-windows-x86_64.zip`
-and run `slate-md.exe`.
+Run `slate-md-v0.4.0-windows-x86_64-setup.exe` (per-user install, no admin
+required). Portable: extract `slate-md-v0.4.0-windows-x86_64.zip`.
 
-> The installer and binary are **not code-signed yet**: SmartScreen may warn
-> on first run — **More info → Run anyway**.
+> **Not code-signed yet**: SmartScreen may warn on first run —
+> **More info → Run anyway**.
 
-### macOS (Apple Silicon or Intel)
+### macOS (Apple Silicon / Intel)
 
-Open the DMG matching your Mac — `slate-md-v0.3.0-macos-aarch64.dmg`
-(Apple Silicon) or `slate-md-v0.3.0-macos-x86_64.dmg` (Intel) — and drag
-**slate-md** to **Applications**. Prefer portable? Use the matching `.tar.gz`.
+Open `slate-md-v0.4.0-macos-aarch64.dmg` (or `-x86_64.dmg`) and drag
+**slate-md** to Applications. Portable: the matching `.tar.gz`.
 
-> Not notarized yet: if Gatekeeper warns on first launch, right-click →
-> **Open** (or approve in System Settings → Privacy & Security).
+> **Not notarized yet**: Gatekeeper may warn on first run —
+> right-click → **Open**, or System Settings → Privacy & Security → **Open Anyway**.
 
 ### Linux (x86_64)
 
-- **AppImage** (run anywhere, no install):
-  `chmod +x slate-md-v0.3.0-x86_64.AppImage && ./slate-md-v0.3.0-x86_64.AppImage`
-- **.deb** (system install, dependencies resolved automatically):
-  `sudo apt install ./slate-md_0.3.0_amd64.deb`
-- **Portable**: `tar -xzf slate-md-v0.3.0-linux-x86_64.tar.gz && ./slate-md`
-
-> On systems without FUSE, run the AppImage with `--appimage-extract-and-run`.
+`chmod +x slate-md-v0.4.0-x86_64.AppImage && ./slate-md-v0.4.0-x86_64.AppImage`,
+or install the `.deb`: `sudo apt install ./slate-md_0.4.0_amd64.deb` (desktop
+entry and icon included). Portable: `slate-md-v0.4.0-linux-x86_64.tar.gz`.
 
 ## 🔧 Requirements & notes
 
-- x86_64 Windows, macOS (Apple Silicon or Intel), or Linux with Wayland/X11
-  and a Vulkan-capable GPU. Portable builds need the GPUI system libraries
-  (fontconfig, wayland, xkbcommon, xcb, vulkan) — see the
-  [gpui.rs install docs](https://gpui.rs); the `.deb` declares its runtime
-  dependencies automatically.
-- **PlantUML** rendering is native since v0.3.0: the common diagram families
-  (sequence, class, component, activity, and more) work out of the box — no
-  JRE, no `plantuml.jar`, no network. The JVM daemon is an optional fallback
-  for diagram types the native renderer does not support yet (it needs a
-  local JRE + `plantuml.jar`, see the README); without either, the app
-  degrades gracefully (the source stays visible with a hint). Mermaid and
-  LaTeX render offline with no extra setup.
-- **Verify your download**: every asset has a SHA-256 digest recorded by
-  GitHub (Releases API `assets[].digest`); compare it against
-  `sha256sum <file>` before installing.
-
-<!-- The auto-generated "What's Changed" notes and the Full Changelog link are
-     appended below this guide by the release workflow — nothing to add here. -->
+- **Offline-first**: Mermaid, PlantUML, and LaTeX all render locally; no
+  network calls. PlantUML's optional JVM daemon is only a fallback.
+- **Unsigned binaries**: see caveats per platform above.
+- **Verify downloads** (optional): compare `sha256sum` of each asset against
+  the checksums published with the release.
+- **From source**: Rust 1.89+ (`cargo build --release`); tests run headless
+  (`cargo test`) with no display server required.
