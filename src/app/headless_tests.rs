@@ -5212,7 +5212,7 @@ fn search_filter_prunes_the_tree_and_scans_file_contents(cx: &mut TestAppContext
     draw_frame(&app, cx);
     let inner_row = leak_selector(format!(
         "file-row-{}",
-        dir.join("docs/inner-spec.md").display()
+        dir.join("docs").join("inner-spec.md").display()
     ));
     let other_row = leak_selector(format!("file-row-{}", dir.join("other.md").display()));
     let spec_file_row = leak_selector(format!("file-row-{}", dir.join("spec.md").display()));
@@ -5244,7 +5244,7 @@ fn search_filter_prunes_the_tree_and_scans_file_contents(cx: &mut TestAppContext
         assert!(!search.scanning, "the scan settled");
         assert_eq!(search.hits.len(), 2);
         // Subdirectory files come first — the tree's display order.
-        assert_eq!(search.hits[0].path, dir.join("docs/inner-spec.md"));
+        assert_eq!(search.hits[0].path, dir.join("docs").join("inner-spec.md"));
         assert_eq!(search.hits[0].line, 2);
         assert_eq!(search.hits[0].context, "spec inside");
         assert_eq!(search.hits[1].path, dir.join("spec.md"));
@@ -5338,7 +5338,7 @@ fn escape_closes_the_search_and_restores_the_expansion(cx: &mut TestAppContext) 
 
     let inner_row = leak_selector(format!(
         "file-row-{}",
-        dir.join("docs/inner-spec.md").display()
+        dir.join("docs").join("inner-spec.md").display()
     ));
     assert!(
         cx.debug_bounds(inner_row).is_some(),
