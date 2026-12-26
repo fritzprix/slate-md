@@ -74,7 +74,7 @@ fn find_ignoring_case(haystack: &str, needle: &str) -> Option<usize> {
     }
     let start = (0..=(h.len() - n.len()))
         .find(|&s| (0..n.len()).all(|k| h[s + k].eq_ignore_ascii_case(&n[k])))?;
-    Some(h[..start].iter().map(|c| c.len_utf8()).sum())
+    Some(start)
 }
 
 /// Issue #126: the display context line for a match — the line as-is
@@ -250,9 +250,10 @@ mod tests {
         assert_eq!(find_ignoring_case("spec", "spec"), Some(0));
         assert_eq!(find_ignoring_case("abc", "d"), None);
         assert_eq!(find_ignoring_case("abc", ""), Some(0));
-        // Character-index semantics: a multi-byte character before the
-        // match shifts the byte offset ("éä " is 5 bytes).
-        assert_eq!(find_ignoring_case("éä spec", "spec"), Some(5));
+        // Character-index semantics: "éä " is 3 characters (5 bytes)
+        // before the match — the index counts characters, so callers
+        // can window `truncate_context` over it safely.
+        assert_eq!(find_ignoring_case("éä spec", "spec"), Some(3));
     }
 
     #[test]
@@ -274,6 +275,28 @@ mod tests {
         assert!(head.starts_with('x'));
         assert!(head.ends_with('…'));
         assert!(!head.starts_with('…'));
+    }
+
+    #[test]
+    fn truncate_context_windows_multibyte_lines_by_character_index() {
+        // A match past CONTEXT_WIDTH characters but far past them in
+        // bytes: 150 "é" (300 bytes), a space, then "needle" — the
+        // match sits at character index 151 but byte offset 301.
+        // find_ignoring_case must resolve the character index, not
+        // the byte offset — a byte offset would index past the end of
+        // the char vector and panic the window.
+        let mut line = "é".repeat(150);
+        line.push_str(" needle ");
+        line.push_str(&"z".repeat(60));
+        assert_eq!(line.find("needle"), Some(301), "the byte offset");
+        let m = find_ignoring_case(&line, "needle").expect("match");
+        assert_eq!(m, 151, "the character index");
+        let ctx = truncate_context(&line, m, CONTEXT_WIDTH);
+        assert!(ctx.starts_with('…'), "clipped head marked: {ctx}");
+        assert!(ctx.ends_with('…'), "clipped tail marked: {ctx}");
+        assert!(ctx.contains("needle"), "the match stays in view");
+        let inner = ctx.trim_matches('…');
+        assert_eq!(inner.chars().count(), CONTEXT_WIDTH);
     }
 
     #[test]
