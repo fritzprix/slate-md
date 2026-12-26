@@ -3489,9 +3489,14 @@ fn moving_a_folder_into_its_descendant_is_blocked(cx: &mut TestAppContext) {
         cx,
         leak_selector(format!("folder-row-{}", dir.join("docs").display())),
     );
+    // Chained joins: `join("docs/sub")` keeps a `/` mid-path on Windows,
+    // which never matches the row's backslash separator form.
     let to = probe_center(
         cx,
-        leak_selector(format!("folder-row-{}", dir.join("docs/sub").display())),
+        leak_selector(format!(
+            "folder-row-{}",
+            dir.join("docs").join("sub").display()
+        )),
     );
     simulate_internal_drag(cx, from, to);
     draw_frame(&app, cx);
@@ -3565,9 +3570,11 @@ fn an_open_document_follows_a_moved_file_and_stays_dirty(cx: &mut TestAppContext
             shell.is_dirty(app_cx),
         )
     });
+    // Chained joins keep the row's separator form on Windows (the read
+    // below is a plain fs lookup, so its `/` form resolves the same).
     assert_eq!(
         path,
-        dir.join("docs/a.md"),
+        dir.join("docs").join("a.md"),
         "the path remaps to the new home"
     );
     assert_eq!(saved, "# a\n", "the saved text is untouched");
@@ -3603,7 +3610,7 @@ fn an_open_document_follows_a_moved_file_and_stays_dirty(cx: &mut TestAppContext
     });
     assert_eq!(
         path,
-        dir.join("archive/docs/a.md"),
+        dir.join("archive").join("docs").join("a.md"),
         "a document inside a moved folder is re-rooted"
     );
     assert!(dirty, "still dirty after the folder move");

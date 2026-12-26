@@ -268,12 +268,17 @@ pub fn move_into_target(source: &Path, target: &Path) -> MoveOutcome {
     let Ok(source_meta) = fs::symlink_metadata(source) else {
         return MoveOutcome::Failed;
     };
-    let Ok(target) = fs::canonicalize(target) else {
+    // The canonical form feeds the guards below only — the destination is
+    // built from the *given* target so [`MoveOutcome::Moved`] keeps the
+    // caller's path form: Windows `canonicalize` adds a `\\?\` verbatim
+    // prefix and expands 8.3 short names, and the open-document remap
+    // and the rescan tree compare paths textually.
+    let Ok(canon_target) = fs::canonicalize(target) else {
         return MoveOutcome::Failed;
     };
     // A same-parent drop is a silent no-op (the issue's first rule).
     if let Some(parent) = source.parent()
-        && fs::canonicalize(parent).is_ok_and(|p| p == target)
+        && fs::canonicalize(parent).is_ok_and(|p| p == canon_target)
     {
         return MoveOutcome::Noop;
     }
@@ -283,7 +288,7 @@ pub fn move_into_target(source: &Path, target: &Path) -> MoveOutcome {
         let Ok(src) = fs::canonicalize(source) else {
             return MoveOutcome::Failed;
         };
-        if target == src || target.starts_with(&src) {
+        if canon_target == src || canon_target.starts_with(&src) {
             return MoveOutcome::Blocked(MoveBlock::SelfOrDescendant);
         }
     }
