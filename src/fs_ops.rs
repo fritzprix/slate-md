@@ -431,6 +431,41 @@ pub fn count_files_recursive(dir: &Path) -> usize {
     count
 }
 
+/// Issue #124: the default name the inline new-folder input suggests
+/// (design §5.2, decision #3) — empty or whitespace-only input
+/// commits this name instead of cancelling (unlike New File, where an
+/// empty input cancels).
+pub const NEW_FOLDER_DEFAULT_NAME: &str = "untitled folder";
+
+/// Issue #124: resolve the inline new-folder input's text to a folder
+/// name that does not clash with a sibling. Pure and unit-tested
+/// (`fs_ops::tests`): trims first; empty or whitespace-only input
+/// defaults to [`NEW_FOLDER_DEFAULT_NAME`]; when a sibling already
+/// holds the resolved name, a numeric suffix with a space is appended
+/// until the name is free (`untitled folder 2`, `<name> 3`, …).
+/// `existing` carries the sibling names as the caller read them from
+/// the directory — files and folders alike, because a file named
+/// `docs` blocks creating a folder `docs` beside it.
+pub fn resolve_new_folder_name(raw: &str, existing: &[String]) -> String {
+    let trimmed = raw.trim();
+    let base = if trimmed.is_empty() {
+        NEW_FOLDER_DEFAULT_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !existing.iter().any(|name| name == &base) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base} {suffix}");
+        if !existing.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,5 +1016,39 @@ mod tests {
         assert_eq!(count_files_recursive(&docs), 3);
         assert_eq!(count_files_recursive(&docs.join("sub")), 2);
         assert_eq!(count_files_recursive(&root.join("missing")), 0);
+    }
+
+    /// Issue #124: empty/whitespace input defaults to `untitled
+    /// folder`; a free typed name passes through trimmed; a sibling
+    /// collision appends " 2"-style suffixes until the name is free.
+    #[test]
+    fn new_folder_name_resolution_and_dedup() {
+        let none: Vec<String> = Vec::new();
+        assert_eq!(resolve_new_folder_name("", &none), "untitled folder");
+        assert_eq!(resolve_new_folder_name("   \t ", &none), "untitled folder");
+        assert_eq!(resolve_new_folder_name("  docs  ", &none), "docs");
+
+        // The default name itself clashes: suffix from 2.
+        let default_taken = vec!["untitled folder".to_string()];
+        assert_eq!(
+            resolve_new_folder_name("", &default_taken),
+            "untitled folder 2"
+        );
+
+        // A typed name clashes: "<name> 2", and further clashes walk
+        // the suffix series until a free name appears.
+        let docs = vec!["docs".to_string()];
+        assert_eq!(resolve_new_folder_name("docs", &docs), "docs 2");
+        let docs_two = vec!["docs".to_string(), "docs 2".to_string()];
+        assert_eq!(resolve_new_folder_name("docs", &docs_two), "docs 3");
+
+        // Only a suffixed sibling exists: the base name is free.
+        let only_suffixed = vec!["docs 2".to_string()];
+        assert_eq!(resolve_new_folder_name("docs", &only_suffixed), "docs");
+
+        // Files and folders share one sibling namespace — a file
+        // named "docs" blocks the folder name just the same.
+        let file_named_docs = vec!["docs".to_string()];
+        assert_eq!(resolve_new_folder_name("docs", &file_named_docs), "docs 2");
     }
 }
