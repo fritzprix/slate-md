@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::*;
+use gpui_base::input::Position;
 use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, InputState};
 use gpui_component::{h_resizable, resizable_panel, ResizableState, Theme, ThemeMode};
 
@@ -81,6 +82,7 @@ mod folder_menu;
 mod headless_tests;
 mod panes;
 mod preview_view;
+mod search;
 mod settings_panel;
 #[cfg(test)]
 mod tests;
@@ -92,6 +94,7 @@ pub(crate) use explorer::*;
 pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
 pub(crate) use preview_view::*;
+pub(crate) use search::*;
 pub(crate) use theme_menu::*;
 pub(crate) use zoom_viewer::*;
 
@@ -227,6 +230,28 @@ pub struct SlateApp {
     /// meantime), and dropped by `open_file` when a different document
     /// is opened instead.
     pending_fragment: Option<(PathBuf, String)>,
+    /// Issue #126: a search-hit line awaiting its document — queued
+    /// when an explorer-search hit is clicked, consumed (caret move)
+    /// in `render` only once that exact document is current, and
+    /// dropped by `open_file` when a different document is opened
+    /// instead. Mirrors [`Self::pending_fragment`] (issue #64).
+    pending_line: Option<(PathBuf, usize)>,
+    /// Issue #126: the active explorer search (design §5.4, decision
+    /// #5) — the scope folder, its filter input, the live query, the
+    /// pre-search expansion snapshot, the in-flight scan flag, and the
+    /// collected content hits. `None` = search mode closed.
+    explorer_search: Option<ExplorerSearchState>,
+    /// Issue #126: the single pending content-scan wake while a search
+    /// query is active — assigning a new task drops (and thereby
+    /// cancels) the previous one, the [`Self::toast_task`] pattern
+    /// (issue #114); [`Self::search_scan_generation`] guards the wake
+    /// that already landed.
+    search_scan_task: Option<Task<()>>,
+    /// Issue #126: monotonically increasing scan-generation counter —
+    /// a wake applies its hits only while the generation still
+    /// matches, so a superseded query, a closed search, or a switched
+    /// workspace never paints stale results.
+    search_scan_generation: u64,
     /// Issue #114: the shared bottom-right toast, if visible. Set by
     /// `show_toast` (chrome.rs) with an auto-dismiss timer; issues
     /// #115/#116 (drag-and-drop feedback) reuse the same state and
@@ -399,6 +424,10 @@ impl SlateApp {
             },
             rendered_store: markdown_render::AnchorStore::new(ScrollHandle::new()),
             pending_fragment: None,
+            pending_line: None,
+            explorer_search: None,
+            search_scan_task: None,
+            search_scan_generation: 0,
             toast: None,
             toast_task: None,
             delete_undo: None,
@@ -510,6 +539,13 @@ impl SlateApp {
         // rest of the stack.
         if self.pending_folder_delete.take().is_some() {
             cx.notify();
+            return;
+        }
+        // Issue #126: the explorer search filter closes on Escape once
+        // the inline input has had its turn — the pre-search expansion
+        // snapshot is restored over the auto-expansions.
+        if self.explorer_search.is_some() {
+            self.close_search(cx);
             return;
         }
         if self.zoom_viewer.is_some() {
@@ -717,6 +753,16 @@ impl SlateApp {
         if stale_fragment {
             self.pending_fragment = None;
         }
+        // Issue #126: opening a different document abandons a queued
+        // search-hit line aimed at some other target — the same
+        // stale-drop as the fragment above.
+        let stale_line = self
+            .pending_line
+            .as_ref()
+            .is_some_and(|(queued, _)| *queued != path);
+        if stale_line {
+            self.pending_line = None;
+        }
         // Issue #12: the diagram zoom viewer belongs to the document
         // being replaced; dismiss it before the swap.
         self.zoom_viewer = None;
@@ -763,6 +809,8 @@ impl SlateApp {
         self.hovered_block = None;
         // Issue #64: a queued fragment targets the closing document.
         self.pending_fragment = None;
+        // Issue #126: a queued search-hit line targets it too.
+        self.pending_line = None;
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(String::new(), window, state_cx);
         });
@@ -1058,6 +1106,24 @@ impl Render for SlateApp {
                     self.rendered_store.scroll_to(&id, window, cx);
                 }
             }
+        }
+        // Issue #126: consume a queued search-hit line — but only once
+        // that exact document is the current one (while the dirty-close
+        // dialog holds another document open, the queue must not fire
+        // against it). The caret move focuses and reveals the line; a
+        // hit opened from Full Rendered already switched to Split Edit
+        // (`open_search_hit`), so the editor is on screen here.
+        if let Some((path, line)) = self.pending_line.clone()
+            && self.document.as_ref().is_some_and(|doc| doc.path == path)
+        {
+            self.pending_line = None;
+            self.editor_state.update(cx, |state, state_cx| {
+                state.set_cursor_position(
+                    Position::new((line.saturating_sub(1)) as u32, 0),
+                    window,
+                    state_cx,
+                );
+            });
         }
         // Issue #31: one theme source (the app theme toggle, same as the
         // render palette) drives the explorer open-row tint.
