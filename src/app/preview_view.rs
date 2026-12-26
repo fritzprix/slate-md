@@ -28,8 +28,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, px, rgb, App, Context, Entity, IntoElement, InteractiveElement, ParentElement, Render,
-    Styled, Window,
+    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window,
+    div, px, rgb,
 };
 
 use super::*;
@@ -147,6 +147,15 @@ impl PreviewView {
     /// The buffer's parsed block tree, cached by buffer text (issue
     /// #2): the document re-parses only when the text changed;
     /// otherwise the cached tree is reused (cloned for the renderer).
+    /// Issue #131: the diagram/math theme for this frame — derived
+    /// from the same resolved palette [`Self::render`] paints with,
+    /// so every engine call and snapshot agrees on one theme hash.
+    pub(crate) fn diagram_theme(&self, cx: &App) -> crate::diagram_theme::DiagramTheme {
+        crate::diagram_theme::DiagramTheme::from_palette(&markdown_render::Palette::for_variant(
+            active_variant(cx),
+        ))
+    }
+
     /// Issue #58 adds a trailing debounce on top: while editor events
     /// are still flowing (`last_edit_at` within
     /// [`PREVIEW_DEBOUNCE`]), a *changed* buffer keeps rendering the
@@ -179,9 +188,7 @@ impl PreviewView {
                         // headless tests can advance the debounce
                         // window; production keeps the same monotonic
                         // time base.
-                        cx.background_executor()
-                            .now()
-                            .saturating_duration_since(at)
+                        cx.background_executor().now().saturating_duration_since(at)
                             < PREVIEW_DEBOUNCE
                     }) =>
             {
@@ -214,23 +221,27 @@ impl Render for PreviewView {
         // `window.refreshing` — the new colors land without a restart
         // (a plain `SlateApp` notify would leave them stale).
         let palette = markdown_render::Palette::for_variant(active_variant(cx));
+        // Issue #131: the diagram/math theme follows the same resolved
+        // palette — one source of truth for every engine call and
+        // snapshot this frame.
+        let theme = crate::diagram_theme::DiagramTheme::from_palette(&palette);
         // Issue #4: feed the local PlantUML daemon, fold finished
         // renders into the cache, and wake exactly one extra frame
         // when new images (or failures) landed.
-        self.plantuml.ensure_requests(&blocks);
+        self.plantuml.ensure_requests(&blocks, &theme);
         self.plantuml.poll();
         if self.plantuml.take_done() {
             cx.notify();
         }
-        let diagrams = self.plantuml.snapshot();
+        let diagrams = self.plantuml.snapshot(&theme);
         // Issue #5: the same feed pattern for the offline math and
         // Mermaid surfaces (pure-Rust worker, SHA-256 cache).
-        self.surfaces.ensure_requests(&blocks);
+        self.surfaces.ensure_requests(&blocks, &theme);
         self.surfaces.poll();
         if self.surfaces.take_done() {
             cx.notify();
         }
-        let surf = self.surfaces.snapshot();
+        let surf = self.surfaces.snapshot(&theme);
         // Issue #64: per-frame link dispatch and heading anchors for
         // the split preview; the store wraps `preview_scroll`, the
         // handle this view's root tracks below.
@@ -267,14 +278,9 @@ impl Render for PreviewView {
         // and the queue entry is cleared either way.
         if let Some(app) = self.app.upgrade() {
             let target = app.update(cx, |this, _| {
-                let hit = this
-                    .pending_fragment
-                    .as_ref()
-                    .is_some_and(|(path, _)| {
-                        this.document
-                            .as_ref()
-                            .is_some_and(|doc| doc.path == *path)
-                    });
+                let hit = this.pending_fragment.as_ref().is_some_and(|(path, _)| {
+                    this.document.as_ref().is_some_and(|doc| doc.path == *path)
+                });
                 if hit {
                     this.pending_fragment.take()
                 } else {
@@ -293,16 +299,20 @@ impl Render for PreviewView {
             .overflow_y_scroll()
             .track_scroll(&self.preview_scroll)
             .bg(rgb(palette.bg))
-            .on_scroll(move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
-                // Convert the delta exactly like the pane's internal
-                // scroll listener does (lines × window line height), so
-                // the predicted offset matches the one the pane applies.
-                let delta_y = f64::from(event.delta.pixel_delta(window.line_height()).y);
-                let Some(app) = scroll_weak.upgrade() else {
-                    return;
-                };
-                app.update(app_cx, |this, cx| this.sync_editor_from_preview(delta_y, cx));
-            })
+            .on_scroll(
+                move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
+                    // Convert the delta exactly like the pane's internal
+                    // scroll listener does (lines × window line height), so
+                    // the predicted offset matches the one the pane applies.
+                    let delta_y = f64::from(event.delta.pixel_delta(window.line_height()).y);
+                    let Some(app) = scroll_weak.upgrade() else {
+                        return;
+                    };
+                    app.update(app_cx, |this, cx| {
+                        this.sync_editor_from_preview(delta_y, cx)
+                    });
+                },
+            )
             .child(
                 div()
                     .id("preview-surface")

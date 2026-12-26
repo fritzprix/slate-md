@@ -1004,11 +1004,12 @@ fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &
     for attempt in 0..SETTLE_LIMIT_ATTEMPTS {
         let view = cx.update(|_, app_cx| {
             app.update(app_cx, |shell, shell_cx| {
-                shell.preview_view.update(shell_cx, |pv, _pv_cx| {
-                    pv.surfaces.ensure_requests(&blocks);
+                shell.preview_view.update(shell_cx, |pv, pv_cx| {
+                    let theme = pv.diagram_theme(pv_cx);
+                    pv.surfaces.ensure_requests(&blocks, &theme);
                     pv.surfaces.poll();
                     pv.surfaces
-                        .snapshot()
+                        .snapshot(&theme)
                         .view(SurfaceKind::MathDisplay, source)
                 })
             })
@@ -1779,10 +1780,11 @@ fn settle_plantuml_png(
     for attempt in 0..SETTLE_LIMIT_ATTEMPTS {
         let view = cx.update(|_, app_cx| {
             app.update(app_cx, |shell, shell_cx| {
-                shell.preview_view.update(shell_cx, |pv, _pv_cx| {
-                    pv.plantuml.ensure_requests(&blocks);
+                shell.preview_view.update(shell_cx, |pv, pv_cx| {
+                    let theme = pv.diagram_theme(pv_cx);
+                    pv.plantuml.ensure_requests(&blocks, &theme);
                     pv.plantuml.poll();
-                    pv.plantuml.snapshot().view(source)
+                    pv.plantuml.snapshot(&theme).view(source)
                 })
             })
         });
@@ -3663,11 +3665,14 @@ fn context_menu_target(
     cx: &mut VisualTestContext,
 ) -> Option<(String, Option<PathBuf>)> {
     cx.update(|_, app_cx| {
-        app.read(app_cx).context_menu.as_ref().map(|menu| match &menu.target {
-            ContextMenuTarget::Folder(dir) => ("folder".to_string(), Some(dir.clone())),
-            ContextMenuTarget::File(path) => ("file".to_string(), Some(path.clone())),
-            ContextMenuTarget::Empty => ("empty".to_string(), None),
-        })
+        app.read(app_cx)
+            .context_menu
+            .as_ref()
+            .map(|menu| match &menu.target {
+                ContextMenuTarget::Folder(dir) => ("folder".to_string(), Some(dir.clone())),
+                ContextMenuTarget::File(path) => ("file".to_string(), Some(path.clone())),
+                ContextMenuTarget::Empty => ("empty".to_string(), None),
+            })
     })
 }
 
@@ -3875,7 +3880,10 @@ fn empty_space_and_header_disable_rename_and_delete(cx: &mut TestAppContext) {
     // nothing else changes.
     click_center(cx, "context-menu-rename-disabled");
     draw_frame(&app, cx);
-    assert!(context_menu_target(&app, cx).is_none(), "the menu dismissed");
+    assert!(
+        context_menu_target(&app, cx).is_none(),
+        "the menu dismissed"
+    );
     assert!(pending_inline(&app, cx).is_none(), "no input opened");
     assert!(
         cx.debug_bounds("rename-input").is_none(),
@@ -4178,7 +4186,10 @@ fn rename_invalid_and_unchanged_names_are_handled(cx: &mut TestAppContext) {
     set_pending_input(&app, cx, "a.md");
     cx.simulate_keystrokes("enter");
     draw_frame(&app, cx);
-    assert!(pending_inline(&app, cx).is_none(), "the unchanged name cancels");
+    assert!(
+        pending_inline(&app, cx).is_none(),
+        "the unchanged name cancels"
+    );
     assert!(a_md.exists(), "the file is untouched");
 
     // Empty: whitespace-only cancels silently too.
@@ -4253,9 +4264,7 @@ fn escape_cancels_the_rename_input_and_the_menu(cx: &mut TestAppContext) {
 /// set, `selected_folder`, and an open document inside the folder —
 /// and the tree rescan lists the folder's content under the new path.
 #[gpui::test]
-fn folder_rename_repoints_expansion_selection_and_open_document(
-    cx: &mut TestAppContext,
-) {
+fn folder_rename_repoints_expansion_selection_and_open_document(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
     let dir = unique_temp_dir("ws123-folder");
@@ -4303,7 +4312,12 @@ fn folder_rename_repoints_expansion_selection_and_open_document(
     let (path, expanded, selected) = cx.update(|_, app_cx| {
         let shell = app.read(app_cx);
         (
-            shell.document.as_ref().expect("the document survives").path.clone(),
+            shell
+                .document
+                .as_ref()
+                .expect("the document survives")
+                .path
+                .clone(),
             shell.expanded.iter().cloned().collect::<Vec<_>>(),
             shell.selected_folder.clone(),
         )
@@ -4313,10 +4327,7 @@ fn folder_rename_repoints_expansion_selection_and_open_document(
         expanded.contains(&renamed),
         "the expanded set re-points at the new path"
     );
-    assert!(
-        !expanded.contains(&docs),
-        "the old expanded entry is gone"
-    );
+    assert!(!expanded.contains(&docs), "the old expanded entry is gone");
     assert_eq!(selected, Some(renamed.clone()), "the selection follows");
 
     // The rescan lists the content under the new path, and the tree

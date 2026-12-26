@@ -1,15 +1,16 @@
+use crate::diagram_theme::DiagramTheme;
+use crate::markdown::Block;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use crate::markdown::Block;
 
-use super::*;
 use super::cache::cache_key;
 use super::daemon::Jvm;
 use super::native::{self, NativeError, Route};
-use super::png::{scan_png, PNG_IEND, PNG_SIG};
-use super::probe::{find_on_path, jar_path, APP_DIR, JAR_FILENAME, PLANTUML_RELEASES_URL};
+use super::png::{PNG_IEND, PNG_SIG, scan_png};
+use super::probe::{APP_DIR, JAR_FILENAME, PLANTUML_RELEASES_URL, find_on_path, jar_path};
 use super::smetana::{collect_plantuml, ensure_smetana};
+use super::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -43,6 +44,12 @@ fn puml_block(info: Option<&str>, text: &str) -> Block {
     }
 }
 
+/// Issue #131: the light palette's theme — the default under which
+/// the pre-theming tests run.
+fn light_theme() -> DiagramTheme {
+    DiagramTheme::from_palette(&crate::markdown_render::Palette::light())
+}
+
 const SRC: &str = "@startuml\nA->B\n@enduml\n";
 const CLASS_SRC: &str = "@startuml\nclass Alpha\nclass Beta\nAlpha <|-- Beta\n@enduml\n";
 const COMPONENT_SRC: &str = "@startuml\ncomponent A\ncomponent B\nA --> B\n@enduml\n";
@@ -60,13 +67,19 @@ const URL_INCLUDE_SRC: &str =
 #[test]
 fn cache_key_is_stable_for_identical_input() {
     let config = RenderConfig { smetana: false };
-    assert_eq!(cache_key(SRC, &config), cache_key(SRC, &config));
+    assert_eq!(
+        cache_key(SRC, &config, &[0u8; 32]),
+        cache_key(SRC, &config, &[0u8; 32])
+    );
 }
 
 #[test]
 fn cache_key_separates_sources() {
     let config = RenderConfig::default();
-    assert_ne!(cache_key(SRC, &config), cache_key("@startuml\nX->Y\n@enduml\n", &config));
+    assert_ne!(
+        cache_key(SRC, &config, &[0u8; 32]),
+        cache_key("@startuml\nX->Y\n@enduml\n", &config, &[0u8; 32])
+    );
 }
 
 #[test]
@@ -74,7 +87,28 @@ fn cache_key_separates_smetana_config() {
     let off = RenderConfig { smetana: false };
     let on = RenderConfig { smetana: true };
     // Same source, different layout engine ⇒ different bytes ⇒ different key.
-    assert_ne!(cache_key(SRC, &off), cache_key(SRC, &on));
+    assert_ne!(
+        cache_key(SRC, &off, &[0u8; 32]),
+        cache_key(SRC, &on, &[0u8; 32])
+    );
+}
+
+#[test]
+fn cache_key_separates_themes() {
+    // Issue #131: the theme hash is part of the key, so the same
+    // source under two palettes never shares a cache entry.
+    let config = RenderConfig::default();
+    let light = light_theme().hash_tag();
+    let dark = DiagramTheme::from_palette(&crate::markdown_render::Palette::dark()).hash_tag();
+    assert_ne!(light, dark);
+    assert_eq!(
+        cache_key(SRC, &config, &light),
+        cache_key(SRC, &config, &light)
+    );
+    assert_ne!(
+        cache_key(SRC, &config, &light),
+        cache_key(SRC, &config, &dark)
+    );
 }
 
 // ----- Smetana fallback (issue #4 change 3) -----
@@ -236,11 +270,11 @@ fn native_renders_common_families_without_jvm() {
         puml_block(Some("plantuml"), CLASS_SRC),
         puml_block(Some("plantuml"), COMPONENT_SRC),
     ];
-    engine.ensure_requests(&blocks);
+    engine.ensure_requests(&blocks, &light_theme());
     let mut rendered = 0;
     for _ in 0..200 {
         engine.poll();
-        let snap = engine.snapshot();
+        let snap = engine.snapshot(&light_theme());
         rendered = [SRC, CLASS_SRC, COMPONENT_SRC]
             .iter()
             .filter(|src| {
@@ -267,8 +301,11 @@ fn syntax_error_surfaces_without_jvm() {
     // reports it as a syntax error and the worker surfaces it without
     // spawning a JVM (issue #47).
     let mut engine = PlantumlEngine::with_probes(Probes::default());
-    engine.ensure_requests(&[puml_block(Some("plantuml"), URL_INCLUDE_SRC)]);
-    match settle_view(&mut engine, URL_INCLUDE_SRC) {
+    engine.ensure_requests(
+        &[puml_block(Some("plantuml"), URL_INCLUDE_SRC)],
+        &light_theme(),
+    );
+    match settle_view(&mut engine, URL_INCLUDE_SRC, &light_theme()) {
         DiagramView::Unavailable(Unavailable::RenderFailed(msg)) => {
             assert!(msg.contains("Cannot open URL"), "unexpected message: {msg}");
         }
@@ -277,15 +314,19 @@ fn syntax_error_surfaces_without_jvm() {
 }
 
 #[test]
-fn empty_diagram_source_is_a_syntax_error() {
-    // `@startuml @enduml` has no content: plantuml-core rejects it as
-    // a syntax error, surfaced without any JVM work (issue #47 guard).
+fn empty_diagram_source_hits_the_empty_render_guard() {
+    // Issue #131 changed the contract here: the worker injects the
+    // theme's skinparams into every source without one, so a bare
+    // `@startuml @enduml` is no longer an "Empty description" syntax
+    // error — the parser accepts the injected block, produces an
+    // elementless SVG, and the issue #47 empty-render guard rejects
+    // it (surfaced without any JVM work).
     let src = "@startuml\n@enduml\n";
     let mut engine = PlantumlEngine::with_probes(Probes::default());
-    engine.ensure_requests(&[puml_block(Some("plantuml"), src)]);
-    match settle_view(&mut engine, src) {
+    engine.ensure_requests(&[puml_block(Some("plantuml"), src)], &light_theme());
+    match settle_view(&mut engine, src, &light_theme()) {
         DiagramView::Unavailable(Unavailable::RenderFailed(msg)) => {
-            assert!(msg.contains("Empty description"), "unexpected message: {msg}");
+            assert!(msg.contains("empty diagram"), "unexpected message: {msg}");
         }
         other => panic!("expected RenderFailed, got {other:?}"),
     }
@@ -298,8 +339,12 @@ fn empty_render_guard_rejects_elementless_svg() {
     assert!(native::is_empty_render(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"6\" height=\"6\"/>"
     ));
-    assert!(!native::is_empty_render("<svg><rect width=\"2\" height=\"2\"/></svg>"));
-    assert!(!native::is_empty_render(&plantuml_core::render(SRC).unwrap()));
+    assert!(!native::is_empty_render(
+        "<svg><rect width=\"2\" height=\"2\"/></svg>"
+    ));
+    assert!(!native::is_empty_render(
+        &plantuml_core::render(SRC).unwrap()
+    ));
 }
 
 #[test]
@@ -316,8 +361,11 @@ fn unsupported_diagram_degrades_with_install_hint_without_jvm() {
         jar_expected: Some(expected.clone()),
         ..Probes::default()
     });
-    engine.ensure_requests(&[puml_block(Some("plantuml"), UNSUPPORTED_SRC)]);
-    match settle_view(&mut engine, UNSUPPORTED_SRC) {
+    engine.ensure_requests(
+        &[puml_block(Some("plantuml"), UNSUPPORTED_SRC)],
+        &light_theme(),
+    );
+    match settle_view(&mut engine, UNSUPPORTED_SRC, &light_theme()) {
         DiagramView::Unavailable(Unavailable::RenderFailed(msg)) => {
             assert!(msg.contains("timing"), "unexpected message: {msg}");
             assert!(msg.contains(&expected.display().to_string()));
@@ -389,8 +437,11 @@ fn unsupported_falls_back_to_jvm_and_reports_spawn_failure() {
         jar_expected: Some(fake_jar.clone()),
         jar: Some(fake_jar),
     });
-    engine.ensure_requests(&[puml_block(Some("plantuml"), UNSUPPORTED_SRC)]);
-    let view = settle_view(&mut engine, UNSUPPORTED_SRC);
+    engine.ensure_requests(
+        &[puml_block(Some("plantuml"), UNSUPPORTED_SRC)],
+        &light_theme(),
+    );
+    let view = settle_view(&mut engine, UNSUPPORTED_SRC, &light_theme());
     assert!(
         matches!(view, DiagramView::Unavailable(Unavailable::RenderFailed(_))),
         "expected RenderFailed, got {view:?}"
@@ -408,30 +459,85 @@ fn hint_messages_carry_actionable_detail() {
 #[test]
 fn cached_image_wins_over_pending() {
     let config = RenderConfig::default();
-    let key = cache_key(SRC, &config);
-    let mut diagrams = Diagrams::new(config);
+    let key = cache_key(SRC, &config, &[0u8; 32]);
+    let mut diagrams = Diagrams::new(config, [0u8; 32]);
     diagrams.entries.insert(key, Arc::from(&b"png-bytes"[..]));
     assert!(matches!(diagrams.view(SRC), DiagramView::Image(_)));
     // Unknown source reads as Pending while nothing is in flight.
     assert!(matches!(diagrams.view("other"), DiagramView::Pending));
 }
 
-/// poll + snapshot + view in one helper (mirrors the app's frame loop).
-fn snap_view(engine: &mut PlantumlEngine, source: &str) -> DiagramView {
+/// poll + snapshot + view in one helper (mirrors the app's frame
+/// loop) under the light theme — the pre-theming default.
+fn snap_view(engine: &mut PlantumlEngine, source: &str, theme: &DiagramTheme) -> DiagramView {
     engine.poll();
-    engine.snapshot().view(source)
+    engine.snapshot(theme).view(source)
 }
 
 /// poll until `source` leaves `Pending` (or the attempt budget runs
 /// out), mirroring the app's frame loop.
-fn settle_view(engine: &mut PlantumlEngine, source: &str) -> DiagramView {
-    let mut view = snap_view(engine, source);
+fn settle_view(engine: &mut PlantumlEngine, source: &str, theme: &DiagramTheme) -> DiagramView {
+    let mut view = snap_view(engine, source, theme);
     for _ in 0..200 {
         if !matches!(view, DiagramView::Pending) {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
-        view = snap_view(engine, source);
+        view = snap_view(engine, source, theme);
     }
     view
+}
+// ----- themed rendering (issue #131) -----
+
+#[test]
+fn themed_renders_differ_per_theme_and_round_trip_from_cache() {
+    // Issue #131 acceptance: offline themed PNGs — the same PlantUML
+    // source renders differently under the light and dark themes (the
+    // worker injects each theme's skinparams), and flipping back
+    // serves the cached bytes without re-rendering.
+    let light = light_theme();
+    let dark = DiagramTheme::from_palette(&crate::markdown_render::Palette::dark());
+    let mut engine = PlantumlEngine::with_probes(Probes::default());
+    let blocks = [puml_block(Some("plantuml"), SRC)];
+
+    engine.ensure_requests(&blocks, &light);
+    let DiagramView::Image(light_png) = settle_view(&mut engine, SRC, &light) else {
+        panic!("light render did not settle");
+    };
+    assert!(
+        light_png.starts_with(PNG_SIG) && light_png.len() > 200,
+        "light render must be a real PNG"
+    );
+    engine.take_done();
+
+    // The dark theme is a cache miss: it must render fresh bytes.
+    engine.ensure_requests(&blocks, &dark);
+    let mut dark_png = None;
+    for _ in 0..200 {
+        engine.poll();
+        if let DiagramView::Image(bytes) = engine.snapshot(&dark).view(SRC) {
+            dark_png = Some(bytes);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let dark_png = dark_png.expect("dark render did not settle");
+    assert_ne!(
+        light_png, dark_png,
+        "the theme must change the rendered bytes"
+    );
+    engine.take_done();
+
+    // Round trip: the light render is served from cache — no new
+    // work, identical bytes.
+    engine.ensure_requests(&blocks, &light);
+    engine.poll();
+    assert!(
+        !engine.take_done(),
+        "light render must be served from cache after the round trip"
+    );
+    let DiagramView::Image(cached) = engine.snapshot(&light).view(SRC) else {
+        panic!("cached light render missing");
+    };
+    assert_eq!(cached, light_png);
 }

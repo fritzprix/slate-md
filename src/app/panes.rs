@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use gpui::{
-    div, px, rgb, AnyElement, Entity,
-    InteractiveElement, IntoElement, ParentElement, Styled, Window,
-};
 use super::*;
+use gpui::{
+    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
+    rgb,
+};
+use std::sync::Arc;
 
 /// Syntax-highlighting language of the source editors (issue #9; design
 /// doc §5.4): the Markdown grammar of gpui-component's highlighter, colored
@@ -44,14 +44,21 @@ impl SlateApp {
         let mut engines_done = false;
         let (blocks, diagrams, surf) = self.preview_view.update(cx, |pv, cx| {
             let blocks = pv.preview_blocks(cx);
-            pv.plantuml.ensure_requests(&blocks);
+            // Issue #131: the theme follows the same resolved palette
+            // as the render path — one source of truth per frame.
+            let theme = pv.diagram_theme(cx);
+            pv.plantuml.ensure_requests(&blocks, &theme);
             pv.plantuml.poll();
             let done = pv.plantuml.take_done();
-            pv.surfaces.ensure_requests(&blocks);
+            pv.surfaces.ensure_requests(&blocks, &theme);
             pv.surfaces.poll();
             let done2 = pv.surfaces.take_done();
             engines_done = done || done2;
-            (blocks, pv.plantuml.snapshot(), pv.surfaces.snapshot())
+            (
+                blocks,
+                pv.plantuml.snapshot(&theme),
+                pv.surfaces.snapshot(&theme),
+            )
         });
         if engines_done {
             cx.notify();
@@ -287,5 +294,4 @@ impl SlateApp {
     }
 
     // ----- diagram zoom viewer (issue #12) --------------------------------
-
 }

@@ -1,8 +1,8 @@
-use gpui::{
-    div, img, px, rgb, AnyElement, ImageSource,
-    InteractiveElement, IntoElement, ParentElement, Styled, Window,
-};
 use super::*;
+use gpui::{
+    AnyElement, ImageSource, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
+    img, px, rgb,
+};
 
 // ----- diagram zoom viewer (issue #12; design doc §5.7, decision #6
 // option A; reworked by issue #98) ----------------------------------
@@ -166,7 +166,15 @@ impl SlateApp {
         // snapshots together.
         let (blocks, diagrams, surfaces) = self.preview_view.update(cx, |pv, cx| {
             let blocks = pv.preview_blocks(cx);
-            (blocks, pv.plantuml.snapshot(), pv.surfaces.snapshot())
+            // Issue #131: fresh engine snapshots under the frame's
+            // theme — the click path must resolve the same cache keys
+            // the render path wrote.
+            let theme = pv.diagram_theme(cx);
+            (
+                blocks,
+                pv.plantuml.snapshot(&theme),
+                pv.surfaces.snapshot(&theme),
+            )
         });
         let block = blocks.get(i)?;
         Self::diagram_image(block, &diagrams, &surfaces)
@@ -388,11 +396,7 @@ impl SlateApp {
                             .text_color(rgb(c.ink))
                             .child(div().id("zoom-label").child(viewer.label))
                             .child(zoom_button("zoom-out", ZOOM_OUT_GLYPH, -1))
-                            .child(
-                                div()
-                                    .id("zoom-pct")
-                                    .child(format!("{}%", viewer.zoom_pct)),
-                            )
+                            .child(div().id("zoom-pct").child(format!("{}%", viewer.zoom_pct)))
                             .child(zoom_button("zoom-in", ZOOM_IN_GLYPH, 1))
                             .child(div().flex_1())
                             .child(close_button),
@@ -420,5 +424,4 @@ impl SlateApp {
             )
             .into_any_element()
     }
-
 }

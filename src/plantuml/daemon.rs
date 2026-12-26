@@ -1,22 +1,31 @@
-use std::collections::{HashMap, HashSet};
+use crate::markdown::Block;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use crate::markdown::Block;
 
 use super::*;
 
 use super::cache::cache_key;
 use super::native::{self, NativeError, Route};
 use super::png::read_one_image;
-use super::probe::{Probes, JAR_FILENAME, PLANTUML_RELEASES_URL};
+use super::probe::{JAR_FILENAME, PLANTUML_RELEASES_URL, Probes};
 use super::smetana::{collect_plantuml, ensure_smetana};
+use super::theming::inject_theme;
+use crate::diagram_theme::DiagramTheme;
+use crate::render_cache::LruCache;
 
-/// One job sent to the worker thread.
+/// One job sent to the worker thread. Issue #131: the job carries the
+/// theme the render must use — the variant can flip between jobs, so
+/// the theme cannot live in the frozen [`RenderConfig`].
 pub(crate) enum Job {
-    Render { key: [u8; 32], source: String },
+    Render {
+        key: [u8; 32],
+        source: String,
+        theme: DiagramTheme,
+    },
     Shutdown,
 }
 
@@ -71,7 +80,10 @@ impl Daemon {
                 *tail_c.lock().unwrap_or_else(|e| e.into_inner()) = acc;
             });
         }
-        Ok(Self { child, stderr_tail: tail })
+        Ok(Self {
+            child,
+            stderr_tail: tail,
+        })
     }
 
     /// `true` while the child has not exited.
@@ -100,13 +112,16 @@ impl Daemon {
             stdin.write_all(b"\n")?;
         }
         stdin.flush()?;
-        let stdout = self
-            .child
-            .stdout
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdout missing"))?;
-        read_one_image(stdout)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "plantuml daemon closed the stream without a PNG"))
+        let stdout =
+            self.child.stdout.as_mut().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdout missing")
+            })?;
+        read_one_image(stdout)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "plantuml daemon closed the stream without a PNG",
+            )
+        })
     }
 }
 
@@ -168,16 +183,21 @@ pub(crate) fn worker_loop(
 ) {
     let mut daemon: Option<Daemon> = None;
     while let Ok(job) = jobs.recv() {
-        let Job::Render { key, source } = job else {
+        let Job::Render { key, source, theme } = job else {
             // Shutdown: leaving the loop drops `daemon`, killing the
             // child (issue #4 change 2).
             break;
         };
+        // Issue #131: paint the diagram with the job's theme. The
+        // injection runs before routing so the native and JVM paths
+        // produce theme-consistent bytes for the one cache key; a
+        // source that declares its own theme passes through verbatim.
+        let prepared = inject_theme(&source, &theme);
         // Issue #47: native first. Deterministic failures (syntax
         // errors, missing `@start` block) never pay JVM startup, and
         // `Unsupported`/`Empty` fall back to the daemon only when one
         // is installed.
-        match native::render_png(&source) {
+        match native::render_png(&prepared) {
             Ok(bytes) => {
                 let _ = results.send(Outcome::Rendered { key, bytes });
                 continue;
@@ -206,7 +226,7 @@ pub(crate) fn worker_loop(
             });
             continue;
         };
-        let prepared = ensure_smetana(&source, config.smetana);
+        let prepared = ensure_smetana(&prepared, config.smetana);
         let respawn = match &mut daemon {
             Some(d) => !d.alive(),
             None => true,
@@ -230,7 +250,8 @@ pub(crate) fn worker_loop(
         // failure arm (drop the broken daemon → next request respawns).
         let outcome = {
             let d = daemon.as_mut().expect("daemon just spawned or alive");
-            d.render(&prepared).map_err(|e| (e.to_string(), d.stderr_tail()))
+            d.render(&prepared)
+                .map_err(|e| (e.to_string(), d.stderr_tail()))
         };
         match outcome {
             Ok(bytes) => {
@@ -267,8 +288,11 @@ impl PlantumlEngine {
             tx: None,
             rx: None,
             worker: None,
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            failed: Arc::new(Mutex::new(HashMap::new())),
+            // Issue #131: bounded LRU caches — the theme hash is part
+            // of every key, so both themes' renders coexist under the
+            // entry/byte budgets instead of growing unbounded.
+            cache: Arc::new(Mutex::new(LruCache::new_default())),
+            failed: Arc::new(Mutex::new(LruCache::new_default())),
             pending: HashSet::new(),
             done: false,
         }
@@ -278,15 +302,18 @@ impl PlantumlEngine {
     /// that is neither cached nor already in flight. Idempotent; the
     /// app calls this before each frame's snapshot. Since issue #47
     /// this always runs — the native path needs no prerequisites.
-    pub fn ensure_requests(&mut self, blocks: &[Block]) {
+    /// Issue #131: `theme` keys the cache and rides the jobs; a cache
+    /// hit refreshes the entry's LRU position.
+    pub fn ensure_requests(&mut self, blocks: &[Block], theme: &DiagramTheme) {
         let mut sources = Vec::new();
         collect_plantuml(blocks, &mut sources);
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let theme_hash = theme.hash_tag();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let jobs: Vec<([u8; 32], String)> = sources
             .into_iter()
             .filter_map(|source| {
-                let key = cache_key(&source, &self.config);
-                if self.pending.contains(&key) || cache.contains_key(&key) {
+                let key = cache_key(&source, &self.config, &theme_hash);
+                if self.pending.contains(&key) || cache.get(&key).is_some() {
                     None
                 } else {
                     Some((key, source.to_string()))
@@ -301,7 +328,11 @@ impl PlantumlEngine {
         let tx = self.tx.as_ref().expect("worker just spawned");
         for (key, source) in jobs {
             self.pending.insert(key);
-            let _ = tx.send(Job::Render { key, source });
+            let _ = tx.send(Job::Render {
+                key,
+                source,
+                theme: *theme,
+            });
         }
     }
 
@@ -315,8 +346,7 @@ impl PlantumlEngine {
         // it whether a fallback daemon is available (issue #47).
         let jvm = self.jvm.clone();
         let config = self.config;
-        let worker =
-            std::thread::spawn(move || worker_loop(jrx, otx, jvm, config));
+        let worker = std::thread::spawn(move || worker_loop(jrx, otx, jvm, config));
         self.tx = Some(jtx);
         self.rx = Some(orx);
         self.worker = Some(worker);
@@ -330,18 +360,21 @@ impl PlantumlEngine {
         loop {
             match rx.try_recv() {
                 Ok(Outcome::Rendered { key, bytes }) => {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, Arc::from(bytes.into_boxed_slice()));
+                    let len = bytes.len();
+                    self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        key,
+                        Arc::from(bytes.into_boxed_slice()),
+                        len,
+                    );
                     self.pending.remove(&key);
                     self.done = true;
                 }
                 Ok(Outcome::Failed { key, error }) => {
+                    let len = error.len();
                     self.failed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, Unavailable::RenderFailed(error));
+                        .insert(key, Unavailable::RenderFailed(error), len);
                     self.pending.remove(&key);
                     self.done = true;
                 }
@@ -355,5 +388,4 @@ impl PlantumlEngine {
     pub fn take_done(&mut self) -> bool {
         std::mem::take(&mut self.done)
     }
-
 }

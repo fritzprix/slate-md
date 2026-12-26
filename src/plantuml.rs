@@ -29,6 +29,14 @@
 //! the render config (and therefore every cache key) is stable for the
 //! session.
 //!
+//! Theming (issue #131): the active [`DiagramTheme`] rides every
+//! render job — it cannot live in the frozen [`RenderConfig`] because
+//! the variant flips mid-session. The worker injects the theme's
+//! `skinparam` block into the source ([`theming::inject_theme`])
+//! before both render paths, and the theme hash is part of the cache
+//! key, so a flip re-keys the bounded LRU caches instead of
+//! invalidating them (a flip back serves cached bytes).
+//!
 //! Pipe framing: each request writes one `@start…@enduml` diagram to
 //! the daemon's stdin and reads stdout until a complete PNG (signature
 //! through the terminal `IEND` chunk) arrives. An unexpected EOF marks
@@ -45,7 +53,6 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-
 mod cache;
 mod daemon;
 mod native;
@@ -54,14 +61,19 @@ mod probe;
 mod smetana;
 #[cfg(test)]
 mod tests;
+mod theming;
 
-pub use smetana::is_plantuml;
+use crate::render_cache::LruCache;
 use cache::cache_key;
 use daemon::{Job, Jvm, Outcome};
-use probe::{app_data_base, find_on_path, jar_path, Probes};
+use probe::{Probes, app_data_base, find_on_path, jar_path};
+pub use smetana::is_plantuml;
 
 /// Settings that change the bytes the daemon produces. Frozen once at
 /// engine construction (the `dot` probe does not flip mid-session).
+/// The *theme* deliberately does not live here: the variant flips
+/// mid-session, so [`DiagramTheme`](crate::diagram_theme::DiagramTheme)
+/// rides each render job and the cache key instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct RenderConfig {
     /// `true` when Graphviz `dot` is absent: Smetana layout is injected
@@ -117,23 +129,29 @@ pub enum DiagramView {
 /// Immutable per-frame snapshot handed to the (pure) renderer.
 pub struct Diagrams {
     config: RenderConfig,
+    /// Issue #131: the theme hash the engine keyed its cache with —
+    /// [`Self::view`] recomputes keys under the same theme so the
+    /// renderer and the worker can never disagree about identity.
+    theme_hash: [u8; 32],
     entries: HashMap<[u8; 32], Arc<[u8]>>,
     failed: HashMap<[u8; 32], Unavailable>,
 }
 
 impl Diagrams {
-    fn new(config: RenderConfig) -> Self {
+    fn new(config: RenderConfig, theme_hash: [u8; 32]) -> Self {
         Self {
             config,
+            theme_hash,
             entries: HashMap::new(),
             failed: HashMap::new(),
         }
     }
 
-    /// The cache key the engine uses for `source` (shared so renderer
-    /// and worker can never disagree about identity).
+    /// The cache key the engine uses for `source` under the snapshot's
+    /// theme (shared so renderer and worker can never disagree about
+    /// identity).
     fn key(&self, source: &str) -> [u8; 32] {
-        cache_key(source, &self.config)
+        cache_key(source, &self.config, &self.theme_hash)
     }
 
     /// Resolve one diagram source to what to show this frame. Unknown
@@ -157,7 +175,9 @@ impl Diagrams {
 /// The app-facing PlantUML pipeline (issue #4). Owns the worker thread,
 /// the SHA-256 render cache, and the degradation state. The UI thread
 /// only calls [`PlantumlEngine::ensure_requests`], [`PlantumlEngine::poll`],
-/// and [`PlantumlEngine::snapshot`] — all non-blocking.
+/// and [`PlantumlEngine::snapshot`] — all non-blocking. Issue #131: the
+/// caches are bounded LRUs keyed per theme, and every call carries the
+/// active [`DiagramTheme`](crate::diagram_theme::DiagramTheme).
 pub struct PlantumlEngine {
     config: RenderConfig,
     /// JVM fallback availability, probed once at construction (issue
@@ -166,8 +186,8 @@ pub struct PlantumlEngine {
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Outcome>>,
     worker: Option<JoinHandle<()>>,
-    cache: Arc<Mutex<HashMap<[u8; 32], Arc<[u8]>>>>,
-    failed: Arc<Mutex<HashMap<[u8; 32], Unavailable>>>,
+    cache: Arc<Mutex<LruCache<Arc<[u8]>>>>,
+    failed: Arc<Mutex<LruCache<Unavailable>>>,
     /// Keys with a render in flight (dedupe; main-thread only).
     pending: HashSet<[u8; 32]>,
     /// Set when completions landed since the last [`Self::take_done`].
@@ -194,7 +214,6 @@ impl PlantumlEngine {
             jar,
         })
     }
-
 }
 
 impl Default for PlantumlEngine {
