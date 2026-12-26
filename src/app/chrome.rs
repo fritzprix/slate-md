@@ -563,6 +563,12 @@ impl SlateApp {
                     bar = bar.child(
                         div()
                             .id("docbar-dirty-dot")
+                            // Issue #116: test-build probe — the dirty
+                            // dot is the visual contract that the
+                            // buffer differs from disk (the same
+                            // probe pattern `toast-notice` and the
+                            // explorer rows use, issue #99).
+                            .debug_selector(|| "docbar-dirty-dot".to_string())
                             .size(px(8.))
                             .rounded_full()
                             .flex_shrink_0()
