@@ -137,6 +137,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # resolution.
 serde_json = "1"
 
+# Issue #125: the OS trash destination for context-menu deletes
+# (design decision #6) — deleted files and folders move to the
+# platform trash instead of being unlinked. Pure-Rust per-platform
+# backends (freedesktop trash spec on Linux, Finder via objc2 on
+# macOS, the Recycle Bin via the `windows` crate) — no C compiler or
+# cmake anywhere, so the toolchain-free build policy holds on the
+# ubuntu/windows CI and macOS release targets.
+trash = "5.4"
+
 # Issue #89: headless UI test harness. The `test-support` feature exposes
 # gpui's `TestAppContext` / `TestWindow` (NoopTextSystem, deterministic
 # scheduler clock, no OS window server) so structural tests run headless
