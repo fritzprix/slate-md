@@ -212,6 +212,9 @@ impl SlateApp {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        // Issue #134: the PDF export popover closes when another menu
+        // opens — the menus are mutually exclusive.
+        self.close_pdf_menu(cx);
         self.context_menu = Some(ContextMenu { target, at });
         cx.notify();
     }

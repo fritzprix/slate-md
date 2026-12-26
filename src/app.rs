@@ -54,6 +54,7 @@ use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
 use crate::markdown_render::ReadingWidth;
+use crate::pdf_options::PdfOptions;
 use crate::plantuml;
 use crate::recent;
 use crate::rendered;
@@ -64,7 +65,7 @@ use crate::theme_state::ThemeState;
 use crate::ui_state;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
-use crate::{CancelMenu, CloseFile, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
+use crate::{CancelMenu, CloseFile, ExportPdf, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
 
 use crate::close_flow::{
     decide_close, dialog_title, CloseDecision, CloseIntent, DialogChoice, PendingClose,
@@ -81,6 +82,7 @@ mod folder_menu;
 #[cfg(test)]
 mod headless_tests;
 mod panes;
+mod pdf_menu;
 mod preview_view;
 mod search;
 mod settings_panel;
@@ -210,6 +212,20 @@ pub struct SlateApp {
     /// Issue #113: the "Open Recent ▸" submenu inside the File
     /// dropdown is expanded. Reset whenever the dropdown closes.
     recent_submenu_open: bool,
+    /// Issue #134: the PDF export options (design §5.4) — persisted
+    /// best-effort to `<config>/ui-state.toml` next to the reading
+    /// width; the default is `{ LightPrint, A4, Normal, false }`
+    /// (decisions #5 and #8).
+    pdf_options: PdfOptions,
+    /// Issue #134: the PDF export popover (the mode-bar `PDF ▾`
+    /// button) is open — mutually exclusive with the File dropdown,
+    /// the theme picker, and the context menu.
+    pdf_menu_open: bool,
+    /// Issue #134: an export is in flight — `Save PDF…` renders its
+    /// `Exporting…` state. #135's engine worker owns the reset and
+    /// the completion toast; no export completes yet, so nothing
+    /// clears this in v1 (the seam is [`SlateApp::on_export_pdf`]).
+    pdf_exporting: bool,
     /// Issue #66/#123/#124: the inline explorer input pending — a
     /// new-file prompt, a new-folder prompt, or an in-row rename, with
     /// its single-line input state. `None` = no input open; the OS
@@ -398,6 +414,19 @@ impl SlateApp {
                     .unwrap_or_default(),
                 None => ReadingWidth::default(),
             },
+            // Issue #134: the persisted PDF export options — the same
+            // best-effort contract as the reading width above: a
+            // missing, unreadable, or invalid file (or an unresolvable
+            // config dir) keeps the `{ LightPrint, A4, Normal, false }`
+            // default (design §5.4, decisions #5 and #8).
+            pdf_options: match recent::config_dir() {
+                Some(dir) => ui_state::UiState::load(&dir)
+                    .map(|state| state.pdf)
+                    .unwrap_or_default(),
+                None => PdfOptions::default(),
+            },
+            pdf_menu_open: false,
+            pdf_exporting: false,
             // Issue #100: the Settings panel starts closed; its theme
             // list fills on the first open.
             settings_open: false,
@@ -566,6 +595,8 @@ impl SlateApp {
         // Issue #113: the File dropdown (and its recent submenu) closes
         // with the other overlays.
         self.close_file_menu(cx);
+        // Issue #134: the PDF export popover closes with the rest.
+        self.close_pdf_menu(cx);
     }
 
     /// Mode bar buttons and ⌘1/⌘2/⌘3 keycaps switch the pane instantly
@@ -610,6 +641,9 @@ impl SlateApp {
         if let Some(dir) = recent::config_dir() {
             let state = ui_state::UiState {
                 reading_width: width,
+                // Issue #134: the PDF options ride along — `save`
+                // writes the whole state file.
+                pdf: self.pdf_options,
             };
             let _ = state.save(&dir);
         }
@@ -1152,6 +1186,13 @@ impl Render for SlateApp {
         } else {
             None
         };
+        // Issue #134: the PDF export popover renders in the same
+        // stack — above the shell, below the dialog.
+        let pdf_menu_overlay = if self.pdf_menu_open {
+            Some(self.pdf_menu_overlay())
+        } else {
+            None
+        };
         let dialog = if self.pending_close.is_some() {
             Some(self.close_dialog())
         } else {
@@ -1186,7 +1227,10 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_cancel_menu))
             // Issue #99: Ctrl/Cmd+B toggles the explorer.
-            .on_action(cx.listener(Self::on_toggle_explorer));
+            .on_action(cx.listener(Self::on_toggle_explorer))
+            // Issue #134: ⇧⌘E / Ctrl+Shift+E toggles the PDF export
+            // popover.
+            .on_action(cx.listener(Self::on_export_pdf_action));
         root = root.child(menu_bar.into_any_element());
         root = root.child(mode_bar);
         // Issue #100 item 2: the main split and the Settings panel
@@ -1214,6 +1258,11 @@ impl Render for SlateApp {
             root = root.child(menu);
         }
         if let Some(menu) = file_menu_overlay {
+            root = root.child(menu);
+        }
+        // Issue #134: the PDF export popover paints above the menus
+        // (they are mutually exclusive, so the order is cosmetic).
+        if let Some(menu) = pdf_menu_overlay {
             root = root.child(menu);
         }
         if let Some(dialog) = dialog {

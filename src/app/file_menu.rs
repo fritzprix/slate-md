@@ -15,9 +15,10 @@
 //! the row expands the [`recent::RecentFolders`] list, leaving the whole
 //! trigger+list group collapses it. Selecting a folder routes through
 //! [`SlateApp::request_switch_folder`], so a dirty document confirms
-//! first (decision #12, extended by issue #113). `Save` and `Close
-//! File` render disabled — muted, no hover, no click handler — when no
-//! document is open.
+//! first (decision #12, extended by issue #113). `Export PDF…` (issue
+//! #134, design §5.4) closes the dropdown and opens the PDF export
+//! popover. `Save`, `Export PDF…`, and `Close File` render disabled —
+//! muted, no hover, no click handler — when no document is open.
 //!
 //! Kept GPUI-thin like the other menu modules: all decision logic lives
 //! in the pure [`crate::close_flow`] module.
@@ -38,6 +39,7 @@ const FILE_MENU_NEW: &str = "New File";
 const FILE_MENU_RECENT_CLOSED: &str = "Open Recent ▸";
 const FILE_MENU_RECENT_OPEN: &str = "Open Recent ▾";
 const FILE_MENU_SAVE: &str = "Save";
+const FILE_MENU_EXPORT_PDF: &str = "Export PDF…";
 const FILE_MENU_CLOSE: &str = "Close File";
 const FILE_MENU_QUIT: &str = "Quit";
 const FILE_MENU_NO_RECENTS: &str = "No recent folders";
@@ -45,13 +47,17 @@ const FILE_MENU_NO_RECENTS: &str = "No recent folders";
 impl SlateApp {
     /// Issue #113: open the dropdown. The other overlays close first —
     /// the theme picker's close restores a hover preview
-    /// ([`SlateApp::close_theme_menu`]), the context menu simply drops.
+    /// ([`SlateApp::close_theme_menu`]), the context menu and the
+    /// issue-#134 PDF export popover simply drop.
     /// (A trigger click while another menu is open also reaches that
     /// menu's click catcher, which closes it — the explicit closes here
     /// keep the state machine correct for direct handler calls.)
     pub(crate) fn open_file_menu(&mut self, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
         self.close_theme_menu(cx);
+        // Issue #134: the PDF export popover closes the other way too
+        // — the menus are mutually exclusive.
+        self.close_pdf_menu(cx);
         self.file_menu_open = true;
         self.recent_submenu_open = false;
         cx.notify();
@@ -229,6 +235,25 @@ impl SlateApp {
                 entity.update(cx, |this, cx| {
                     this.close_file_menu(cx);
                     this.on_save(&SaveFile, window, cx);
+                });
+            })),
+        ));
+
+        // Export PDF… — issue #134 (design §5.4, decision #2 option C):
+        // closes the dropdown and opens the PDF export popover — the
+        // same popover the mode-bar `PDF ▾` button and the ⇧⌘E /
+        // Ctrl+Shift+E action toggle (the popover caption documents
+        // the row). Disabled without a document, like Save and Close.
+        let entity = self.entity.clone();
+        panel = panel.child(file_menu_row(
+            "file-menu-export-pdf",
+            FILE_MENU_EXPORT_PDF,
+            &c,
+            has_doc,
+            Some(Box::new(move |_, cx| {
+                entity.update(cx, |this, cx| {
+                    this.close_file_menu(cx);
+                    this.open_pdf_menu(cx);
                 });
             })),
         ));
