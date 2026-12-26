@@ -45,12 +45,12 @@ const FILE_MENU_NO_RECENTS: &str = "No recent folders";
 impl SlateApp {
     /// Issue #113: open the dropdown. The other overlays close first —
     /// the theme picker's close restores a hover preview
-    /// ([`SlateApp::close_theme_menu`]), the folder menu simply drops.
+    /// ([`SlateApp::close_theme_menu`]), the context menu simply drops.
     /// (A trigger click while another menu is open also reaches that
     /// menu's click catcher, which closes it — the explicit closes here
     /// keep the state machine correct for direct handler calls.)
     pub(crate) fn open_file_menu(&mut self, cx: &mut Context<Self>) {
-        self.close_folder_menu(cx);
+        self.close_context_menu(cx);
         self.close_theme_menu(cx);
         self.file_menu_open = true;
         self.recent_submenu_open = false;

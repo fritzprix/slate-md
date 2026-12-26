@@ -739,6 +739,11 @@ pub(crate) const TOAST_DISMISS: Duration = Duration::from_secs(3);
 /// the editor opens Markdown only, so the click explains instead.
 pub(crate) const TOAST_NOT_MARKDOWN: &str = "Markdown-only editor";
 
+/// Issue #123: the toast for committing an inline rename onto a name
+/// a sibling already holds — the input stays open for correction (the
+/// design §5.1 adopted default; no overwrite, no auto-rename).
+pub(crate) const TOAST_NAME_EXISTS: &str = "name already exists";
+
 impl SlateApp {
     /// Issue #114: show the shared toast with `message` bottom-right,
     /// auto-dismissed after [`TOAST_DISMISS`]. Calling this while a

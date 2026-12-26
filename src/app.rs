@@ -195,8 +195,9 @@ pub struct SlateApp {
     /// Set while the unsaved-changes dialog (decision #12) waits for a
     /// choice; `None` = no dialog.
     pending_close: Option<PendingClose>,
-    /// Open folder context menu (issue #7), if any.
-    folder_menu: Option<FolderMenu>,
+    /// Open unified right-click context menu (issue #123, extending
+    /// the issue-#7 folder menu), if any.
+    context_menu: Option<ContextMenu>,
     /// Issue #91: the open theme picker menu, if any — the scanned user
     /// theme list, the per-file rescan errors, and the last operation
     /// message. `None` = menu closed.
@@ -206,10 +207,10 @@ pub struct SlateApp {
     /// Issue #113: the "Open Recent ▸" submenu inside the File
     /// dropdown is expanded. Reset whenever the dropdown closes.
     recent_submenu_open: bool,
-    /// Issue #66: the inline new-file input pending in the explorer —
-    /// its target folder and single-line input state. `None` = no
-    /// input open; the OS new-path dialog is gone.
-    pending_new_file: Option<PendingNewFile>,
+    /// Issue #66/#123: the inline explorer input pending — a new-file
+    /// prompt or an in-row rename, with its single-line input state.
+    /// `None` = no input open; the OS new-path dialog is gone.
+    pending_inline_input: Option<PendingInlineInput>,
     /// Issue #63: recently opened folders, most recent first — shown
     /// in the explorer empty state and persisted best-effort to the
     /// platform config directory.
@@ -367,13 +368,13 @@ impl SlateApp {
             selected_folder: None,
             document: None,
             pending_close: None,
-            folder_menu: None,
+            context_menu: None,
             theme_menu: None,
             // Issue #113: the File menu and its recent submenu start
             // closed.
             file_menu_open: false,
             recent_submenu_open: false,
-            pending_new_file: None,
+            pending_inline_input: None,
             // Issue #63: load the recent-folders list at startup; an
             // unresolvable config dir (or missing/invalid file) leaves
             // the list empty.
@@ -469,18 +470,20 @@ impl SlateApp {
         self.set_mode(ViewMode::FullRendered, window, cx);
     }
 
-    /// Escape closes an open inline new-file input first (issue #66 —
+    /// Escape closes an open inline explorer input first (issue #66 —
     /// the input is the most immediate UI element and Escape cancels
-    /// it without creating a file), then the diagram zoom viewer when
+    /// it without creating a file; issue #123 extends this to the
+    /// in-row rename input), then the diagram zoom viewer when
     /// it is open (issue #12 — the topmost overlay, and the document
-    /// was never touched), otherwise dismisses the folder context menu
-    /// (issue #7, decision #11), the theme picker (issue #91), or the
+    /// was never touched), otherwise dismisses the unified context
+    /// menu (issue #123, extending the issue-#7 folder menu), the
+    /// theme picker (issue #91), or the
     /// File menu (issue #113) and commits an open inline block edit
     /// (issue #10: "Blur / Escape / Ctrl-Cmd+Enter splices source back"
     /// — the hint line's "cancel" names leaving edit mode; the splice
     /// is the result).
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cancel_new_file(cx) {
+        if self.cancel_inline_input(cx) {
             return;
         }
         if self.zoom_viewer.is_some() {
@@ -496,7 +499,7 @@ impl SlateApp {
             cx.notify();
         }
         self.commit_block_edit(window, cx);
-        self.close_folder_menu(cx);
+        self.close_context_menu(cx);
         self.close_theme_menu(cx);
         // Issue #113: the File dropdown (and its recent submenu) closes
         // with the other overlays.
@@ -1034,11 +1037,12 @@ impl Render for SlateApp {
         // render palette) drives the explorer open-row tint.
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let split = self.main_split(window, dark, dirty, preview);
-        // The folder context menu (issue #7) renders above the shell; the
-        // unsaved-changes dialog renders last so it paints above
-        // everything and is never blocked by the menu's click catcher.
-        let menu_overlay = if self.folder_menu.is_some() {
-            Some(self.folder_menu_overlay())
+        // The unified context menu (issue #123, extending issue #7)
+        // renders above the shell; the unsaved-changes dialog renders
+        // last so it paints above everything and is never blocked by
+        // the menu's click catcher.
+        let menu_overlay = if self.context_menu.is_some() {
+            Some(self.context_menu_overlay(window))
         } else {
             None
         };
