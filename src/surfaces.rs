@@ -15,13 +15,27 @@
 //! not resubmitted within the session (no render churn), matching the
 //! deterministic-cache philosophy of issue #4.
 //!
-//! Theme note: PNGs are rendered with the engines' default (dark-ink,
-//! transparent-background) styling and presented by the renderer
-//! inside a light "figure card" (and, inline, a fixed line-height
-//! slot), so they stay readable on both themes without making the
-//! render cache theme-dependent.
+//! Theme note (issue #131): every surface renders with the active
+//! [`DiagramTheme`] derived from the resolved preview palette —
+//! Mermaid through a compiled merman theme document (transparent
+//! canvas, `surface` node fills, `accent` strokes, `ink` labels,
+//! `ink_dim` edges, `border` clusters; a source that declares its own
+//! Mermaid theme wins via `ThemePrecedence::Source`), math through the
+//! palette's ink on a transparent PNG. The theme hash is part of every
+//! cache key, so a variant flip re-keys the bounded LRU caches instead
+//! of invalidating them: a flip back serves cached bytes.
+//!
+//! Degradation mirrors issue #4: a construct the engine rejects fails
+//! that one surface with the engine's own message shown under the
+//! preserved source; nothing blocks the editor. A failed surface is
+//! not resubmitted within the session (no render churn), matching the
+//! deterministic-cache philosophy of issue #4 — failed entries are
+//! keyed per theme, so a failure under one theme never blocks the
+//! other.
 
+use crate::diagram_theme::{DiagramTheme, hex6};
 use crate::markdown::{Block, Inline, TableCell};
+use crate::render_cache::LruCache;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -57,10 +71,18 @@ impl SurfaceKind {
 }
 
 /// SHA-256 cache key for one surface (issue #5, mirroring issue #4's
-/// change 1): the kind tag and the source bytes.
-fn cache_key(kind: SurfaceKind, source: &str) -> [u8; 32] {
+/// change 1, extended by issue #131): the kind tag, the theme hash,
+/// and the source bytes. The same source renders differently per kind
+/// *and* per theme (math display style differs from inline; Mermaid
+/// and math colors follow the palette), so the bytes must never be
+/// shared across kinds or themes. Mixing the theme in — instead of
+/// clearing the cache on a variant flip — is what makes a flip back
+/// serve cached bytes.
+fn cache_key(kind: SurfaceKind, theme_hash: &[u8; 32], source: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(kind.tag().as_bytes());
+    h.update([0xffu8]);
+    h.update(theme_hash);
     h.update([0xffu8]);
     h.update(source.as_bytes());
     h.finalize().into()
@@ -80,6 +102,10 @@ pub enum RenderView {
 /// Immutable per-frame snapshot handed to the (pure) renderer.
 #[derive(Debug, Clone, Default)]
 pub struct Surfaces {
+    /// Issue #131: the theme hash the engine keyed its cache with —
+    /// [`Self::view`] recomputes keys under the same theme so the
+    /// renderer and the worker can never disagree about identity.
+    theme_hash: [u8; 32],
     entries: HashMap<[u8; 32], Arc<[u8]>>,
     failed: HashMap<[u8; 32], String>,
 }
@@ -90,7 +116,7 @@ impl Surfaces {
     /// requests before every snapshot, so "unknown" only means "the
     /// next frame will show it".
     pub fn view(&self, kind: SurfaceKind, source: &str) -> RenderView {
-        let key = cache_key(kind, source);
+        let key = cache_key(kind, &self.theme_hash, source);
         if let Some(bytes) = self.entries.get(&key) {
             return RenderView::Image(bytes.clone());
         }
@@ -103,12 +129,14 @@ impl Surfaces {
 
 // ----- the worker -----
 
-/// One job sent to the worker thread.
+/// One job sent to the worker thread. Issue #131: the job carries the
+/// theme the render must use — the variant can flip between jobs.
 enum Job {
     Render {
         key: [u8; 32],
         kind: SurfaceKind,
         source: String,
+        theme: DiagramTheme,
     },
     Shutdown,
 }
@@ -134,6 +162,11 @@ enum Outcome {
 struct WorkerEngines {
     mermaid: Result<merman::Renderer, String>,
     math_font: Result<latex_rust::MathFont, String>,
+    /// Issue #131: compiled Mermaid themes memoized per theme hash —
+    /// one palette compiles one document once, and every diagram (and
+    /// every later flip back to that palette) reuses the resolved
+    /// theme. Keyed by [`DiagramTheme::hash_tag`].
+    mermaid_themes: HashMap<[u8; 32], merman::theme::ThemeSelection>,
 }
 
 /// Issue #65: the process-wide memo for the Mermaid font context.
@@ -217,18 +250,12 @@ fn build_mermaid_font_context(
 ) -> Result<merman_export::NativeFontContext, String> {
     match try_system_font_context(control) {
         Ok(context) => Ok(context),
-        Err(system_err) => {
-            merman_export::NativeFontContext::from_font_bytes(
-                merman_export::bundled_font_data(),
-                merman_export::NativeFontLimits::default(),
-                control,
-            )
-            .map_err(|e| {
-                format!(
-                    "mermaid: font context (system attempt failed — {system_err}): {e}"
-                )
-            })
-        }
+        Err(system_err) => merman_export::NativeFontContext::from_font_bytes(
+            merman_export::bundled_font_data(),
+            merman_export::NativeFontLimits::default(),
+            control,
+        )
+        .map_err(|e| format!("mermaid: font context (system attempt failed — {system_err}): {e}")),
     }
 }
 
@@ -242,22 +269,137 @@ fn build_engines() -> WorkerEngines {
     });
     let math_font = latex_rust::MathFont::stix_two_math()
         .map_err(|e| format!("math: embedded font unavailable: {e}"));
-    WorkerEngines { mermaid, math_font }
+    WorkerEngines {
+        mermaid,
+        math_font,
+        mermaid_themes: HashMap::new(),
+    }
+}
+
+// ----- issue #131: the Mermaid theme document -----
+
+/// The Mermaid v2 theme document for one palette (design §5.1):
+/// transparent canvas, `surface` node fills, `accent` node strokes,
+/// `ink` labels, `ink_dim` edges, `border` clusters. The compiler
+/// derives the remaining roles from the seed; every role the design
+/// names is pinned explicitly so the render is deterministic.
+fn mermaid_theme_document(theme: &DiagramTheme) -> String {
+    let appearance = if theme.dark { "dark" } else { "light" };
+    let ink = hex6(theme.ink);
+    let ink_dim = hex6(theme.ink_dim);
+    let accent = hex6(theme.accent);
+    let surface = hex6(theme.surface);
+    let border = hex6(theme.border);
+    format!(
+        r##"{{
+  "schema_version": 2,
+  "default_appearance": "{appearance}",
+  "appearances": {{
+    "{appearance}": {{
+      "seed": {{
+        "canvas": "#00000000",
+        "ink": "{ink}",
+        "accent": "{accent}",
+        "surface": "{surface}",
+        "callout": "{surface}"
+      }},
+      "roles": {{
+        "surface.node": "{surface}",
+        "surface.container": "{surface}",
+        "surface.callout": "{surface}",
+        "surface.emphasis": "{surface}",
+        "stroke.border": "{border}",
+        "stroke.connector": "{ink_dim}",
+        "stroke.guide": "{ink_dim}",
+        "text.primary": "{ink}",
+        "text.muted": "{ink_dim}",
+        "text.title": "{ink}",
+        "text.callout": "{ink}"
+      }}
+    }}
+  }}
+}}"##
+    )
+}
+
+/// Issue #131: the preset-fallback notice is logged once per process
+/// (design §5.1: "fallback logs once to stderr").
+static PRESET_FALLBACK_LOGGED: OnceLock<()> = OnceLock::new();
+
+fn log_preset_fallback_once(reason: &str) {
+    if PRESET_FALLBACK_LOGGED.set(()).is_ok() {
+        eprintln!(
+            "slate-md: Mermaid theme document rejected ({reason}); \
+             themed diagram renders fall back to the merman Studio preset"
+        );
+    }
+}
+
+/// Issue #131: the compiled Mermaid theme for one palette, memoized
+/// per theme hash in the worker's engines. `ThemeSelection::document`
+/// validates the document up front; a rejection degrades to merman's
+/// paired Studio preset (logged once) so a diagram always renders —
+/// defensive per design §5.1. `ThemePrecedence::Source` keeps an
+/// authored Mermaid theme (`%%{init: {"theme": …}}%%`) in charge when
+/// the source declares one (design decision #4).
+fn mermaid_theme_selection(
+    engines: &mut WorkerEngines,
+    theme: &DiagramTheme,
+) -> Result<merman::theme::ThemeSelection, String> {
+    let tag = theme.hash_tag();
+    if let Some(selection) = engines.mermaid_themes.get(&tag) {
+        return Ok(selection.clone());
+    }
+    let appearance = if theme.dark {
+        merman::theme::Appearance::Dark
+    } else {
+        merman::theme::Appearance::Light
+    };
+    let selection =
+        match serde_json::from_str::<merman::theme::ThemeDocument>(&mermaid_theme_document(theme))
+            .map_err(|e| e.to_string())
+            .and_then(|document| {
+                merman::theme::ThemeSelection::document(document, Some(appearance))
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(selection) => selection,
+            Err(reason) => {
+                log_preset_fallback_once(&reason);
+                merman::theme::ThemeSelection::preset(
+                    merman::theme::BuiltinPreset::Studio,
+                    Some(appearance),
+                )
+            }
+        };
+    let selection = selection.with_precedence(merman::theme::ThemePrecedence::Source);
+    engines.mermaid_themes.insert(tag, selection.clone());
+    Ok(selection)
 }
 
 /// Render one surface with the worker's engine for its kind. Both
 /// engines are deterministic and offline; errors carry the engine's
-/// own message so the UI can show *why* a surface failed.
+/// own message so the UI can show *why* a surface failed. Issue
+/// #131: `theme` selects the colors — Mermaid through the compiled
+/// theme document, math through the palette's ink on a transparent
+/// PNG (the figure card supplies the backdrop on both themes).
 fn render_surface(
     kind: SurfaceKind,
     source: &str,
-    engines: &WorkerEngines,
+    engines: &mut WorkerEngines,
+    theme: &DiagramTheme,
 ) -> Result<Vec<u8>, String> {
     match kind {
         SurfaceKind::Mermaid => {
+            let selection = mermaid_theme_selection(engines, theme)?;
             let renderer = engines.mermaid.as_ref().map_err(|e| e.clone())?;
+            // Same bounded defaults `render_png` uses, with the
+            // renderer's own graphical request carrying the native
+            // theme — the font context and output profile stay
+            // exactly what the unprompted path produces.
+            let request = merman::PngRequest::default()
+                .with_svg(renderer.default_svg_request().with_native_theme(selection));
             let out = renderer
-                .render_png(source)
+                .render_png_with(source, request, merman::OperationControl::new())
                 .map_err(|e| format!("mermaid: {e}"))?;
             Ok(out.into_bytes())
         }
@@ -265,21 +407,35 @@ fn render_surface(
             let font = engines.math_font.as_ref().map_err(|e| e.clone())?;
             let mut options = latex_rust::PngOptions::new();
             options.display = matches!(kind, SurfaceKind::MathDisplay);
-            latex_rust::latex_to_png(source, font, &options)
-                .map_err(|e| format!("math: {e}"))
+            // Issue #131: math ink follows the active palette and the
+            // PNG stays transparent, so the surface reads on both
+            // themes without the engine guessing a backdrop.
+            options.color = latex_rust::Color::rgb(
+                ((theme.ink >> 16) & 0xff) as u8,
+                ((theme.ink >> 8) & 0xff) as u8,
+                (theme.ink & 0xff) as u8,
+            );
+            options.background = latex_rust::PngBackground::Transparent;
+            latex_rust::latex_to_png(source, font, &options).map_err(|e| format!("math: {e}"))
         }
     }
 }
 
 fn worker_loop(jobs: Receiver<Job>, results: Sender<Outcome>) {
-    let engines = build_engines();
+    let mut engines = build_engines();
     while let Ok(job) = jobs.recv() {
-        let Job::Render { key, kind, source } = job else {
+        let Job::Render {
+            key,
+            kind,
+            source,
+            theme,
+        } = job
+        else {
             // Shutdown: leaving the loop ends the thread (no join by
             // policy — see `Drop`).
             break;
         };
-        let outcome = match render_surface(kind, &source, &engines) {
+        let outcome = match render_surface(kind, &source, &mut engines, &theme) {
             Ok(bytes) => Outcome::Rendered { key, bytes },
             Err(error) => Outcome::Failed { key, error },
         };
@@ -292,13 +448,15 @@ fn worker_loop(jobs: Receiver<Job>, results: Sender<Outcome>) {
 /// The app-facing math/Mermaid pipeline (issue #5). Owns the worker
 /// thread and the SHA-256 render cache. The UI thread only calls
 /// [`SurfaceEngine::ensure_requests`], [`SurfaceEngine::poll`], and
-/// [`SurfaceEngine::snapshot`] — all non-blocking.
+/// [`SurfaceEngine::snapshot`] — all non-blocking. Issue #131: the
+/// caches are bounded LRUs keyed per theme, and every call carries
+/// the active [`DiagramTheme`].
 pub struct SurfaceEngine {
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Outcome>>,
     worker: Option<std::thread::JoinHandle<()>>,
-    cache: Arc<Mutex<HashMap<[u8; 32], Arc<[u8]>>>>,
-    failed: Arc<Mutex<HashMap<[u8; 32], String>>>,
+    cache: Arc<Mutex<LruCache<Arc<[u8]>>>>,
+    failed: Arc<Mutex<LruCache<String>>>,
     /// Keys with a render in flight (dedupe; main-thread only).
     pending: HashSet<[u8; 32]>,
     /// Set when completions landed since the last [`Self::take_done`].
@@ -311,8 +469,11 @@ impl SurfaceEngine {
             tx: None,
             rx: None,
             worker: None,
-            cache: Arc::new(Mutex::new(HashMap::new())),
-            failed: Arc::new(Mutex::new(HashMap::new())),
+            // Issue #131: bounded LRU caches — the theme hash is part
+            // of every key, so both themes' renders coexist under the
+            // entry/byte budgets instead of growing unbounded.
+            cache: Arc::new(Mutex::new(LruCache::new_default())),
+            failed: Arc::new(Mutex::new(LruCache::new_default())),
             pending: HashSet::new(),
             done: false,
         }
@@ -321,23 +482,28 @@ impl SurfaceEngine {
     /// Submit render jobs for every Mermaid fence and math span (at any
     /// nesting) that is neither cached, failed, nor already in flight.
     /// Idempotent; the app calls this before each frame's snapshot.
-    pub fn ensure_requests(&mut self, blocks: &[Block]) {
+    /// Issue #131: `theme` keys the cache and rides the jobs; a cache
+    /// hit refreshes the entry's LRU position.
+    pub fn ensure_requests(&mut self, blocks: &[Block], theme: &DiagramTheme) {
         let mut requests = Vec::new();
         collect_surfaces(blocks, &mut requests);
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let theme_hash = theme.hash_tag();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
         let jobs: Vec<([u8; 32], SurfaceKind, String)> = requests
             .into_iter()
             .filter_map(|(kind, source)| {
-                let key = cache_key(kind, &source);
-                if self.pending.contains(&key)
-                    || cache.contains_key(&key)
-                    || failed.contains_key(&key)
-                {
-                    None
-                } else {
-                    Some((key, kind, source.to_string()))
+                let key = cache_key(kind, &theme_hash, &source);
+                if self.pending.contains(&key) || failed.peek(&key).is_some() {
+                    return None;
                 }
+                if cache.get(&key).is_some() {
+                    // Cached render for this theme — `get` refreshed
+                    // its LRU position, so hot diagrams survive
+                    // eviction pressure.
+                    return None;
+                }
+                Some((key, kind, source.to_string()))
             })
             .collect();
         drop(cache);
@@ -349,7 +515,12 @@ impl SurfaceEngine {
         let tx = self.tx.as_ref().expect("worker just spawned");
         for (key, kind, source) in jobs {
             self.pending.insert(key);
-            let _ = tx.send(Job::Render { key, kind, source });
+            let _ = tx.send(Job::Render {
+                key,
+                kind,
+                source,
+                theme: *theme,
+            });
         }
     }
 
@@ -373,18 +544,21 @@ impl SurfaceEngine {
         loop {
             match rx.try_recv() {
                 Ok(Outcome::Rendered { key, bytes }) => {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, Arc::from(bytes.into_boxed_slice()));
+                    let len = bytes.len();
+                    self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                        key,
+                        Arc::from(bytes.into_boxed_slice()),
+                        len,
+                    );
                     self.pending.remove(&key);
                     self.done = true;
                 }
                 Ok(Outcome::Failed { key, error }) => {
+                    let len = error.len();
                     self.failed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, error);
+                        .insert(key, error, len);
                     self.pending.remove(&key);
                     self.done = true;
                 }
@@ -399,19 +573,26 @@ impl SurfaceEngine {
         std::mem::take(&mut self.done)
     }
 
-    /// Immutable renderer snapshot for this frame.
-    pub fn snapshot(&self) -> Surfaces {
+    /// Immutable renderer snapshot for this frame, keyed under the
+    /// given theme (issue #131): [`Surfaces::view`] recomputes the
+    /// same keys the engine's caches hold.
+    pub fn snapshot(&self, theme: &DiagramTheme) -> Surfaces {
         Surfaces {
+            theme_hash: theme.hash_tag(),
             entries: self
                 .cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+                .iter()
+                .map(|(key, bytes)| (*key, bytes.clone()))
+                .collect(),
             failed: self
                 .failed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+                .iter()
+                .map(|(key, message)| (*key, message.clone()))
+                .collect(),
         }
     }
 }
@@ -521,10 +702,20 @@ mod tests {
     const SETTLE_ITERATIONS: u32 = 3_000; // 30 s
 
     fn settle(engine: &mut SurfaceEngine, blocks: &[Block]) -> Surfaces {
+        settle_with(engine, blocks, &light_theme())
+    }
+
+    /// Issue #131: the light palette's theme — the default under
+    /// which the pre-theming tests run.
+    fn light_theme() -> DiagramTheme {
+        DiagramTheme::from_palette(&crate::markdown_render::Palette::light())
+    }
+
+    fn settle_with(engine: &mut SurfaceEngine, blocks: &[Block], theme: &DiagramTheme) -> Surfaces {
         for _ in 0..SETTLE_ITERATIONS {
-            engine.ensure_requests(blocks);
+            engine.ensure_requests(blocks, theme);
             engine.poll();
-            let snap = engine.snapshot();
+            let snap = engine.snapshot(theme);
             let mut requests = Vec::new();
             collect_surfaces(blocks, &mut requests);
             let settled = requests
@@ -536,6 +727,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("surfaces did not settle in time");
+    }
+
+    /// Unwrap a settled render, asserting it is a real PNG.
+    fn image(view: RenderView) -> Arc<[u8]> {
+        match view {
+            RenderView::Image(bytes) => {
+                assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+                bytes
+            }
+            RenderView::Failed(msg) => panic!("render failed: {msg}"),
+            RenderView::Pending => panic!("render pending"),
+        }
     }
 
     // ----- fence detection (mirrors the plantuml first-token rule) -----
@@ -555,16 +758,37 @@ mod tests {
     #[test]
     fn cache_key_is_stable_and_separates_kinds() {
         assert_eq!(
-            cache_key(SurfaceKind::MathInline, "x"),
-            cache_key(SurfaceKind::MathInline, "x")
+            cache_key(SurfaceKind::MathInline, &[0u8; 32], "x"),
+            cache_key(SurfaceKind::MathInline, &[0u8; 32], "x")
         );
         assert_ne!(
-            cache_key(SurfaceKind::MathInline, "x"),
-            cache_key(SurfaceKind::MathDisplay, "x")
+            cache_key(SurfaceKind::MathInline, &[0u8; 32], "x"),
+            cache_key(SurfaceKind::MathDisplay, &[0u8; 32], "x")
         );
         assert_ne!(
-            cache_key(SurfaceKind::Mermaid, "graph TD;A-->B;"),
-            cache_key(SurfaceKind::MathDisplay, "graph TD;A-->B;")
+            cache_key(SurfaceKind::Mermaid, &[0u8; 32], "graph TD;A-->B;"),
+            cache_key(SurfaceKind::MathDisplay, &[0u8; 32], "graph TD;A-->B;")
+        );
+    }
+
+    #[test]
+    fn cache_key_separates_themes() {
+        // Issue #131: the theme hash is part of the key, so the same
+        // source under two palettes never shares a cache entry.
+        let light = light_theme().hash_tag();
+        let dark = DiagramTheme::from_palette(&crate::markdown_render::Palette::dark()).hash_tag();
+        assert_ne!(light, dark);
+        assert_eq!(
+            cache_key(SurfaceKind::Mermaid, &light, "x"),
+            cache_key(SurfaceKind::Mermaid, &light, "x")
+        );
+        assert_ne!(
+            cache_key(SurfaceKind::Mermaid, &light, "x"),
+            cache_key(SurfaceKind::Mermaid, &dark, "x")
+        );
+        assert_ne!(
+            cache_key(SurfaceKind::MathInline, &light, "x"),
+            cache_key(SurfaceKind::MathInline, &dark, "x")
         );
     }
 
@@ -575,13 +799,9 @@ mod tests {
         let blocks = parse("> $$x^2$$\n\n- item $y$\n\n```mermaid\ngraph TD;\nA-->B;\n```\n");
         let mut requests = Vec::new();
         collect_surfaces(&blocks, &mut requests);
-        assert!(requests
-            .contains(&(SurfaceKind::MathDisplay, "x^2".to_string())));
+        assert!(requests.contains(&(SurfaceKind::MathDisplay, "x^2".to_string())));
         assert!(requests.contains(&(SurfaceKind::MathInline, "y".to_string())));
-        assert!(requests.contains(&(
-            SurfaceKind::Mermaid,
-            "graph TD;\nA-->B;".to_string()
-        )));
+        assert!(requests.contains(&(SurfaceKind::Mermaid, "graph TD;\nA-->B;".to_string())));
     }
 
     #[test]
@@ -650,7 +870,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done(); // clear the completion that settled it
-        engine.ensure_requests(&blocks);
+        engine.ensure_requests(&blocks, &light_theme());
         engine.poll();
         assert!(!engine.take_done(), "cached source re-submitted");
     }
@@ -662,7 +882,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done();
-        engine.ensure_requests(&blocks);
+        engine.ensure_requests(&blocks, &light_theme());
         engine.poll();
         assert!(!engine.take_done(), "failed source re-submitted");
     }
@@ -699,6 +919,90 @@ mod tests {
             context.face_count() >= 3,
             "bundled faces missing: {}",
             context.face_count()
+        );
+    }
+
+    // ----- issue #131: themed rendering -----
+
+    #[test]
+    fn mermaid_theme_document_parses_and_validates() {
+        // The document the engine feeds merman must parse as a v2
+        // ThemeDocument and pass the compiler's validation for both
+        // appearances — otherwise every render would silently degrade
+        // to the preset fallback.
+        for (theme, appearance) in [
+            (light_theme(), merman::theme::Appearance::Light),
+            (
+                DiagramTheme::from_palette(&crate::markdown_render::Palette::dark()),
+                merman::theme::Appearance::Dark,
+            ),
+        ] {
+            let document: merman::theme::ThemeDocument =
+                serde_json::from_str(&mermaid_theme_document(&theme))
+                    .expect("theme document parses");
+            merman::theme::ThemeSelection::document(document, Some(appearance))
+                .expect("theme document validates");
+            let doc = mermaid_theme_document(&theme);
+            // Design §5.1 mapping, pinned: transparent canvas, ink
+            // labels, ink_dim edges, surface fills, border strokes.
+            assert!(doc.contains("\"canvas\": \"#00000000\""));
+            assert!(doc.contains(&format!("\"text.primary\": \"{}\"", hex6(theme.ink))));
+            assert!(doc.contains(&format!(
+                "\"stroke.connector\": \"{}\"",
+                hex6(theme.ink_dim)
+            )));
+            assert!(doc.contains(&format!("\"surface.node\": \"{}\"", hex6(theme.surface))));
+            assert!(doc.contains(&format!("\"stroke.border\": \"{}\"", hex6(theme.border))));
+            let expected_appearance = if theme.dark { "dark" } else { "light" };
+            assert!(doc.contains(&format!(
+                "\"default_appearance\": \"{expected_appearance}\""
+            )));
+        }
+    }
+
+    #[test]
+    fn themed_renders_differ_per_theme_and_round_trip_from_cache() {
+        // Issue #131 acceptance: offline themed PNGs — the same
+        // Mermaid fence and math span render differently under the
+        // light and dark themes, and flipping back serves the cached
+        // bytes without re-rendering.
+        let light = light_theme();
+        let dark = DiagramTheme::from_palette(&crate::markdown_render::Palette::dark());
+        let mermaid_src = "graph TD;\nA[Start] --> B[Done];";
+        let math_src = r"\frac{1}{2}";
+        let blocks = parse(&format!(
+            "```mermaid\n{mermaid_src}\n```\nInline ${math_src}$.\n"
+        ));
+        let mut engine = SurfaceEngine::new();
+
+        let light_snap = settle_with(&mut engine, &blocks, &light);
+        let light_mermaid = image(light_snap.view(SurfaceKind::Mermaid, mermaid_src));
+        let light_math = image(light_snap.view(SurfaceKind::MathInline, math_src));
+        engine.take_done();
+
+        let dark_snap = settle_with(&mut engine, &blocks, &dark);
+        let dark_mermaid = image(dark_snap.view(SurfaceKind::Mermaid, mermaid_src));
+        let dark_math = image(dark_snap.view(SurfaceKind::MathInline, math_src));
+        assert_ne!(light_mermaid, dark_mermaid, "Mermaid must render per theme");
+        assert_ne!(light_math, dark_math, "math must render per theme");
+
+        // Round trip: the light render is served from cache — no new
+        // work, identical bytes.
+        engine.take_done();
+        engine.ensure_requests(&blocks, &light);
+        engine.poll();
+        assert!(
+            !engine.take_done(),
+            "light renders must be served from cache after the round trip"
+        );
+        let snap = engine.snapshot(&light);
+        assert_eq!(
+            snap.view(SurfaceKind::Mermaid, mermaid_src),
+            RenderView::Image(light_mermaid)
+        );
+        assert_eq!(
+            snap.view(SurfaceKind::MathInline, math_src),
+            RenderView::Image(light_math)
         );
     }
 }

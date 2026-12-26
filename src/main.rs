@@ -22,6 +22,7 @@
 mod app;
 mod cli;
 mod close_flow;
+mod diagram_theme;
 mod doc;
 mod editor_highlight;
 mod editor_theme;
@@ -32,6 +33,7 @@ mod markdown;
 mod markdown_render;
 mod plantuml;
 mod recent;
+mod render_cache;
 mod rendered;
 mod scroll_sync;
 mod surfaces;
