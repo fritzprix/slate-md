@@ -18,12 +18,19 @@ use gpui::{
 // when it overflows, so the top and left edges stay reachable. A
 // backdrop click, Escape and ✕ close it; the modal occludes the
 // backdrop, so a click inside never dismisses.
-/// Zoom backdrop: mockup `.overlay` gray-900 at 55% (`rgba` takes 0xRRGGBBAA).
-/// Issue #80: stays built-in, like `BACKDROP` — not one of the 13 themed
-/// chrome keys. The modal bar's former `ZOOM_BAR_BG` constant is gone:
-/// the bar reads the resolved `keycap_bg` (the mockup `.mbar` gives both
-/// the same `#f9fafb` in light).
+/// Zoom backdrop (light): mockup `.overlay` gray-900 at 55% (`rgba`
+/// takes 0xRRGGBBAA). Issue #80: stays built-in, like `BACKDROP` — not
+/// one of the 13 themed chrome keys. The modal bar's former
+/// `ZOOM_BAR_BG` constant is gone: the bar reads the resolved
+/// `keycap_bg` (the mockup `.mbar` gives both the same `#f9fafb` in
+/// light). Issue #133 added the dark sibling [`ZOOM_BACKDROP_DARK`].
 pub(crate) const ZOOM_BACKDROP: u32 = 0x1118278C;
+/// Issue #133 (design §5.3): the dark-variant scrim — the mockup's
+/// `rgba(10, 12, 16, 0.72)`, darker than the light scrim so the dimmed
+/// column keeps its contrast on dark surfaces. Selected from the active
+/// variant by [`zoom_backdrop`]; like [`ZOOM_BACKDROP`] it stays
+/// built-in chrome (issue #80), not one of the themed keys.
+pub(crate) const ZOOM_BACKDROP_DARK: u32 = 0x0A0C10B8;
 /// Issue #98: the backdrop insets the modal by this much on each side —
 /// the modal fills the document column instead of the mockup's fixed
 /// 720×600 panel (whose `ZOOM_PANEL_W`/`ZOOM_PANEL_MAX_H` constants are
@@ -72,6 +79,17 @@ pub(crate) fn zoom_step(pct: u32, dir: i32) -> u32 {
         pct.saturating_sub(delta).max(ZOOM_MIN_PCT)
     } else {
         pct.saturating_add(delta).min(ZOOM_MAX_PCT)
+    }
+}
+
+/// Issue #133 (design §5.3): the backdrop scrim for a variant (pure;
+/// unit-tested in `app/tests.rs`) — light keeps the mockup's gray-900
+/// at 55% ([`ZOOM_BACKDROP`]); dark uses the mockup's darker
+/// `rgba(10, 12, 16, 0.72)` ([`ZOOM_BACKDROP_DARK`]).
+pub(crate) fn zoom_backdrop(variant: VariantKind) -> u32 {
+    match variant {
+        VariantKind::Dark => ZOOM_BACKDROP_DARK,
+        VariantKind::Light => ZOOM_BACKDROP,
     }
 }
 
@@ -238,12 +256,32 @@ impl SlateApp {
     /// the body at 100% (aspect kept, scaled up when small),
     /// scrollable in both directions when it outgrows the body. A
     /// backdrop click, Escape and ✕ close it; the modal occludes the
-    /// backdrop, so a click inside never dismisses.
+    /// backdrop, so a click inside never dismisses. Issue #133 (design
+    /// §5.3): the body's canvas paints the active preview palette's
+    /// `bg` and the scrim is selected from the active variant — both
+    /// read per frame from the `preview_palette` snapshot, so the
+    /// viewer carries no theme state.
     pub(crate) fn zoom_viewer_overlay(&self) -> AnyElement {
         let Some(viewer) = self.zoom_viewer.as_ref() else {
             return div().id("zoom-viewer-none").into_any_element();
         };
         let c = self.theme_colors;
+        // Issue #133 (design §5.3): the modal body's canvas paints the
+        // active preview palette's `bg` — the same expression the
+        // inline `figure_card()` card face paints (#132) — so themed
+        // transparent PNGs match the inline rendering identically,
+        // custom themes included (a custom theme's `preview.bg` can
+        // differ from its chrome `surface`). The scrim is variant-aware;
+        // `Palette.dark` is exactly the active `VariantKind` (the
+        // resolved theme's kind). Both read the per-frame snapshot
+        // refreshed in `Render::render`, so the viewer carries no theme
+        // state: a flip while it is closed makes the next open render
+        // in the new theme.
+        let variant = if self.preview_palette.dark {
+            VariantKind::Dark
+        } else {
+            VariantKind::Light
+        };
         let entity = self.entity.clone();
 
         let zoom_button = |id: &'static str, glyph: &'static str, dir: i32| {
@@ -345,7 +383,9 @@ impl SlateApp {
             .top_0()
             .left_0()
             .size_full()
-            .bg(rgba(ZOOM_BACKDROP))
+            // Issue #133: the scrim follows the active variant — dark
+            // gets the mockup's darker `rgba(10, 12, 16, 0.72)`.
+            .bg(rgba(zoom_backdrop(variant)))
             // Issue #98: the modal fills the column with a 32px inset;
             // the backdrop occludes so a dismissing click never also
             // reaches the document behind it.
@@ -415,7 +455,12 @@ impl SlateApp {
                             // fits) do the centering.
                             .flex()
                             .items_start()
-                            .bg(rgb(c.surface))
+                            // Issue #133: the canvas is the preview
+                            // palette's `bg` — identical to the inline
+                            // `figure_card()` card face, so the themed
+                            // transparent PNG blends into it in both
+                            // themes (design §5.3).
+                            .bg(rgb(self.preview_palette.bg))
                             .overflow_x_scroll()
                             .overflow_y_scroll()
                             .child(image_wrap),

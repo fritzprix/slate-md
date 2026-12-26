@@ -1,6 +1,8 @@
 use super::explorer::explorer_width;
 use super::folder_menu::resolve_new_file_name;
-use super::zoom_viewer::{png_dims, zoom_body_fit, zoom_step};
+use super::zoom_viewer::{
+    ZOOM_BACKDROP, ZOOM_BACKDROP_DARK, png_dims, zoom_backdrop, zoom_body_fit, zoom_step,
+};
 
 #[test]
 fn zoom_steps_in_twenty_five_percent_increments() {
@@ -163,4 +165,56 @@ fn explorer_width_clamps_the_fraction() {
     assert!((explorer_width(1920.0) - 384.0).abs() < 0.01);
     assert!((explorer_width(400.0) - 160.0).abs() < 0.01);
     assert!((explorer_width(4000.0) - 480.0).abs() < 0.01);
+}
+
+// ----- issue #133: theme-following zoom viewer canvas and backdrop ----
+
+#[test]
+fn zoom_backdrop_follows_the_active_variant() {
+    // Design §5.3: light keeps the mockup's gray-900 at 55%
+    // (0x1118278C); the dark scrim is the mockup's darker
+    // `rgba(10, 12, 16, 0.72)` = 0x0A0C10B8, so the dimmed column
+    // keeps its contrast on dark surfaces.
+    use crate::theme::VariantKind;
+
+    assert_eq!(zoom_backdrop(VariantKind::Light), ZOOM_BACKDROP);
+    assert_eq!(ZOOM_BACKDROP, 0x1118278C);
+    assert_eq!(zoom_backdrop(VariantKind::Dark), ZOOM_BACKDROP_DARK);
+    assert_eq!(ZOOM_BACKDROP_DARK, 0x0A0C10B8);
+    assert_ne!(
+        zoom_backdrop(VariantKind::Light),
+        zoom_backdrop(VariantKind::Dark)
+    );
+}
+
+#[test]
+fn zoom_body_canvas_matches_the_inline_figure_card() {
+    // Design §5.3: the modal body paints `Palette::for_variant(v).bg`
+    // — the same value the inline `figure_card()` card face paints
+    // (#132) — for the active variant. Built-ins: light stays the old
+    // hardcoded white; dark is the seamless dark canvas. A custom
+    // theme's canvas follows its `preview.bg`, which can differ from
+    // both its chrome `surface` and the built-in palette (the reason
+    // the body reads the preview palette, not `ThemeColors`).
+    use crate::markdown_render::Palette;
+    use crate::theme::{Theme, VariantKind};
+
+    assert_eq!(Palette::for_variant(VariantKind::Light).bg, 0xffffff);
+    assert_eq!(
+        Palette::for_variant(VariantKind::Dark).bg,
+        Palette::dark().bg
+    );
+
+    let toml = r##"schema = 1
+id = "zoom133"
+name = "Zoom 133"
+
+[dark.preview]
+bg = "#101418"
+"##;
+    let theme = Theme::from_toml(toml).expect("fixture validates");
+    let palette = Palette::from_resolved(&theme.resolve(VariantKind::Dark));
+    assert_eq!(palette.bg, 0x101418);
+    assert_ne!(palette.bg, Palette::dark().bg);
+    assert!(palette.dark);
 }

@@ -5921,3 +5921,87 @@ fn figure_card_survives_dark_variant_flip(cx: &mut TestAppContext) {
 
     cleanup_temp_md(&file);
 }
+
+// ── Issue #133: theme-following zoom viewer (design §5.3) ───────────
+
+/// Issue #133: the zoom viewer carries no theme state — a variant flip
+/// while it is closed makes the next open render in the new theme: the
+/// modal body paints the live `Palette.bg` (the `preview_palette`
+/// snapshot refreshed every frame) and the scrim is chosen from the
+/// active variant. The color contracts themselves are pinned by
+/// `zoom_backdrop_follows_the_active_variant` and
+/// `zoom_body_canvas_matches_the_inline_figure_card` in `app/tests.rs`;
+/// this headless test proves the reopen through the real click path
+/// works after the flip — the render cache re-keyed (#131), the dark
+/// PNG settled — with the modal geometry unchanged (#98).
+#[gpui::test]
+fn zoom_viewer_reopens_in_the_new_theme(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("zoom133.md", &format!("```plantuml\n{ZOOM_SRC}\n```\n"));
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    settle_plantuml_png(&app, cx, ZOOM_SRC);
+
+    let click_block = |app: &Entity<SlateApp>, cx: &mut VisualTestContext| {
+        cx.update(|window, app_cx| {
+            app.update(app_cx, |shell, shell_cx| {
+                shell.on_block_click(0, window, shell_cx)
+            })
+        });
+        draw_frame(&app, cx);
+    };
+
+    click_block(&app, cx);
+    assert!(viewer_open(&app, cx), "the light open works");
+    let modal_light = cx.debug_bounds("zoom-modal").expect("modal probed light");
+    let body_light = cx
+        .debug_bounds("zoom-modal-body")
+        .expect("body probed light");
+
+    // Close through the ✕ path, then flip the theme while closed.
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.close_zoom_viewer(shell_cx)));
+    draw_frame(&app, cx);
+    assert!(!viewer_open(&app, cx), "the close path works");
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.set_variant(VariantKind::Dark, shell_cx)
+        })
+    });
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        assert!(
+            editor_theme::active_variant(app_cx) == VariantKind::Dark,
+            "the flip actually happened"
+        );
+    });
+
+    // The flip re-keys the render cache (#131): settle the dark PNG,
+    // then reopen through the same click path.
+    settle_plantuml_png(&app, cx, ZOOM_SRC);
+    click_block(&app, cx);
+    assert!(viewer_open(&app, cx), "the dark reopen works");
+    let modal_dark = cx.debug_bounds("zoom-modal").expect("modal probed dark");
+    let body_dark = cx
+        .debug_bounds("zoom-modal-body")
+        .expect("body probed dark");
+
+    // The geometry is variant-independent: the modal fills the column
+    // with the 32px inset (#98) and the body keeps its probes.
+    assert!(
+        (px_f32(modal_dark.size.width) - px_f32(modal_light.size.width)).abs() < 1.5
+            && (px_f32(modal_dark.size.height) - px_f32(modal_light.size.height)).abs() < 1.5,
+        "the modal geometry survives the flip: {:?} → {:?}",
+        modal_light.size,
+        modal_dark.size
+    );
+    assert!(
+        (px_f32(body_dark.size.width) - px_f32(body_light.size.width)).abs() < 1.5
+            && (px_f32(body_dark.size.height) - px_f32(body_light.size.height)).abs() < 1.5,
+        "the body geometry survives the flip: {:?} → {:?}",
+        body_light.size,
+        body_dark.size
+    );
+
+    cleanup_temp_md(&file);
+}
