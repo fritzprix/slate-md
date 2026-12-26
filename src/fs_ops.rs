@@ -332,6 +332,64 @@ pub fn move_toast(source: &Path, target: &Path) -> String {
     )
 }
 
+/// Issue #123: the classification of an inline rename's proposed
+/// name — pure logic (no disk access), unit-tested below. The
+/// sibling-collision check needs the filesystem and lives in the
+/// caller; the issue's adopted default (design §5.1) keeps the input
+/// open and toasts `"name already exists"` on a collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameCheck {
+    /// The name is valid and differs from the current one: carries
+    /// the trimmed name for the caller to commit.
+    Commit(String),
+    /// Empty, whitespace-only, or identical to the current name —
+    /// the input cancels silently: no rename, no toast.
+    Cancel,
+    /// Contains a path separator (`/` or `\`) or is `.`/`..` — the
+    /// commit is rejected; the input stays open for correction.
+    Invalid,
+}
+
+/// Issue #123: classify `proposed` against the name of the item being
+/// renamed (`current_name`, its current file name). Trims first; a
+/// name without separators that differs from the current one commits.
+pub fn check_rename_name(current_name: &str, proposed: &str) -> RenameCheck {
+    let trimmed = proposed.trim();
+    if trimmed.is_empty() {
+        return RenameCheck::Cancel;
+    }
+    if trimmed == current_name {
+        return RenameCheck::Cancel;
+    }
+    if trimmed == "." || trimmed == ".." {
+        return RenameCheck::Invalid;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return RenameCheck::Invalid;
+    }
+    RenameCheck::Commit(trimmed.to_string())
+}
+
+/// Issue #123: rename `path` (a file or folder) to `new_name` inside
+/// its parent and return the new path. The caller has already passed
+/// [`check_rename_name`] and checked the sibling collision; an
+/// `Err` here (permissions, a vanished source) leaves the disk
+/// untouched. The destination is built from the *given* path — the
+/// same caller-form rule [`move_into_target`] documents, so the
+/// open-document remap and the rescan tree keep one textual path
+/// form on every platform.
+pub fn rename_in_parent(path: &Path, new_name: &str) -> std::io::Result<PathBuf> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let dest = parent.join(new_name);
+    fs::rename(path, &dest)?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +857,62 @@ mod tests {
             "move blocked: docs contains the target"
         );
         assert_eq!(move_failed_toast(Path::new("/w/a.md")), "move failed: a.md");
+    }
+
+    /// Issue #123: name classification — a valid, changed name commits
+    /// (trimmed); empty/whitespace/unchanged cancels silently; path
+    /// separators and `.`/`..` are invalid.
+    #[test]
+    fn rename_name_classification() {
+        assert_eq!(
+            check_rename_name("a.md", "b.md"),
+            RenameCheck::Commit("b.md".to_string())
+        );
+        assert_eq!(
+            check_rename_name("a.md", "  spaced.md  "),
+            RenameCheck::Commit("spaced.md".to_string())
+        );
+        assert_eq!(check_rename_name("a.md", ""), RenameCheck::Cancel);
+        assert_eq!(check_rename_name("a.md", "   \t "), RenameCheck::Cancel);
+        assert_eq!(check_rename_name("a.md", "a.md"), RenameCheck::Cancel);
+        assert_eq!(check_rename_name("docs", "sub/x.md"), RenameCheck::Invalid);
+        assert_eq!(check_rename_name("docs", "sub\\x"), RenameCheck::Invalid);
+        assert_eq!(check_rename_name("a.md", "."), RenameCheck::Invalid);
+        assert_eq!(check_rename_name("a.md", ".."), RenameCheck::Invalid);
+        // A separator inside an otherwise valid name is still invalid.
+        assert_eq!(
+            check_rename_name("a.md", "notes/todo.md"),
+            RenameCheck::Invalid
+        );
+    }
+
+    /// Issue #123: `rename_in_parent` relocates the item and returns
+    /// the new path in the caller's given form (no canonicalization —
+    /// the #122 Windows path-form rule); a folder rename carries its
+    /// whole subtree; a parentless path errors without touching disk.
+    #[test]
+    fn rename_in_parent_moves_files_and_folders() {
+        let root = temp_root("rename");
+        touch(&root.join("docs/a.md"), "# a\n");
+        touch(&root.join("docs/sub/deep.md"), "# deep\n");
+
+        let new_path = rename_in_parent(&root.join("docs/a.md"), "b.md").unwrap();
+        assert_eq!(new_path, root.join("docs/b.md"));
+        assert!(!root.join("docs/a.md").exists());
+        assert_eq!(fs::read_to_string(&new_path).unwrap(), "# a\n");
+
+        // A folder rename moves the whole subtree; the returned path
+        // keeps the given (non-canonical) form.
+        let dir_new = rename_in_parent(&root.join("docs"), "docx").unwrap();
+        assert_eq!(dir_new, root.join("docx"));
+        assert!(!root.join("docs").exists());
+        assert_eq!(
+            fs::read_to_string(dir_new.join("sub/deep.md")).unwrap(),
+            "# deep\n"
+        );
+
+        // A bare file name has no parent to rename into.
+        let err = rename_in_parent(Path::new("lonely.md"), "x.md").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

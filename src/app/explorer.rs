@@ -122,10 +122,11 @@ impl SlateApp {
         // clicked (issue #7).
         self.expanded = HashSet::from([dir]);
         self.selected_folder = None;
-        self.folder_menu = None;
-        // Issue #66: a pending inline new-file input targets the old
-        // workspace's folder — it cannot survive the switch.
-        self.pending_new_file = None;
+        self.context_menu = None;
+        // Issue #66: a pending inline input (new-file or rename)
+        // targets the old workspace's paths — it cannot survive the
+        // switch.
+        self.pending_inline_input = None;
         cx.notify();
     }
 
@@ -233,6 +234,9 @@ impl SlateApp {
         let entity_drop = entity.clone();
         // Issue #116: clone for the internal drop listener.
         let entity_move = entity.clone();
+        // Issue #123: clone for the header's right-click listener
+        // (`entity` is moved into the [+ New File] button's click).
+        let entity_menu = entity.clone();
         let root_target = self.workspace_root.clone();
         let root_hover = root_target.clone();
         let drop_root = root_target.clone();
@@ -290,6 +294,15 @@ impl SlateApp {
                         }
                     }),
             )
+            // Issue #123: right-click on the header opens the unified
+            // context menu scoped to the workspace root (Rename/Delete
+            // disabled there).
+            .on_aux_click(move |_click, window, cx| {
+                let at = window.mouse_position();
+                entity_menu.update(cx, |this, cx| {
+                    this.open_context_menu(ContextMenuTarget::Empty, at, cx)
+                });
+            })
             .on_mouse_move(move |event, _window, cx| {
                 // Issue #115: only a held-button move (an external drag,
                 // gpui-0.3.0 `src/window.rs:6683-6696`) highlights.
@@ -347,6 +360,9 @@ impl SlateApp {
         // drag-hover moves, so this only fires over the container's own
         // background.
         let entity = self.entity.clone();
+        // Issue #123: a second handle for the empty-space right-click
+        // listener below (`entity` is moved into the drag-hover clear).
+        let entity_menu = self.entity.clone();
         div()
             .id("explorer-tree")
             .flex_1()
@@ -357,6 +373,17 @@ impl SlateApp {
                 if cx.has_active_drag() {
                     entity.update(cx, |this, cx| this.clear_external_drag_hover(cx));
                 }
+            })
+            // Issue #123: right-click on the empty space around the
+            // rows opens the unified context menu scoped to the
+            // workspace root (Rename/Delete disabled there). The row
+            // handlers stop propagation, so this only fires over the
+            // container's own background.
+            .on_aux_click(move |_click, window, cx| {
+                let at = window.mouse_position();
+                entity_menu.update(cx, |this, cx| {
+                    this.open_context_menu(ContextMenuTarget::Empty, at, cx)
+                });
             })
             .children(rows)
             .into_any_element()
@@ -378,12 +405,19 @@ impl SlateApp {
         // Issue #66: the inline new-file input for the workspace root
         // renders at the top of the tree, indented like the root's
         // files. Subfolders get their input in the loop below, so the
-        // two cases never double-render.
+        // two cases never double-render. Issue #123: only the
+        // new-file kind places an input row — the rename input
+        // renders inside its target row.
         if self.workspace_root.as_ref() == Some(&node.path)
             && self
-                .pending_new_file
+                .pending_inline_input
                 .as_ref()
-                .is_some_and(|pending| pending.target == node.path)
+                .is_some_and(|pending| {
+                    matches!(
+                        &pending.kind,
+                        InlineInputKind::NewFile { folder } if *folder == node.path
+                    )
+                })
         {
             rows.push(self.new_file_input_row(depth));
         }
@@ -394,9 +428,14 @@ impl SlateApp {
             // not, the input stays visible under the folder it
             // targets.
             if self
-                .pending_new_file
+                .pending_inline_input
                 .as_ref()
-                .is_some_and(|pending| pending.target == sub.path)
+                .is_some_and(|pending| {
+                    matches!(
+                        &pending.kind,
+                        InlineInputKind::NewFile { folder } if *folder == sub.path
+                    )
+                })
             {
                 rows.push(self.new_file_input_row(depth + 1));
             }
@@ -418,13 +457,20 @@ impl SlateApp {
     /// level, one step below the folder). The input state and its
     /// Enter/Blur subscriptions live in
     /// [`SlateApp::prompt_new_file_in`]; this only renders it.
+    /// Issue #123: only the new-file kind renders a dedicated row —
+    /// the in-row rename input renders inside its target row instead.
     pub(crate) fn new_file_input_row(&self, depth: usize) -> AnyElement {
-        let Some(pending) = self.pending_new_file.as_ref() else {
+        let Some(pending) = self
+            .pending_inline_input
+            .as_ref()
+            .filter(|pending| matches!(pending.kind, InlineInputKind::NewFile { .. }))
+        else {
             return div().id("new-file-input-none").into_any_element();
         };
         let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);
         div()
             .id("explorer-new-file-input-row")
+            .debug_selector(|| "explorer-new-file-input-row".to_string())
             .flex()
             .flex_row()
             .items_center()
@@ -438,9 +484,11 @@ impl SlateApp {
     /// One folder row (`explorer-state-option-b`): chevron (▾ expanded /
     /// ▸ collapsed) + 📁 icon + name. Left click toggles expansion and
     /// selects the folder as the header [+ New File] target; right click
-    /// opens the context menu (decision #11, option C) via `on_aux_click`
-    /// — gpui dispatches only left-button clicks to `on_click`, so the
-    /// `is_secondary` check inside it would never fire.
+    /// opens the unified context menu (issue #123, decision #7) via
+    /// `on_aux_click` — gpui dispatches only left-button clicks to
+    /// `on_click`, so the `is_secondary` check inside it would never
+    /// fire. The handler stops propagation so the tree container's
+    /// empty-space handler does not also fire.
     ///
     /// Issue #115: the row is an external drag-and-drop target — files
     /// and folders dragged from the OS file manager copy into it via
@@ -467,6 +515,17 @@ impl SlateApp {
         let dir_move = dir.clone();
         let probe_dir = dir.clone();
         let expanded = self.expanded.contains(&node.path);
+        // Issue #123: when this row is the rename target, its label
+        // becomes the inline rename input (design §5.1) — the wrapper
+        // stops click propagation so clicking the input does not also
+        // toggle the folder through the row's `on_click`.
+        let rename_input = self
+            .pending_inline_input
+            .as_ref()
+            .filter(|pending| {
+                matches!(&pending.kind, InlineInputKind::Rename { path } if path == &dir)
+            })
+            .map(|pending| pending.input.clone());
         // Issue #115: accent highlight while an external drag hovers
         // this row — the same `ThemeColors` source as the open-row
         // tint, with the near-white label color for contrast.
@@ -498,15 +557,33 @@ impl SlateApp {
                     .child(if expanded { "▾" } else { "▸" }),
             )
             .child("📁")
-            .child(div().id(format!("folder-name-{}", node.path.display())).flex_1().child(name))
+            .child(match rename_input {
+                Some(input) => div()
+                    .id(format!("folder-rename-{}", node.path.display()))
+                    .debug_selector(|| "rename-input".to_string())
+                    .flex_1()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&input).w_full())
+                    .into_any_element(),
+                None => div()
+                    .id(format!("folder-name-{}", node.path.display()))
+                    .flex_1()
+                    .child(name)
+                    .into_any_element(),
+            })
             .on_click(move |_, _window, cx| {
                 entity.update(cx, |this, cx| this.toggle_folder(dir.clone(), cx))
             })
             .on_aux_click(move |_click, window, cx| {
                 let at = window.mouse_position();
                 entity_menu.update(cx, |this, cx| {
-                    this.open_folder_menu(dir_menu.clone(), at, cx)
+                    this.open_context_menu(ContextMenuTarget::Folder(dir_menu.clone()), at, cx)
                 });
+                // Issue #123: the row handles the right click — stop
+                // the bubble so the tree container's empty-space
+                // handler does not also open its root-scoped menu
+                // (the same mechanism as gatekeeper G3's move stop).
+                cx.stop_propagation();
             })
             .on_mouse_move(move |event, _window, cx| {
                 // Issue #115: an external drag synthesizes mouse moves
@@ -600,6 +677,21 @@ impl SlateApp {
         let probe_path = path.clone();
         // Issue #116: clone for the internal drag-source payload.
         let path_drag = path.clone();
+        // Issue #123: clones for the right-click menu listener below —
+        // `entity` and `path` are moved into the click listener.
+        let entity_menu = entity.clone();
+        let path_menu = path.clone();
+        // Issue #123: when this row is the rename target, its label
+        // becomes the inline rename input (design §5.1) — the wrapper
+        // stops click propagation so clicking the input does not also
+        // open the file through the row's `on_click`.
+        let rename_input = self
+            .pending_inline_input
+            .as_ref()
+            .filter(|pending| {
+                matches!(&pending.kind, InlineInputKind::Rename { path: target } if target == &path)
+            })
+            .map(|pending| pending.input.clone());
         let mut row = div()
             .id(format!("file-row-{}", path.display()))
             .debug_selector(move || format!("file-row-{}", probe_path.display()))
@@ -631,19 +723,42 @@ impl SlateApp {
         if markdown {
             row = row
                 .child("📄")
-                .child(div().id(format!("file-name-{}", path.display())).flex_1().child(label));
+                .child(match rename_input {
+                    Some(input) => div()
+                        .id(format!("file-rename-{}", path.display()))
+                        .debug_selector(|| "rename-input".to_string())
+                        .flex_1()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(&input).w_full())
+                        .into_any_element(),
+                    None => div()
+                        .id(format!("file-name-{}", path.display()))
+                        .flex_1()
+                        .child(label)
+                        .into_any_element(),
+                });
         } else {
             // Issue #114: the non-Markdown indicator — a distinct glyph
             // plus the muted italic label (`muted`, the chrome color
-            // the empty states use).
-            row = row.child("◇").child(
-                div()
+            // the empty states use). Issue #123: the rename input
+            // replaces the label the same way it does for Markdown
+            // rows — non-Markdown files rename too.
+            row = row.child("◇").child(match rename_input {
+                Some(input) => div()
+                    .id(format!("file-rename-{}", path.display()))
+                    .debug_selector(|| "rename-input".to_string())
+                    .flex_1()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&input).w_full())
+                    .into_any_element(),
+                None => div()
                     .id(format!("file-name-{}", path.display()))
                     .flex_1()
                     .italic()
                     .text_color(rgb(c.muted))
-                    .child(label),
-            );
+                    .child(label)
+                    .into_any_element(),
+            });
         }
         row = row
             .when(is_dirty_row, |this| {
@@ -667,6 +782,19 @@ impl SlateApp {
                     entity.update(cx, |this, cx| this.show_toast(TOAST_NOT_MARKDOWN, cx));
                 }
             });
+        // Issue #123: right-click opens the unified context menu
+        // scoped to this file — creation and search act on its parent
+        // folder, rename and delete act on the file itself. The aux
+        // click fires on the MouseUp bubble after the captured
+        // MouseDown, and the stop keeps the tree container's
+        // empty-space handler from also firing.
+        row = row.on_aux_click(move |_click, window, cx| {
+            let at = window.mouse_position();
+            entity_menu.update(cx, |this, cx| {
+                this.open_context_menu(ContextMenuTarget::File(path_menu.clone()), at, cx)
+            });
+            cx.stop_propagation();
+        });
         // Gatekeeper G3 (PR #121): a file row is a rejected drop target —
         // an active drag moving over it clears a stale folder highlight
         // and cancels its pending auto-expand wake.
