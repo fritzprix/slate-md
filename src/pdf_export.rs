@@ -537,7 +537,7 @@ fn emit(
     let mut kids = String::new();
     for content_id in &content_ids {
         let page_id = doc.add_dict(&format!(
-            "/Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Resources {resources} 0 R /Contents {content_id} 0 R",
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Resources {resources} 0 R /Contents {content_id} 0 R >>",
             fmt_pt(page_w),
             fmt_pt(page_h)
         ));
@@ -545,13 +545,19 @@ fn emit(
     }
     doc.fill(
         pages_id,
-        format!("/Type /Pages /Kids [{kids} ] /Count {}", content_ids.len()).into_bytes(),
+        format!(
+            "<< /Type /Pages /Kids [{kids} ] /Count {} >>",
+            content_ids.len()
+        )
+        .into_bytes(),
     );
 
-    // 6. Catalog + metadata.
-    let catalog = doc.add_dict(&format!("/Type /Catalog /Pages {pages_id} 0 R"));
+    // 6. Catalog + metadata. Every indirect dictionary carries the
+    //    `<< ... >>` delimiters (ISO 32000-1 §7.3.7) — `add_dict` and
+    //    `fill` write the body verbatim.
+    let catalog = doc.add_dict(&format!("<< /Type /Catalog /Pages {pages_id} 0 R >>"));
     let info = doc.add_dict(&format!(
-        "/Title ({}) /Producer (slate-md offline PDF export)",
+        "<< /Title ({}) /Producer (slate-md offline PDF export) >>",
         escape_string(title.as_bytes())
     ));
 

@@ -165,6 +165,62 @@ fn exports_a_pdf_1_7_file() {
     assert!(raw.contains("/Title (test doc)"));
 }
 
+/// Every indirect object body is a properly delimited dictionary:
+/// each `N 0 obj` is immediately followed by `<<` (ISO 32000-1
+/// §7.3.7 — page, pages, catalog, and info included; `add_dict` and
+/// `fill` write the body verbatim, so the delimiters must come from
+/// the call sites).
+#[test]
+fn every_object_body_is_a_wrapped_dictionary() {
+    let export = export_light("# Hello\n\nWorld.\n");
+    let bytes = &export.bytes;
+    let mut checked = 0usize;
+    let mut cursor = 0usize;
+    while let Some(start) = find(&bytes[cursor..], b" 0 obj\n") {
+        let body = cursor + start + b" 0 obj\n".len();
+        assert_eq!(
+            &bytes[body..body + 2],
+            b"<<",
+            "object body at byte {body} must open with '<<': {:?}",
+            String::from_utf8_lossy(&bytes[body..(body + 40).min(bytes.len())])
+        );
+        checked += 1;
+        cursor = body;
+    }
+    assert!(
+        checked >= 4,
+        "expected at least the page/pages/catalog/info objects, scanned {checked}"
+    );
+}
+
+/// Every Type 3 CharProcs stream opens with the mandatory `d0` width
+/// operator (ISO 32000-1 §9.6.5) — including the space glyph, whose
+/// program is width-only and must never be an empty stream. The
+/// fixture uses exactly four codes: 'A', ' ', 'a', 'é'.
+#[test]
+fn every_charproc_opens_with_a_width_operator() {
+    let export = export_light("A a é\n\n");
+    let content = inflated_str(&export.bytes);
+    let d0 = content.matches(" 0 d0\n").count();
+    assert_eq!(
+        d0, 4,
+        "expected one d0-prefixed charproc per code (A, space, a, é), got {d0}"
+    );
+    // No content-stream operator other than `d0` spells "d0", so the
+    // count is exactly the number of charprocs — a shared empty
+    // stream for the space would drop it to 3.
+    //
+    // The same run pins the G3 escaping contract: all four codes share
+    // one font instance, so the Tj string carries the Latin-1 code
+    // 0xE9 as the single octal-escaped byte `\351` — never the two
+    // bytes of a UTF-8 `é`.
+    assert!(
+        content.contains("(A a \\351) Tj"),
+        "latin-1 glyph code must stay one byte: {:?}",
+        &content[..content.len().min(200)]
+    );
+}
+
 /// The reported page count matches the serialized page tree, and the
 /// count grows with the document.
 #[test]

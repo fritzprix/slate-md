@@ -138,59 +138,27 @@ impl PdfDoc {
 }
 
 /// Escapes `text` for a PDF literal string: the backslash, parentheses,
-/// and control bytes are escaped; bytes ≥ 127 pass through raw (PDF
-/// strings are byte-oriented, and our glyph codes occupy 1..=254).
+/// and control bytes are escaped; every byte ≥ 0x80 becomes a three-digit
+/// octal escape. Content streams carry single-byte Type 3 glyph codes
+/// (1..=255), so a raw high byte must survive as exactly one byte — a
+/// UTF-8 pass-through would split code `0xE9` (`é`) into `C3 A9` and
+/// render two wrong glyphs. The octal form keeps any byte verbatim.
 pub(crate) fn escape_string(text: &[u8]) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut i = 0usize;
-    while i < text.len() {
-        let byte = text[i];
-        if byte < 0x80 {
-            match byte {
-                b'(' => out.push_str("\\("),
-                b')' => out.push_str("\\)"),
-                b'\\' => out.push_str("\\\\"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                0x00..=0x1f => out.push_str(&format!("\\{byte:03o}")),
-                _ => out.push(byte as char),
-            }
-            i += 1;
-            continue;
-        }
-        // High byte: pass the whole UTF-8 character through — the
-        // document text is UTF-8, and a multi-byte character must
-        // stay one character (a byte-wise push would split `é` into
-        // `Ã©`). A stray non-UTF-8 byte degrades to its latin-1
-        // char, which is still a parseable literal byte.
-        let char_len = utf8_char_len(byte);
-        match std::str::from_utf8(&text[i..(i + char_len).min(text.len())]) {
-            Ok(s) => {
-                out.push_str(s);
-                i += char_len;
-            }
-            Err(_) => {
-                out.push(byte as char);
-                i += 1;
-            }
+    let mut out = String::with_capacity(text.len() * 4 + 8);
+    for &byte in text {
+        match byte {
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x00..=0x1f => out.push_str(&format!("\\{byte:03o}")),
+            0x80..=0xff => out.push_str(&format!("\\{byte:03o}")),
+            _ => out.push(byte as char),
         }
     }
     out
-}
-
-/// The declared length of the UTF-8 character starting with `first`,
-/// clamped to what a well-formed encoder would emit.
-fn utf8_char_len(first: u8) -> usize {
-    if first >= 0xf0 {
-        4
-    } else if first >= 0xe0 {
-        3
-    } else if first >= 0xc0 {
-        2
-    } else {
-        1
-    }
 }
 
 #[cfg(test)]
@@ -238,14 +206,18 @@ mod tests {
         assert!(stream >= 1);
     }
 
-    /// String escaping keeps literal strings parseable: parentheses,
-    /// backslashes, and control bytes are escaped; printable ASCII and
-    /// high bytes pass through.
+    /// String escaping keeps literal strings parseable and byte-exact:
+    /// parentheses, backslashes, control bytes, and every byte ≥ 0x80
+    /// are escaped — the high-byte octal form keeps single-byte Type 3
+    /// glyph codes (e.g. `0xE9` for `é`) one byte in the stream instead
+    /// of splitting them into a two-byte UTF-8 sequence.
     #[test]
     fn escaping_pins_the_literal_string_rules() {
         assert_eq!(escape_string(b"a(b)c\\d"), "a\\(b\\)c\\\\d");
         assert_eq!(escape_string(b"\x01\x1f"), "\\001\\037");
-        assert_eq!(escape_string(b"\xc3\xa9"), "é");
+        assert_eq!(escape_string(b"\xc3\xa9"), "\\303\\251");
+        assert_eq!(escape_string(b"\xe9"), "\\351");
+        assert_eq!(escape_string(b"\x80\xff"), "\\200\\377");
         assert_eq!(escape_string(b""), "");
     }
 }

@@ -23,6 +23,7 @@ use gpui::Context;
 use super::{SlateApp, active_variant};
 use crate::diagram_theme::DiagramTheme;
 use crate::markdown::Block;
+use crate::markdown_render::Palette;
 use crate::pdf_export::{
     DiagramKind, DiagramOutcome, ExportRequest, PdfExport, PdfPalette, export_pdf, write_atomic,
 };
@@ -87,15 +88,16 @@ impl SlateApp {
         let source_text = self.editor_state.read(cx).text().to_string();
         let blocks = crate::markdown::parse(&source_text);
         // Decision #5: the LightPrint option pins the built-in light
-        // palette; ActiveTheme follows the live preview palette, and
-        // the diagram theme derives from the same resolved palette the
-        // preview paints with (issue #131's one-source-of-truth rule).
+        // palette for the page and the diagrams alike; ActiveTheme
+        // follows the live preview palette, and the diagram theme
+        // derives from the same resolved palette the preview paints
+        // with (issue #131's one-source-of-truth rule).
         let render_palette = crate::markdown_render::Palette::for_variant(active_variant(cx));
         let palette = match self.pdf_options.theme {
             PdfTheme::LightPrint => PdfPalette::light(),
             PdfTheme::ActiveTheme => PdfPalette::from_render_palette(&render_palette),
         };
-        let theme = DiagramTheme::from_palette(&render_palette);
+        let theme = diagram_theme_for(self.pdf_options.theme, &render_palette);
         let options = self.pdf_options;
         self.pdf_exporting = true;
         cx.notify();
@@ -160,6 +162,19 @@ impl SlateApp {
             command
         };
         let _ = command.spawn();
+    }
+}
+
+/// Issue #135 (decision #5 + #131's one-source-of-truth rule): which
+/// `DiagramTheme` renders the export's Mermaid/PlantUML/math PNGs.
+/// `LightPrint` pins the built-in light palette — deriving the theme
+/// from the live preview palette would paint dark-mode ink on the
+/// white print page when the app runs in Dark mode. `ActiveTheme`
+/// follows the live preview palette.
+pub(crate) fn diagram_theme_for(theme: PdfTheme, render_palette: &Palette) -> DiagramTheme {
+    match theme {
+        PdfTheme::LightPrint => DiagramTheme::from_palette(&Palette::light()),
+        PdfTheme::ActiveTheme => DiagramTheme::from_palette(render_palette),
     }
 }
 
@@ -238,7 +253,35 @@ mod tests {
     // Named imports only: a glob of this module would drag the gpui
     // `#[test]`-style harness items into the unit-test scope (the
     // headless-tests naming collision this repo already pins).
-    use super::suggested_pdf_name;
+    use super::{diagram_theme_for, suggested_pdf_name};
+    use crate::diagram_theme::DiagramTheme;
+    use crate::markdown_render::Palette;
+    use crate::pdf_options::PdfTheme;
+    use crate::theme::VariantKind;
+
+    /// Decision #5: `LightPrint` pins the light diagram theme even
+    /// when the app runs in Dark mode (the dark render palette must
+    /// not leak onto the white print page); `ActiveTheme` derives
+    /// from the live preview palette.
+    #[test]
+    fn lightprint_pins_the_light_diagram_theme() {
+        let dark = Palette::for_variant(VariantKind::Dark);
+        assert_ne!(
+            dark,
+            Palette::light(),
+            "fixture: dark must differ from light"
+        );
+        assert_eq!(
+            diagram_theme_for(PdfTheme::LightPrint, &dark),
+            DiagramTheme::from_palette(&Palette::light()),
+            "LightPrint must ignore the dark render palette"
+        );
+        assert_eq!(
+            diagram_theme_for(PdfTheme::ActiveTheme, &dark),
+            DiagramTheme::from_palette(&dark),
+            "ActiveTheme must follow the live preview palette"
+        );
+    }
 
     /// The dialog suggestion swaps the extension and nothing else.
     #[test]

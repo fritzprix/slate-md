@@ -560,8 +560,6 @@ impl FontBook {
             codes: HashMap::new(),
             by_key: HashMap::new(),
         };
-        // One shared empty stream for whitespace/.notdef charprocs.
-        let mut empty_stream: Option<u32> = None;
         let mut instance_seq = 0usize;
 
         // Phase 1: route characters a face cannot cover to the CJK
@@ -627,7 +625,6 @@ impl FontBook {
                     doc,
                     &mut table,
                     &mut instance_seq,
-                    &mut empty_stream,
                     *key,
                     face,
                     scale,
@@ -647,7 +644,6 @@ impl FontBook {
                     doc,
                     &mut table,
                     &mut instance_seq,
-                    &mut empty_stream,
                     *key,
                     face,
                     scale,
@@ -670,17 +666,18 @@ impl FontBook {
     }
 
     /// Builds one Type 3 font instance from `(char, code)` pairs: a
-    /// charproc per code (the auto-subset glyph outline with an `f`
-    /// fill), a sparse `/Differences` encoding, and `/Widths` covering
-    /// `first..=last`. The instance object id lands in `table`
-    /// (`instances`, `codes`, `by_key`).
+    /// charproc per code — the mandatory `d0` width operator followed
+    /// by the auto-subset glyph outline with an `f` fill (ISO 32000-1
+    /// §9.6.5; whitespace and missing glyphs keep a width-only
+    /// program) — a sparse `/Differences` encoding, and `/Widths`
+    /// covering `first..=last`. The instance object id lands in
+    /// `table` (`instances`, `codes`, `by_key`).
     #[allow(clippy::too_many_arguments)]
     fn build_instance(
         &self,
         doc: &mut PdfDoc,
         table: &mut FontTable,
         instance_seq: &mut usize,
-        empty_stream: &mut Option<u32>,
         key: StyleKey,
         face: &Face<'static>,
         scale: f32,
@@ -708,13 +705,18 @@ impl FontBook {
                 .unwrap_or((face.units_per_em().max(1) / 2) as u16);
             widths[(code - first) as usize] = units as f32 * scale;
 
-            // The charproc: the glyph's outline as a path program, or
-            // the shared empty stream.
+            // The charproc: the mandatory `d0` width operator first
+            // (ISO 32000-1 §9.6.5 — every Type 3 glyph procedure must
+            // open with `d0`/`d1`; strict viewers refuse to render
+            // without it), then the glyph's outline as a path program
+            // with an `f` fill. Whitespace and glyphs the face cannot
+            // outline keep a width-only program.
             let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
             let mut builder = PdfPath::new(scale);
             let rect = face.outline_glyph(gid, &mut builder);
-            let proc = match rect {
-                Some(rect) if !builder.buf.is_empty() => {
+            let mut program = format!("{:.2} 0 d0\n", widths[(code - first) as usize]);
+            if let Some(rect) = rect {
+                if !builder.buf.is_empty() {
                     let lo_x = rect.x_min as f32 * scale;
                     let hi_x = rect.x_max as f32 * scale;
                     let lo_y = rect.y_min as f32 * scale;
@@ -724,10 +726,10 @@ impl FontBook {
                     bbox[2] = bbox[2].max(hi_x);
                     bbox[3] = bbox[3].max(hi_y);
                     builder.buf.push('f');
-                    doc.add_stream("", builder.buf.as_bytes())
+                    program.push_str(&builder.buf);
                 }
-                _ => *empty_stream.get_or_insert_with(|| doc.add_stream("", &[])),
-            };
+            }
+            let proc = doc.add_stream("", program.as_bytes());
             charprocs.push_str(&format!(" /{name} {proc} 0 R"));
             differences.push_str(&format!(" {code} /{name}"));
         }
