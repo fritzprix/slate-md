@@ -25,8 +25,8 @@ use crate::diagram_theme::{DiagramTheme, hex6};
 
 /// `true` when the source declares its own theme: a `!theme`
 /// directive or any `skinparam` parameter whose name ends in `Color`
-/// (case-insensitive), outside `'` line comments and `/ … /` block
-/// comments. Such sources render verbatim.
+/// (case-insensitive), outside `'` line comments and `/' … '/`
+/// block comments. Such sources render verbatim.
 pub(crate) fn has_source_theme(source: &str) -> bool {
     for line in comment_free_lines(source) {
         let trimmed = line.trim_start();
@@ -109,50 +109,44 @@ fn theme_skinparams(theme: &DiagramTheme) -> String {
     )
 }
 
-/// The source's lines with PlantUML comments removed: `'` comments
-/// end at the line end, `/ … /` block comments span lines (a line
-/// opening with `/` starts one; the block ends at the first `/` of a
-/// later line). Directive detection must never read a commented-out
-/// `!theme` or `skinparam`.
+/// The source's lines with PlantUML comments removed: `/' … '/`
+/// block comments (which may span lines and appear inline) and
+/// `' …` line comments (to the end of the line). The scan runs left
+/// to right so every sequence keeps its real PlantUML meaning — a
+/// `'` inside a block comment is comment text, a `/'` inside a line
+/// comment is commented-out text — and directive detection never
+/// reads a commented-out `!theme` or `skinparam`.
 fn comment_free_lines(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_block = false;
-    for raw in source.lines() {
-        let mut line = raw;
-        if in_block {
-            match line.find('/') {
-                Some(pos) => {
-                    line = &line[pos + 1..];
-                    in_block = false;
-                }
-                None => continue,
+    let b = source.as_bytes();
+    let mut kept = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'\'') {
+            // `/' … '/` block comment: skip through the closing
+            // `'/`; an unterminated block runs to the end of the
+            // source, as in PlantUML.
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'\'' && b[i + 1] == b'/') {
+                i += 1;
             }
-        }
-        // `'` starts a line comment that runs to the end of the line.
-        if let Some(pos) = line.find('\'') {
-            line = &line[..pos];
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('/') {
-            if let Some(close) = trimmed[1..].find('/') {
-                // `/ … /` fully inside this line: keep the remainder.
-                let remainder = &trimmed[close + 2..];
-                if let Some(pos) = remainder.find('\'') {
-                    out.push(remainder[..pos].to_string());
-                } else {
-                    out.push(remainder.to_string());
-                }
-                continue;
-            }
-            // The line opens a block comment (nothing after the `/`
-            // that closes it on this line): drop the line, stay open.
-            in_block = true;
-            out.push(String::new());
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
             continue;
         }
-        out.push(line.to_string());
+        if b[i] == b'\'' {
+            // `' …` line comment: skip to (not past) the newline.
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Keep one UTF-8 character: both comment delimiters are
+        // ASCII, so no multi-byte character can hide a `'` or `/`,
+        // and `i` is always on a character boundary here.
+        let ch = source[i..].chars().next().expect("char boundary");
+        kept.push(ch);
+        i += ch.len_utf8();
     }
-    out
+    kept.lines().map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -212,7 +206,7 @@ mod tests {
             "@startuml\n' skinparam backgroundColor white\n' !theme plain\nA -> B\n@enduml\n"
         ));
         assert!(!has_source_theme(
-            "@startuml\n/ skinparam backgroundColor white\n  !theme plain /\nA -> B\n@enduml\n"
+            "@startuml\n/' skinparam backgroundColor white\n  !theme plain '/\nA -> B\n@enduml\n"
         ));
         // A live declaration after a commented one still counts.
         assert!(has_source_theme(
@@ -220,8 +214,56 @@ mod tests {
         ));
         // Inline block comment on one line.
         assert!(!has_source_theme(
-            "@startuml\nA -> B / skinparam backgroundColor white / C -> D\n@enduml\n"
+            "@startuml\nA -> B /' skinparam backgroundColor white '/ C -> D\n@enduml\n"
         ));
+    }
+
+    #[test]
+    fn single_line_block_comment_keeps_later_declarations_live() {
+        // G1 (PR #136 review): `/' header comment '/` is one complete
+        // block comment, not an opener that swallows the lines after
+        // it. A live `!theme` or color `skinparam` below must still
+        // be seen (design decision #4), and the source stays verbatim.
+        assert!(has_source_theme(
+            "@startuml\n/' header comment '/\n!theme plain\nA -> B\n@enduml\n"
+        ));
+        assert!(has_source_theme(
+            "@startuml\n/' header comment '/\nskinparam ArrowColor red\nA -> B\n@enduml\n"
+        ));
+        let src = "@startuml\n/' header comment '/\n!theme plain\nA -> B\n@enduml\n";
+        assert_eq!(inject_theme(src, &theme()), src);
+    }
+
+    #[test]
+    fn block_comment_scan_matches_plantuml_syntax() {
+        // A multi-line `/' … '/` hides everything until the closing
+        // `'/`; declarations after it are live again.
+        assert!(!has_source_theme(
+            "@startuml\n/'\nskinparam backgroundColor white\n!theme plain\n'/\nskinparam shadowing false\nA -> B\n@enduml\n"
+        ));
+        assert!(has_source_theme(
+            "@startuml\n/'\nskinparam backgroundColor white\n'/\n!theme plain\nA -> B\n@enduml\n"
+        ));
+        // A `'` line comment wins over a `/'` inside it: that
+        // apostrophe does not open a block comment.
+        assert!(has_source_theme(
+            "@startuml\n' /' skinparam backgroundColor white\nskinparam ArrowColor red\nA -> B\n@enduml\n"
+        ));
+        // An unterminated `/'` runs to the end of the source.
+        assert!(!has_source_theme(
+            "@startuml\nA -> B\n/' skinparam backgroundColor white\n@enduml\n"
+        ));
+    }
+
+    #[test]
+    fn comment_free_lines_strips_comments_byte_safely() {
+        // Multi-byte text on kept lines survives the byte-level
+        // scan; an inline `/' … '/` and a `'` line comment are
+        // removed, line structure preserved.
+        assert_eq!(
+            comment_free_lines("A → B /' sk'/ C\n' note\nD\n"),
+            vec!["A → B  C".to_string(), String::new(), "D".to_string()]
+        );
     }
 
     // ----- inject_theme -----
