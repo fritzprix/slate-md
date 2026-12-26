@@ -519,9 +519,12 @@ impl SlateApp {
     /// takes a " 2"-style suffix), create the folder inside the target
     /// directory, refresh the tree, keep the parent expanded, and
     /// select the new folder. The input closes either way; a failed
-    /// `create_dir` (a separator in the name, permissions) leaves the
-    /// disk untouched, mirroring [`Self::finish_new_file`]'s quiet
-    /// error style.
+    /// `create_dir` (permissions, a same-named sibling file) leaves
+    /// the disk untouched, mirroring [`Self::finish_new_file`]'s quiet
+    /// error style. Separator names never reach `create_dir`:
+    /// [`fs_ops::resolve_new_folder_name`] already rejects them to the
+    /// default name (review G1), so the joined path always lands
+    /// inside the target folder.
     pub(crate) fn commit_new_folder(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_inline_input.take() else {
             return;

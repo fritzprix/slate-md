@@ -4922,6 +4922,67 @@ fn new_folder_empty_and_duplicate_names_resolve(cx: &mut TestAppContext) {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// Issue #124 (review G1): a new-folder name that is not a single
+/// normal component falls back to the default name instead of
+/// escaping the target folder — `Path::join` lets an absolute path
+/// replace the base entirely (`create_dir` then succeeds *outside*
+/// the folder) and `..` traverses upward.
+#[gpui::test]
+fn new_folder_separator_name_falls_back_to_default(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-sep");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.md"), "# a\n").unwrap();
+    // An absolute path that does not exist yet: under the old
+    // behavior `folder.join(escape_me)` replaced the target folder
+    // and `create_dir` created this path at the temp root instead.
+    let escape_me = std::env::temp_dir().join(format!("slate-md-ws124-abs-{}", std::process::id()));
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    let a_row = leak_selector(format!("file-row-{}", dir.join("a.md").display()));
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+
+    // The absolute-path name is rejected to the default, created
+    // inside the target folder — not at the temp root.
+    set_pending_input(&app, cx, &escape_me.display().to_string());
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder").is_dir(),
+        "the separator name created the default folder inside the target"
+    );
+    assert!(
+        !escape_me.exists(),
+        "the absolute-path name did not escape the target folder"
+    );
+
+    // A `..` name is rejected the same way; the default name is now
+    // taken, so the fallback joins the dedup series.
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    set_pending_input(&app, cx, "..");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder 2").is_dir(),
+        "the second fallback joined the dedup series"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Issue #124: Escape cancels the new-folder input without creating
 /// anything — not even the placeholder default name.
 #[gpui::test]

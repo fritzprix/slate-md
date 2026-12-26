@@ -353,6 +353,19 @@ pub enum RenameCheck {
     Invalid,
 }
 
+/// Issue #124 (review G1): the shared "single normal component"
+/// rejection rule — `.`/`..` or any `/`/`\` anywhere in the name.
+/// Both separators are rejected on every platform so a resolved name
+/// can never hit [`std::path::Path::join`]'s replace/escape cases (an
+/// absolute path replaces the base entirely, `..` traverses upward),
+/// where `create_dir` would silently succeed outside the target
+/// folder. Shared by [`check_rename_name`] and
+/// [`resolve_new_folder_name`] so the rule cannot diverge. The caller
+/// must pass an already-trimmed name.
+fn is_not_single_component(trimmed: &str) -> bool {
+    trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\')
+}
+
 /// Issue #123: classify `proposed` against the name of the item being
 /// renamed (`current_name`, its current file name). Trims first; a
 /// name without separators that differs from the current one commits.
@@ -364,10 +377,7 @@ pub fn check_rename_name(current_name: &str, proposed: &str) -> RenameCheck {
     if trimmed == current_name {
         return RenameCheck::Cancel;
     }
-    if trimmed == "." || trimmed == ".." {
-        return RenameCheck::Invalid;
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') {
+    if is_not_single_component(trimmed) {
         return RenameCheck::Invalid;
     }
     RenameCheck::Commit(trimmed.to_string())
@@ -446,9 +456,19 @@ pub const NEW_FOLDER_DEFAULT_NAME: &str = "untitled folder";
 /// `existing` carries the sibling names as the caller read them from
 /// the directory — files and folders alike, because a file named
 /// `docs` blocks creating a folder `docs` beside it.
+///
+/// Issue #124 (review G1): a name that is not a single normal
+/// component — `.`/`..` or containing `/`/`\` (the
+/// [`is_not_single_component`] rejection rule, shared with
+/// [`check_rename_name`]) — also falls back to the default name. The
+/// caller builds the destination with `folder.join(&name)`, where an
+/// absolute path replaces `folder` entirely and `..` traverses out of
+/// it, so a separator-bearing name would let `create_dir` succeed
+/// outside the target folder; the resolved name never carries a
+/// separator.
 pub fn resolve_new_folder_name(raw: &str, existing: &[String]) -> String {
     let trimmed = raw.trim();
-    let base = if trimmed.is_empty() {
+    let base = if trimmed.is_empty() || is_not_single_component(trimmed) {
         NEW_FOLDER_DEFAULT_NAME.to_string()
     } else {
         trimmed.to_string()
@@ -1050,5 +1070,47 @@ mod tests {
         // named "docs" blocks the folder name just the same.
         let file_named_docs = vec!["docs".to_string()];
         assert_eq!(resolve_new_folder_name("docs", &file_named_docs), "docs 2");
+    }
+
+    /// Issue #124 (review G1): a typed name that is not a single
+    /// normal component — `.`/`..` or containing `/`/`\` — falls back
+    /// to the default name (deduplicated), so `folder.join` can never
+    /// replace or escape the target folder: an absolute path replaces
+    /// the base entirely and `..` traverses upward, where
+    /// `create_dir` would silently succeed *outside* the folder.
+    #[test]
+    fn new_folder_name_rejects_non_single_components() {
+        let none: Vec<String> = Vec::new();
+        // The default name is free: plain fallback.
+        assert_eq!(
+            resolve_new_folder_name("sub/docs", &none),
+            "untitled folder"
+        );
+        assert_eq!(
+            resolve_new_folder_name("/tmp/escaped", &none),
+            "untitled folder"
+        );
+        assert_eq!(resolve_new_folder_name("..", &none), "untitled folder");
+        assert_eq!(resolve_new_folder_name(".", &none), "untitled folder");
+        assert_eq!(resolve_new_folder_name("a\\b", &none), "untitled folder");
+        // Whitespace around a separator is trimmed first, still rejected.
+        assert_eq!(resolve_new_folder_name("  /x  ", &none), "untitled folder");
+        // The default name is taken: the fallback joins the dedup series.
+        let default_taken = vec!["untitled folder".to_string()];
+        assert_eq!(
+            resolve_new_folder_name("../escaped", &default_taken),
+            "untitled folder 2"
+        );
+        // Whatever the input, the resolved name never carries a
+        // separator — the join invariant the caller relies on.
+        for raw in ["a/b", "a\\b", "..", ".", "/abs/path", "x/"] {
+            let resolved = resolve_new_folder_name(raw, &default_taken);
+            assert!(
+                !resolved.contains('/') && !resolved.contains('\\'),
+                "resolved {resolved:?} must be a single component"
+            );
+        }
+        // Valid single components are untouched (regression guard).
+        assert_eq!(resolve_new_folder_name("  docs  ", &none), "docs");
     }
 }
