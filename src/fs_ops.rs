@@ -988,7 +988,13 @@ mod tests {
     /// whole subtree; a parentless path errors without touching disk.
     #[test]
     fn rename_in_parent_moves_files_and_folders() {
-        let root = temp_root("rename");
+        // A unique tag: `temp_root` keys on tag+pid only, and tests run
+        // in parallel threads of one process, so a duplicated tag lets
+        // one test's setup/cleanup wipe the other's tree mid-flight
+        // (the Windows CI failure on PR #136: `name_clashes_get_numeric_suffixes`
+        // saw `copied == 1` because this test's `remove_dir_all` landed
+        // between its two copies).
+        let root = temp_root("rename-parent");
         touch(&root.join("docs/a.md"), "# a\n");
         touch(&root.join("docs/sub/deep.md"), "# deep\n");
 
