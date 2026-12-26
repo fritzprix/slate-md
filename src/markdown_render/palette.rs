@@ -240,7 +240,7 @@ mod tests {
     // `gpui::*` through `markdown_render`, and gpui re-exports a `test`
     // attribute macro that would hijack the `#[test]` below (the same
     // trap `headless_tests.rs` documents).
-    use super::{COL_MAX, COMFORTABLE_MAX, ReadingWidth, WIDE_MAX};
+    use super::{COL_MAX, COMFORTABLE_MAX, Palette, ReadingWidth, WIDE_MAX};
 
     /// Issue #97: the preset caps — the values the column and the
     /// figure cards measure against.
@@ -257,5 +257,22 @@ mod tests {
     #[test]
     fn wide_is_the_default() {
         assert_eq!(ReadingWidth::default(), ReadingWidth::Wide);
+    }
+
+    /// Issue #132: the figure card background contract — `figure_card`
+    /// paints `ctx.pal.bg`, so the light palette's `bg` must stay the
+    /// old hardcoded `0xffffff` (the light theme renders byte-
+    /// identically after the hardcode removal) and the dark palette's
+    /// `bg` must not be white (the dark card is seamless with the
+    /// page — no white flash on load or theme switch).
+    #[test]
+    fn figure_card_background_contract() {
+        assert_eq!(Palette::light().bg, 0xffffff);
+        assert_ne!(Palette::dark().bg, 0xffffff);
+        assert!(
+            Palette::dark().bg < 0x404040,
+            "the dark card must stay dark, got {:#08x}",
+            Palette::dark().bg
+        );
     }
 }

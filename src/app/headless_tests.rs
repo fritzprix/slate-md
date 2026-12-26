@@ -5836,3 +5836,88 @@ fn export_pdf_flips_the_exporting_state(cx: &mut TestAppContext) {
 
     cleanup_temp_md(&file);
 }
+
+// ── Issue #132: themed figure card background (design §5.2) ─────────
+
+/// Issue #132: the figure card survives a Light→Dark flip — the card
+/// background follows `Palette.bg` (`0xffffff` light, `0x1a1c22`
+/// dark), so the dark card is seamless with the page and no white
+/// flash appears. The test platform records bounds, not colors; the
+/// color contract itself is pinned by the
+/// `figure_card_background_contract` unit test in
+/// `markdown_render/palette.rs`. This headless test proves the card
+/// re-renders through the flipped render cache (issue #131 re-keys
+/// it) with the same `figure-card` probe and an intact reading-width
+/// cap — the #95/#97 geometry mechanics unchanged across the flip.
+#[gpui::test]
+fn figure_card_survives_dark_variant_flip(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let source = wide_math_source();
+    let file = write_temp_md("dark132.md", &format!("$${source}$$\n"));
+
+    open_file(&app, cx, &file);
+    cx.dispatch_action(ModeRendered);
+    cx.run_until_parked();
+    let png = settle_math_png(&app, cx, &source);
+    let (iw, ih) = png_size(&png);
+    assert!(
+        iw > 700,
+        "test needs a wide engine PNG to exercise the cap, got {iw}x{ih}"
+    );
+    draw_until_figure_painted(&app, cx);
+
+    let before = cx.debug_bounds("figure-card").expect("card renders light");
+    assert!(
+        px_f32(before.size.height) > CARD_PADDING_PX,
+        "the light card must be painted, got {:?}",
+        before.size
+    );
+    assert!(
+        px_f32(before.size.width) <= 961.0,
+        "the light card stays within the 960px column, got {:?}",
+        before.size
+    );
+
+    // The flip re-keys the render cache (issue #131): the card goes
+    // back to pending, the dark PNG renders, and the card must come
+    // back within the same cap — seamless dark face, no geometry
+    // drift, no white flash.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.set_variant(VariantKind::Dark, shell_cx)
+        });
+    });
+    let dark_png = settle_math_png(&app, cx, &source);
+    assert_ne!(
+        dark_png, png,
+        "the flip must re-key the render cache (issue #131)"
+    );
+    assert_eq!(
+        png_size(&dark_png),
+        (iw, ih),
+        "the theme follows the ink, not the layout"
+    );
+    draw_until_figure_painted(&app, cx);
+
+    let after = cx.debug_bounds("figure-card").expect("card renders dark");
+    assert!(
+        (px_f32(after.size.height) - px_f32(before.size.height)).abs() <= 3.0,
+        "the variant flip must not change the card geometry: {:?} → {:?}",
+        before.size,
+        after.size
+    );
+    assert!(
+        px_f32(after.size.width) <= 961.0,
+        "the reading-width cap survives the flip, got {:?}",
+        after.size
+    );
+    cx.update(|_, app_cx| {
+        assert!(
+            editor_theme::active_variant(app_cx) == VariantKind::Dark,
+            "the flip actually happened"
+        );
+    });
+
+    cleanup_temp_md(&file);
+}
