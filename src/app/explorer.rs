@@ -49,7 +49,9 @@ pub(crate) const INDENT_STEP: f32 = 16.0;
 pub(crate) const ROW_PAD_LEFT: f32 = 6.0;
 
 /// Issue #115: how long an external drag must hover a collapsed folder
-/// row before the row auto-expands (~0.6 s per the issue).
+/// row before the row auto-expands (~0.6 s per the issue). Issue #116:
+/// internal drags (tree rows dragged within the explorer) reuse the
+/// same dwell and highlight machinery.
 pub(crate) const EXTERNAL_DROP_EXPAND_DWELL: Duration = Duration::from_millis(600);
 
 impl SlateApp {
@@ -229,9 +231,12 @@ impl SlateApp {
         // the [+ New File] button's click closure owns the original.
         let entity_hover = entity.clone();
         let entity_drop = entity.clone();
+        // Issue #116: clone for the internal drop listener.
+        let entity_move = entity.clone();
         let root_target = self.workspace_root.clone();
         let root_hover = root_target.clone();
         let drop_root = root_target.clone();
+        let root_move = root_target.clone();
         // Issue #115: accent highlight while an external drag hovers
         // the header (its target is the workspace root).
         let drop_target = root_target
@@ -309,6 +314,18 @@ impl SlateApp {
                     let sources = paths.paths().to_vec();
                     entity_drop.update(cx, move |this, cx| {
                         this.copy_external_paths(root, sources, cx)
+                    });
+                }
+            })
+            // Issue #116: an internal drop on the header moves the
+            // dragged item into the workspace root — the header
+            // represents the root, the same rule as the external drop
+            // above (and a same-parent drop is the silent no-op).
+            .on_drop::<PathBuf>(move |source, _window, cx| {
+                if let Some(root) = root_move.clone() {
+                    let source = source.clone();
+                    entity_move.update(cx, move |this, cx| {
+                        this.move_internal_item(source, root, cx)
                     });
                 }
             })
@@ -443,6 +460,11 @@ impl SlateApp {
         let dir_hover = dir.clone();
         let entity_drop = entity.clone();
         let dir_drop = dir.clone();
+        // Issue #116: separate clones for the internal drag source and
+        // the internal drop listener.
+        let dir_drag = dir.clone();
+        let entity_move = entity.clone();
+        let dir_move = dir.clone();
         let probe_dir = dir.clone();
         let expanded = self.expanded.contains(&node.path);
         // Issue #115: accent highlight while an external drag hovers
@@ -512,6 +534,28 @@ impl SlateApp {
                     this.copy_external_paths(target, sources, cx)
                 });
             })
+            // Issue #116: the row is an internal drag *source* — a drag
+            // started here carries the folder's path as the typed
+            // internal payload; gpui arms `active_drag` past its 2px
+            // threshold and paints [`InternalDragPreview`] at the
+            // cursor.
+            .on_drag(dir_drag, |value, _offset, _window, cx| {
+                cx.new(|_| InternalDragPreview {
+                    label: drag_payload_label(value),
+                })
+            })
+            // Issue #116: an internal drop moves the dragged item into
+            // this folder. The hover listeners above already gate on
+            // `active_drag`, which an internal drag arms exactly like a
+            // platform drag — the highlight and auto-expand rules are
+            // the same ones issue #115 established.
+            .on_drop::<PathBuf>(move |source, _window, cx| {
+                let target = dir_move.clone();
+                let source = source.clone();
+                entity_move.update(cx, move |this, cx| {
+                    this.move_internal_item(source, target, cx)
+                });
+            })
             .into_any_element()
     }
 
@@ -554,6 +598,8 @@ impl SlateApp {
         // `debug_selector` closure owns its capture, so the path is
         // cloned for it.
         let probe_path = path.clone();
+        // Issue #116: clone for the internal drag-source payload.
+        let path_drag = path.clone();
         let mut row = div()
             .id(format!("file-row-{}", path.display()))
             .debug_selector(move || format!("file-row-{}", probe_path.display()))
@@ -629,13 +675,28 @@ impl SlateApp {
                 entity_hover.update(cx, |this, cx| this.clear_external_drag_hover(cx));
             }
         });
+        // Issue #116: the row is an internal drag *source* — dragging a
+        // file out of its folder carries its path as the typed internal
+        // payload (the same chip preview as folder rows). The row stays
+        // a rejected drop target: with no `on_drop` listener, a release
+        // here cancels the drag (gpui clears `active_drag` on every
+        // MouseUp) and the clear listener above already swept the
+        // highlight.
+        row = row.on_drag(path_drag, |value, _offset, _window, cx| {
+            cx.new(|_| InternalDragPreview {
+                label: drag_payload_label(value),
+            })
+        });
         row.into_any_element()
     }
 
     /// Issue #115: an external drag hovers a drop target — a
     /// [`Self::folder_row`] folder, or the [`Self::explorer_header`]
-    /// (= the workspace root). Highlights the target and — when it is a
-    /// collapsed folder — arms the [`EXTERNAL_DROP_EXPAND_DWELL`]
+    /// (= the workspace root). Issue #116: internal drags reach this
+    /// through the same path — `on_drag` initiation arms `active_drag`
+    /// exactly like a platform drag, so the G2-gated hover listeners
+    /// fire identically for both. Highlights the target and — when it is
+    /// a collapsed folder — arms the [`EXTERNAL_DROP_EXPAND_DWELL`]
     /// auto-expand wake. Re-hovering the same target is a no-op (the
     /// timer is not restarted); moving to a different target replaces
     /// both the highlight and the pending wake (assigning
@@ -710,6 +771,93 @@ impl SlateApp {
         self.show_toast(fs_ops::summary_toast(&summary), cx);
     }
 
+    /// Issue #116: an internal drag dropped the tree item `source` (a
+    /// [`Self::file_row`] or [`Self::folder_row`] payload) onto the
+    /// explorer target `target` — a folder row's folder, or the
+    /// workspace root from the [`Self::explorer_header`]. Moves through
+    /// the pure [`fs_ops`] helper and rescans the tree in place — the
+    /// expansion state and the selected folder survive, exactly like
+    /// [`Self::copy_external_paths`]. The open document follows the
+    /// move: when it *is* the moved file or lives inside the moved
+    /// folder, its path is remapped while the buffer and `saved_text`
+    /// stay untouched, so the dirty state rides along and the document
+    /// bar and open-row highlight re-derive from the new path on the
+    /// next render. A same-parent drop is a silent no-op; blocked moves
+    /// (clash, self/descendant) and rename failures leave the disk
+    /// untouched and report through the shared toast (issue #114).
+    pub(crate) fn move_internal_item(
+        &mut self,
+        source: PathBuf,
+        target: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        // The drag is over: clear the highlight and its pending wake.
+        self.drop_hover = None;
+        self.drop_hover_task = None;
+        match fs_ops::move_into_target(&source, &target) {
+            // A same-parent drop: no error, no toast, nothing rescanned.
+            fs_ops::MoveOutcome::Noop => {}
+            fs_ops::MoveOutcome::Blocked(block) => {
+                self.show_toast(fs_ops::move_block_toast(&block, &source), cx);
+            }
+            fs_ops::MoveOutcome::Failed => {
+                self.show_toast(fs_ops::move_failed_toast(&source), cx);
+            }
+            fs_ops::MoveOutcome::Moved(new_path) => {
+                // Keep the open document open at its new path — the
+                // moved file itself, or a file inside the moved folder.
+                // Textual prefix matching is the invariant the whole
+                // flow keeps: tree rows, the payload, and `doc.path`
+                // all derive from the same workspace root.
+                if let Some(doc) = self.document.as_mut() {
+                    if doc.path == source {
+                        doc.path = new_path.clone();
+                    } else if let Ok(rest) = doc.path.strip_prefix(&source) {
+                        doc.path = new_path.join(rest);
+                    }
+                }
+                // Rescan in place — the expansion state and the selected
+                // folder survive (the `copy_external_paths` pattern).
+                if let Some(root) = self.workspace_root.clone() {
+                    self.tree = Some(workspace::scan_tree(&root));
+                }
+                self.show_toast(fs_ops::move_toast(&source, &target), cx);
+            }
+        }
+        cx.notify();
+    }
+
+}
+
+/// Issue #116: the leaf name of an internal drag payload — the label
+/// [`InternalDragPreview`] paints at the cursor.
+fn drag_payload_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Issue #116: the view gpui renders at the cursor while an internal
+/// explorer drag is in flight — the dragged item's name on an accent
+/// chip, the same colors the drop-target highlight uses, so source and
+/// target read as one drag language. Created by the rows' `on_drag`
+/// constructors from the `PathBuf` payload.
+pub(crate) struct InternalDragPreview {
+    label: String,
+}
+
+impl Render for InternalDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("internal-drag-preview")
+            .px_2()
+            .py(px(2.))
+            .rounded_sm()
+            .bg(cx.theme().accent)
+            .text_color(rgb(OPEN_ROW_TEXT_ON_DARK))
+            .text_sm()
+            .child(self.label.clone())
+    }
 }
 
 /// One "Recent" row (issue #63): the folder name with its full path as

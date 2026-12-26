@@ -1,6 +1,7 @@
-//! External drag-and-drop copy for the file explorer (issue #115): pure
-//! filesystem helpers that copy externally dropped files and folders into
-//! an explorer target directory.
+//! External drag-and-drop copy for the file explorer (issue #115) and
+//! internal drag-and-drop move (issue #116): pure filesystem helpers
+//! that copy externally dropped files and folders into an explorer
+//! target directory, and move tree items between explorer targets.
 //!
 //! Copy rules (mirroring the scan rules in `workspace.rs`): symlinks are
 //! skipped during the recursive copy (a symlink cycle cannot be followed),
@@ -212,6 +213,118 @@ pub fn summary_toast(summary: &CopySummary) -> String {
         ));
     }
     parts.join(" · ")
+}
+
+/// Issue #116: why an internal move was blocked — the disk is untouched
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveBlock {
+    /// The target directory already holds an item with the same name.
+    /// Unlike the copy path, a move never overwrites and never
+    /// auto-renames: the clash blocks the move outright.
+    Conflict,
+    /// The item is a directory and the target *is* that directory or
+    /// lives inside it — moving it there would nest the tree in itself.
+    SelfOrDescendant,
+}
+
+/// Issue #116: the outcome of one internal move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// The move succeeded; carries the item's new path.
+    Moved(PathBuf),
+    /// The item already sits in the target directory (its current
+    /// parent) — a silent no-op: no error, no toast, disk untouched.
+    Noop,
+    /// The move was blocked; the disk is untouched.
+    Blocked(MoveBlock),
+    /// The rename failed with an I/O error (missing source or target,
+    /// permissions); the disk is untouched.
+    Failed,
+}
+
+/// Moves `source` into the `target` directory (issue #116).
+///
+/// Per-item semantics:
+/// - an item that already sits in `target` — its current parent *is*
+///   the target — is a silent [`MoveOutcome::Noop`];
+/// - a directory source whose canonical path *is* or *contains* the
+///   canonical target is rejected with
+///   [`MoveBlock::SelfOrDescendant`] (the same `canonicalize` guard as
+///   [`copy_into_target`]);
+/// - an existing destination name blocks the move with
+///   [`MoveBlock::Conflict`] — no overwrite, no `" (2)"` suffix (the
+///   copy path's auto-rename deliberately does not apply here);
+/// - otherwise `std::fs::rename` relocates the item and
+///   [`MoveOutcome::Moved`] carries the new path.
+///
+/// The new path is built from the *given* target (not its canonical
+/// form) so callers that derive both source and target from the same
+/// workspace root keep one textual path form — the open-document remap
+/// and the rescan tree compare paths textually. Symlinked entries are
+/// not a special case: the explorer scan never lists them, and a
+/// rename moves whatever the source path points at. Never panics.
+pub fn move_into_target(source: &Path, target: &Path) -> MoveOutcome {
+    let Ok(source_meta) = fs::symlink_metadata(source) else {
+        return MoveOutcome::Failed;
+    };
+    let Ok(target) = fs::canonicalize(target) else {
+        return MoveOutcome::Failed;
+    };
+    // A same-parent drop is a silent no-op (the issue's first rule).
+    if let Some(parent) = source.parent()
+        && fs::canonicalize(parent).is_ok_and(|p| p == target)
+    {
+        return MoveOutcome::Noop;
+    }
+    if source_meta.is_dir() {
+        // Self/descendant guard, exactly like the copy path: reject a
+        // target that is the source itself or lives inside it.
+        let Ok(src) = fs::canonicalize(source) else {
+            return MoveOutcome::Failed;
+        };
+        if target == src || target.starts_with(&src) {
+            return MoveOutcome::Blocked(MoveBlock::SelfOrDescendant);
+        }
+    }
+    let name = display_name(source);
+    let dest = target.join(&name);
+    // A clash blocks the move — `symlink_metadata` so a broken symlink
+    // at the destination still counts as "exists".
+    if dest.symlink_metadata().is_ok() {
+        return MoveOutcome::Blocked(MoveBlock::Conflict);
+    }
+    match fs::rename(source, &dest) {
+        Ok(()) => MoveOutcome::Moved(dest),
+        Err(_) => MoveOutcome::Failed,
+    }
+}
+
+/// Issue #116: the notice toast for a blocked internal move —
+/// `"move blocked: a.md already exists"` or
+/// `"move blocked: docs contains the target"`.
+pub fn move_block_toast(block: &MoveBlock, source: &Path) -> String {
+    let name = display_name(source);
+    match block {
+        MoveBlock::Conflict => format!("move blocked: {name} already exists"),
+        MoveBlock::SelfOrDescendant => format!("move blocked: {name} contains the target"),
+    }
+}
+
+/// Issue #116: the notice toast for a failed internal rename —
+/// `"move failed: a.md"`.
+pub fn move_failed_toast(source: &Path) -> String {
+    format!("move failed: {}", display_name(source))
+}
+
+/// Issue #116: the toast for a successful internal move —
+/// `"moved a.md into docs"`.
+pub fn move_toast(source: &Path, target: &Path) -> String {
+    format!(
+        "moved {} into {}",
+        display_name(source),
+        display_name(target)
+    )
 }
 
 #[cfg(test)]
@@ -514,5 +627,172 @@ mod tests {
             "3 copied · 1 renamed: spec.md → spec (2).md · 1 failed: b.txt"
         );
         assert_eq!(summary_toast(&CopySummary::default()), "0 copied");
+    }
+
+    /// Issue #116: a file move relocates the item — the old path is
+    /// gone and the new one carries the content (a move, never a copy).
+    #[test]
+    fn internal_move_relocates_a_file() {
+        let root = temp_root("move-file");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        touch(&src.join("a.md"), "# a\n");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+
+        let outcome = move_into_target(&src.join("a.md"), &target);
+
+        assert_eq!(outcome, MoveOutcome::Moved(target.join("a.md")));
+        assert!(!src.join("a.md").exists(), "the source is gone");
+        assert_eq!(fs::read_to_string(target.join("a.md")).unwrap(), "# a\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116: a folder move carries the whole subtree.
+    #[test]
+    fn internal_move_relocates_a_folder_with_contents() {
+        let root = temp_root("move-dir");
+        let src = root.join("src");
+        touch(&src.join("docs/nested/deep.md"), "# deep\n");
+        let archive = root.join("archive");
+        fs::create_dir_all(&archive).unwrap();
+
+        let outcome = move_into_target(&src.join("docs"), &archive);
+
+        assert_eq!(outcome, MoveOutcome::Moved(archive.join("docs")));
+        assert!(!src.join("docs").exists());
+        assert_eq!(
+            fs::read_to_string(archive.join("docs/nested/deep.md")).unwrap(),
+            "# deep\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116 (acceptance 2): dropping an item onto its own parent
+    /// folder is a silent no-op — disk untouched, no error.
+    #[test]
+    fn moving_into_the_same_parent_is_a_silent_noop() {
+        let root = temp_root("move-noop");
+        touch(&root.join("a.md"), "# a\n");
+        touch(&root.join("docs/keep.md"), "# keep\n");
+
+        assert_eq!(
+            move_into_target(&root.join("a.md"), &root),
+            MoveOutcome::Noop
+        );
+        assert_eq!(
+            move_into_target(&root.join("docs"), &root),
+            MoveOutcome::Noop
+        );
+        assert!(root.join("a.md").exists());
+        assert!(root.join("docs/keep.md").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116 (acceptance 3): a name clash at the destination
+    /// blocks the move — no overwrite, no auto-rename; both items keep
+    /// their place and content.
+    #[test]
+    fn a_name_clash_blocks_the_move() {
+        let root = temp_root("move-clash");
+        let src = root.join("src");
+        touch(&src.join("a.md"), "moved\n");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        touch(&target.join("a.md"), "original\n");
+        fs::create_dir_all(target.join("assets")).unwrap();
+        fs::create_dir_all(src.join("assets/nested")).unwrap();
+        touch(&src.join("assets/nested/x.md"), "x\n");
+
+        // The clashing file blocks.
+        assert_eq!(
+            move_into_target(&src.join("a.md"), &target),
+            MoveOutcome::Blocked(MoveBlock::Conflict)
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("a.md")).unwrap(),
+            "original\n"
+        );
+        // The clashing folder blocks too — and unlike the copy path no
+        // `" (2)"` suffix appears.
+        assert_eq!(
+            move_into_target(&src.join("assets"), &target),
+            MoveOutcome::Blocked(MoveBlock::Conflict)
+        );
+        assert!(!target.join("assets (2)").exists(), "no auto-rename");
+        assert!(src.join("assets/nested/x.md").exists(), "source untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116 (acceptance 4): moving a directory into itself or any
+    /// of its descendants is blocked; the tree stays intact.
+    #[test]
+    fn self_and_descendant_moves_are_blocked() {
+        let root = temp_root("move-guard");
+        touch(&root.join("docs/sub/b.md"), "# b\n");
+        touch(&root.join("docs/a.md"), "# a\n");
+
+        // target == source
+        assert_eq!(
+            move_into_target(&root.join("docs"), &root.join("docs")),
+            MoveOutcome::Blocked(MoveBlock::SelfOrDescendant)
+        );
+        // target is a descendant of the source
+        assert_eq!(
+            move_into_target(&root.join("docs"), &root.join("docs/sub")),
+            MoveOutcome::Blocked(MoveBlock::SelfOrDescendant)
+        );
+        // The tree gained nothing.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("docs")).unwrap().count(), 2);
+
+        // Moving a subdirectory up into its parent is a no-op, not a
+        // block — no cycle is involved.
+        assert_eq!(
+            move_into_target(&root.join("docs/sub"), &root.join("docs")),
+            MoveOutcome::Noop
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116: a missing source or target fails the move without
+    /// panicking, and the disk stays as it was.
+    #[test]
+    fn missing_source_or_target_fails_the_move() {
+        let root = temp_root("move-failed");
+        touch(&root.join("a.md"), "# a\n");
+        let gone = root.join("gone");
+        fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            move_into_target(&root.join("missing.md"), &root),
+            MoveOutcome::Failed
+        );
+        assert_eq!(
+            move_into_target(&root.join("a.md"), &gone),
+            MoveOutcome::Failed
+        );
+        assert!(root.join("a.md").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Issue #116: the move toast copy — success, both block kinds, and
+    /// the rename failure.
+    #[test]
+    fn move_toast_copy() {
+        assert_eq!(
+            move_toast(Path::new("/w/a.md"), Path::new("/w/docs")),
+            "moved a.md into docs"
+        );
+        assert_eq!(
+            move_block_toast(&MoveBlock::Conflict, Path::new("/w/a.md")),
+            "move blocked: a.md already exists"
+        );
+        assert_eq!(
+            move_block_toast(&MoveBlock::SelfOrDescendant, Path::new("/w/docs")),
+            "move blocked: docs contains the target"
+        );
+        assert_eq!(move_failed_toast(Path::new("/w/a.md")), "move failed: a.md");
     }
 }
