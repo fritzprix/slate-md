@@ -123,9 +123,9 @@ impl SlateApp {
         self.expanded = HashSet::from([dir]);
         self.selected_folder = None;
         self.context_menu = None;
-        // Issue #66: a pending inline input (new-file or rename)
-        // targets the old workspace's paths — it cannot survive the
-        // switch.
+        // Issue #66: a pending inline input (new-file, new-folder
+        // (issue #124), or rename) targets the old workspace's paths —
+        // it cannot survive the switch.
         self.pending_inline_input = None;
         cx.notify();
     }
@@ -405,19 +405,19 @@ impl SlateApp {
         // Issue #66: the inline new-file input for the workspace root
         // renders at the top of the tree, indented like the root's
         // files. Subfolders get their input in the loop below, so the
-        // two cases never double-render. Issue #123: only the
-        // new-file kind places an input row — the rename input
-        // renders inside its target row.
+        // two cases never double-render. Issue #123: the rename input
+        // renders inside its target row instead. Issue #124: the
+        // new-folder kind places its input row exactly like the
+        // new-file kind — under the folder it targets.
         if self.workspace_root.as_ref() == Some(&node.path)
-            && self
-                .pending_inline_input
-                .as_ref()
-                .is_some_and(|pending| {
-                    matches!(
-                        &pending.kind,
-                        InlineInputKind::NewFile { folder } if *folder == node.path
-                    )
-                })
+            && self.pending_inline_input.as_ref().is_some_and(|pending| {
+                matches!(
+                    &pending.kind,
+                    InlineInputKind::NewFile { folder }
+                        | InlineInputKind::NewFolder { folder }
+                        if *folder == node.path
+                )
+            })
         {
             rows.push(self.new_file_input_row(depth));
         }
@@ -426,17 +426,16 @@ impl SlateApp {
             // Issue #66: a subfolder's input sits directly under its
             // row, indented like that folder's files — expanded or
             // not, the input stays visible under the folder it
-            // targets.
-            if self
-                .pending_inline_input
-                .as_ref()
-                .is_some_and(|pending| {
-                    matches!(
-                        &pending.kind,
-                        InlineInputKind::NewFile { folder } if *folder == sub.path
-                    )
-                })
-            {
+            // targets. Issue #124: the new-folder kind renders the
+            // same way under its target.
+            if self.pending_inline_input.as_ref().is_some_and(|pending| {
+                matches!(
+                    &pending.kind,
+                    InlineInputKind::NewFile { folder }
+                        | InlineInputKind::NewFolder { folder }
+                        if *folder == sub.path
+                )
+            }) {
                 rows.push(self.new_file_input_row(depth + 1));
             }
             if self.expanded.contains(&sub.path) {
@@ -457,14 +456,17 @@ impl SlateApp {
     /// level, one step below the folder). The input state and its
     /// Enter/Blur subscriptions live in
     /// [`SlateApp::prompt_new_file_in`]; this only renders it.
-    /// Issue #123: only the new-file kind renders a dedicated row —
-    /// the in-row rename input renders inside its target row instead.
+    /// Issue #123: the in-row rename input renders inside its target
+    /// row instead. Issue #124: the new-folder kind shares this row —
+    /// the single pending input renders through whichever prompt
+    /// opened it (the placeholder differs: `untitled folder`).
     pub(crate) fn new_file_input_row(&self, depth: usize) -> AnyElement {
-        let Some(pending) = self
-            .pending_inline_input
-            .as_ref()
-            .filter(|pending| matches!(pending.kind, InlineInputKind::NewFile { .. }))
-        else {
+        let Some(pending) = self.pending_inline_input.as_ref().filter(|pending| {
+            matches!(
+                pending.kind,
+                InlineInputKind::NewFile { .. } | InlineInputKind::NewFolder { .. }
+            )
+        }) else {
             return div().id("new-file-input-none").into_any_element();
         };
         let indent = ROW_PAD_LEFT + INDENT_STEP * (depth as f32 + 1.0);

@@ -3682,7 +3682,12 @@ fn pending_inline(
             .pending_inline_input
             .as_ref()
             .map(|pending| match &pending.kind {
-                InlineInputKind::NewFile { folder } => ("new-file".to_string(), Some(folder.clone())),
+                InlineInputKind::NewFile { folder } => {
+                    ("new-file".to_string(), Some(folder.clone()))
+                }
+                InlineInputKind::NewFolder { folder } => {
+                    ("new-folder".to_string(), Some(folder.clone()))
+                }
                 InlineInputKind::Rename { path } => ("rename".to_string(), Some(path.clone())),
             })
     })
@@ -3904,13 +3909,14 @@ fn empty_space_and_header_disable_rename_and_delete(cx: &mut TestAppContext) {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// The New Folder / Delete / Search entries are this issue's dispatch
-/// hooks (#124–#126): each closes the menu. New Folder and Search stay
-/// side-effect-free until their issues land; issue #125 implements
-/// Delete — on a file row it moves the file to the OS trash and, since
-/// this test's open document *is* that file, closes the document and
-/// shows the undo toast (decision #8). The assertions below pin that
-/// behavior; the #125 tests own the full undo/restore coverage.
+/// The New Folder / Delete / Search entries are the #124–#126
+/// dispatch hooks: each closes the menu. Issue #124 implemented New
+/// Folder — it opens the inline new-folder input under the target
+/// folder (cancelled here so the sections below start clean); issue
+/// #125 implements Delete — on a file row it moves the file to the OS
+/// trash and, since this test's open document *is* that file, closes
+/// the document and shows the undo toast (decision #8). Search stays
+/// a stub; the #124 and #125 tests own the full input/undo coverage.
 #[gpui::test]
 fn new_folder_delete_and_search_close_the_menu_without_side_effects(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
@@ -3928,18 +3934,27 @@ fn new_folder_delete_and_search_close_the_menu_without_side_effects(cx: &mut Tes
     open_file(&app, cx, &a_md);
     draw_frame(&app, cx);
 
-    // New Folder on a folder row.
+    // New Folder on a folder row — the #124 input opens on the target.
     let docs = leak_selector(format!("folder-row-{}", dir.join("docs").display()));
     right_click_probe(cx, docs);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-new-folder");
     draw_frame(&app, cx);
     assert!(context_menu_target(&app, cx).is_none(), "the menu closed");
-    assert!(pending_inline(&app, cx).is_none(), "no input opened");
-    assert!(
-        cx.debug_bounds("explorer-new-file-input-row").is_none(),
-        "no prompt row rendered"
+    assert_eq!(
+        pending_inline(&app, cx),
+        Some(("new-folder".to_string(), Some(dir.join("docs")))),
+        "the new-folder input opened on the target folder"
     );
+    assert!(
+        cx.debug_bounds("explorer-new-file-input-row").is_some(),
+        "the prompt row rendered"
+    );
+
+    // Cancel so the stub sections below start from a clean state.
+    cx.simulate_keystrokes("escape");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input cancelled");
 
     // Delete on a file row — issue #125: the file moves to the OS
     // trash; the open document *is* the deleted file, so it closes
@@ -4763,6 +4778,308 @@ fn undo_with_another_dirty_document_open_routes_through_the_dialog(cx: &mut Test
         Some(a_md.clone())
     );
     assert_eq!(editor_text(&app, cx), "# a\n");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #124: the context menu's New Folder entry opens the focused
+/// inline input under the target folder; Enter creates the folder on
+/// disk, refreshes the tree, keeps the parent expanded, and selects
+/// the new folder as `selected_folder` (design §5.2, decision #3).
+#[gpui::test]
+fn new_folder_entry_creates_and_selects_the_folder(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-newfolder");
+    let docs = dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(docs.join("keep.md"), "# keep\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    // Right-click the folder and take the New Folder entry.
+    let docs_row = leak_selector(format!("folder-row-{}", docs.display()));
+    right_click_probe(cx, docs_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+
+    assert_eq!(
+        pending_inline(&app, cx),
+        Some(("new-folder".to_string(), Some(docs.clone()))),
+        "the prompt targets the right-clicked folder"
+    );
+    assert!(
+        cx.debug_bounds("explorer-new-file-input-row").is_some(),
+        "the inline input row renders under the target folder"
+    );
+
+    // Type the name and commit with Enter — the real key path.
+    set_pending_input(&app, cx, "reports");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        cx.debug_bounds("explorer-new-file-input-row").is_none(),
+        "the input row is gone after the commit"
+    );
+
+    let created = docs.join("reports");
+    assert!(created.is_dir(), "the folder exists on disk");
+
+    // Chained joins keep the Windows separator form in expectations.
+    let (selected, expanded) = cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (
+            shell.selected_folder.clone(),
+            shell.expanded.iter().cloned().collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        selected,
+        Some(created.clone()),
+        "the new folder becomes the selection"
+    );
+    assert!(expanded.contains(&docs), "the parent folder stays expanded");
+
+    // The rescan lists the new folder under its parent.
+    let probe = leak_selector(format!("folder-row-{}", created.display()));
+    assert!(
+        cx.debug_bounds(probe).is_some(),
+        "the tree lists the created folder"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #124: empty or whitespace-only input commits the default
+/// `untitled folder` (unlike New File's cancel), and a sibling
+/// collision appends the " 2"-style suffix — including the default
+/// name's own collision series (`untitled folder 2`, `… 3`). The
+/// prompt here targets the workspace root through a root file row.
+#[gpui::test]
+fn new_folder_empty_and_duplicate_names_resolve(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-dedup");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.md"), "# a\n").unwrap();
+    // The default name is already taken — the empty-input commit must
+    // land on "untitled folder 2".
+    fs::create_dir_all(dir.join("untitled folder")).unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    // A root file row's New Folder entry scopes to the root itself.
+    let a_row = leak_selector(format!("file-row-{}", dir.join("a.md").display()));
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    assert_eq!(
+        pending_inline(&app, cx),
+        Some(("new-folder".to_string(), Some(dir.clone()))),
+        "the prompt targets the file's parent folder (the root)"
+    );
+
+    // Empty input commits the default name, deduplicated against the
+    // existing sibling.
+    set_pending_input(&app, cx, "   ");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder 2").is_dir(),
+        "the empty input created the deduplicated default name"
+    );
+
+    // The typed default name collides twice: the suffix series walks
+    // to "untitled folder 3".
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    set_pending_input(&app, cx, "untitled folder");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder 3").is_dir(),
+        "the collision series walked to the free suffix"
+    );
+    assert!(
+        dir.join("untitled folder").is_dir(),
+        "the original sibling is untouched"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #124 (review G1): a new-folder name that is not a single
+/// normal component falls back to the default name instead of
+/// escaping the target folder — `Path::join` lets an absolute path
+/// replace the base entirely (`create_dir` then succeeds *outside*
+/// the folder) and `..` traverses upward.
+#[gpui::test]
+fn new_folder_separator_name_falls_back_to_default(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-sep");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.md"), "# a\n").unwrap();
+    // An absolute path that does not exist yet: under the old
+    // behavior `folder.join(escape_me)` replaced the target folder
+    // and `create_dir` created this path at the temp root instead.
+    let escape_me = std::env::temp_dir().join(format!("slate-md-ws124-abs-{}", std::process::id()));
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    let a_row = leak_selector(format!("file-row-{}", dir.join("a.md").display()));
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+
+    // The absolute-path name is rejected to the default, created
+    // inside the target folder — not at the temp root.
+    set_pending_input(&app, cx, &escape_me.display().to_string());
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder").is_dir(),
+        "the separator name created the default folder inside the target"
+    );
+    assert!(
+        !escape_me.exists(),
+        "the absolute-path name did not escape the target folder"
+    );
+
+    // A `..` name is rejected the same way; the default name is now
+    // taken, so the fallback joins the dedup series.
+    right_click_probe(cx, a_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    set_pending_input(&app, cx, "..");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        dir.join("untitled folder 2").is_dir(),
+        "the second fallback joined the dedup series"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #124: Escape cancels the new-folder input without creating
+/// anything — not even the placeholder default name.
+#[gpui::test]
+fn escape_cancels_the_new_folder_input(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-escape");
+    let docs = dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(docs.join("keep.md"), "# keep\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    let docs_row = leak_selector(format!("folder-row-{}", docs.display()));
+    right_click_probe(cx, docs_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-new-file-input-row").is_some(),
+        "the input is open"
+    );
+
+    // Escape cancels — no folder, not even the default name.
+    cx.simulate_keystrokes("escape");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input cancelled");
+    assert!(
+        cx.debug_bounds("explorer-new-file-input-row").is_none(),
+        "the input row is gone"
+    );
+    assert!(
+        !docs.join("untitled folder").exists(),
+        "the cancelled input created nothing"
+    );
+    assert!(docs.join("keep.md").exists(), "the fixture is untouched");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #124: the single-pending-input guard (issue #66) — a New
+/// File entry opened while a New Folder input is pending supersedes
+/// it cleanly: the fresh prompt drives the commit (a file appears,
+/// never the folder the superseded prompt would have created).
+#[gpui::test]
+fn new_folder_prompt_is_superseded_by_new_file(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws124-supersede");
+    let docs = dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(docs.join("keep.md"), "# keep\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    // Open the new-folder prompt under the folder…
+    let docs_row = leak_selector(format!("folder-row-{}", docs.display()));
+    right_click_probe(cx, docs_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-folder");
+    draw_frame(&app, cx);
+    assert_eq!(
+        pending_inline(&app, cx),
+        Some(("new-folder".to_string(), Some(docs.clone()))),
+        "the new-folder prompt is pending"
+    );
+
+    // …then take the New File entry on the same folder: it supersedes.
+    right_click_probe(cx, docs_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-new-file");
+    draw_frame(&app, cx);
+    assert_eq!(
+        pending_inline(&app, cx),
+        Some(("new-file".to_string(), Some(docs.clone()))),
+        "the new-file prompt replaces the superseded one"
+    );
+
+    // The commit rides the fresh kind: a file, never a folder.
+    set_pending_input(&app, cx, "note.md");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+    assert!(pending_inline(&app, cx).is_none(), "the input closed");
+    assert!(
+        docs.join("note.md").is_file(),
+        "the superseding prompt created the file"
+    );
+    assert!(
+        !docs.join("note").exists(),
+        "the superseded new-folder prompt created nothing"
+    );
 
     fs::remove_dir_all(&dir).ok();
 }

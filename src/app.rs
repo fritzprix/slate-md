@@ -207,9 +207,10 @@ pub struct SlateApp {
     /// Issue #113: the "Open Recent ▸" submenu inside the File
     /// dropdown is expanded. Reset whenever the dropdown closes.
     recent_submenu_open: bool,
-    /// Issue #66/#123: the inline explorer input pending — a new-file
-    /// prompt or an in-row rename, with its single-line input state.
-    /// `None` = no input open; the OS new-path dialog is gone.
+    /// Issue #66/#123/#124: the inline explorer input pending — a
+    /// new-file prompt, a new-folder prompt, or an in-row rename, with
+    /// its single-line input state. `None` = no input open; the OS
+    /// new-path dialog is gone.
     pending_inline_input: Option<PendingInlineInput>,
     /// Issue #63: recently opened folders, most recent first — shown
     /// in the explorer empty state and persisted best-effort to the

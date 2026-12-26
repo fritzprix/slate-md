@@ -23,6 +23,12 @@ pub(crate) const MENU_SEARCH: &str = "Search";
 /// name the old OS new-path dialog suggested.
 pub(crate) const NEW_FILE_PLACEHOLDER: &str = "untitled.md";
 
+/// Issue #124: the inline new-folder input's placeholder — the default
+/// name the input suggests (design §5.2, decision #3). Sourced from
+/// [`fs_ops::NEW_FOLDER_DEFAULT_NAME`] so the placeholder and the
+/// commit-time default can never drift apart.
+pub(crate) const NEW_FOLDER_PLACEHOLDER: &str = fs_ops::NEW_FOLDER_DEFAULT_NAME;
+
 /// Issue #123: what the right-click context menu was opened on. The
 /// entries scope to the target (design §5.1): creation and search
 /// act on a folder (a file row scopes to its parent), rename and
@@ -87,14 +93,21 @@ enum ContextMenuAction {
 
 /// Issue #123: what a pending inline explorer input does. The
 /// explorer holds a single active input at a time (issue #66's
-/// guard): a new-file prompt renders its input row under the target
-/// folder, an in-row rename replaces its target row's label.
+/// guard): a new-file or new-folder prompt renders its input row
+/// under the target folder, an in-row rename replaces its target
+/// row's label.
 #[derive(Clone)]
 pub(crate) enum InlineInputKind {
     /// Create a new file in this folder (issue #66): Enter creates
     /// and opens `folder/<name>`, appending `.md` when the name has
     /// no extension ([`resolve_new_file_name`]).
     NewFile { folder: PathBuf },
+    /// Create a new folder inside this folder (issue #124): Enter
+    /// creates and selects `folder/<name>`, where the name resolves
+    /// through [`fs_ops::resolve_new_folder_name`] — empty input
+    /// defaults to `untitled folder` and a sibling collision takes a
+    /// " 2"-style suffix. Escape or blur cancels.
+    NewFolder { folder: PathBuf },
     /// Rename this file or folder in place (issue #123): the text is
     /// pre-filled with the current name (pre-selected); Enter
     /// commits through [`SlateApp::commit_rename`].
@@ -225,36 +238,47 @@ impl SlateApp {
     /// event is guarded by emitter identity — reopening the input (or
     /// committing one) drops the previous entity, and its late `Blur`
     /// must not cancel the freshly opened input. Enter dispatches on
-    /// the pending kind: new-file creation or the in-row rename
-    /// commit.
+    /// the pending kind: new-file creation, new-folder creation
+    /// (issue #124), or the in-row rename commit.
     fn subscribe_inline_input(
         &mut self,
         input: &Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.subscribe_in(input, window, |this, emitter, ev: &InputEvent, window, cx| {
-            if this.pending_inline_input.as_ref().map(|p| &p.input) != Some(&emitter) {
-                return;
-            }
-            match ev {
-                InputEvent::PressEnter { .. } => {
-                    let renaming = matches!(
-                        this.pending_inline_input.as_ref().map(|p| &p.kind),
-                        Some(InlineInputKind::Rename { .. })
-                    );
-                    if renaming {
-                        this.commit_rename(cx);
-                    } else {
-                        this.commit_new_file(window, cx);
+        cx.subscribe_in(
+            input,
+            window,
+            |this, emitter, ev: &InputEvent, window, cx| {
+                if this.pending_inline_input.as_ref().map(|p| &p.input) != Some(&emitter) {
+                    return;
+                }
+                match ev {
+                    InputEvent::PressEnter { .. } => {
+                        let renaming = matches!(
+                            this.pending_inline_input.as_ref().map(|p| &p.kind),
+                            Some(InlineInputKind::Rename { .. })
+                        );
+                        let new_folder = !renaming
+                            && matches!(
+                                this.pending_inline_input.as_ref().map(|p| &p.kind),
+                                Some(InlineInputKind::NewFolder { .. })
+                            );
+                        if renaming {
+                            this.commit_rename(cx);
+                        } else if new_folder {
+                            this.commit_new_folder(cx);
+                        } else {
+                            this.commit_new_file(window, cx);
+                        }
                     }
+                    InputEvent::Blur => {
+                        this.cancel_inline_input(cx);
+                    }
+                    _ => {}
                 }
-                InputEvent::Blur => {
-                    this.cancel_inline_input(cx);
-                }
-                _ => {}
-            }
-        })
+            },
+        )
         .detach();
     }
 
@@ -461,16 +485,73 @@ impl SlateApp {
         }
     }
 
-    /// Issue #124 (dispatch hook): the New Folder entry's target —
-    /// the folder the entry scopes to. A no-op stub until #124 lands
-    /// (this issue's scope is the dispatch only): the menu closes and
-    /// nothing else changes.
+    /// Issue #124: the New Folder entry — the target folder expands
+    /// and a focused single-line input renders under its row
+    /// (placeholder `untitled folder`, design §5.2 decision #3):
+    /// Enter creates the folder and selects it, Escape or blur
+    /// cancels. Mirrors [`Self::prompt_new_file_in`]; the single
+    /// pending-input guard (issue #66) means a superseded prompt is
+    /// replaced cleanly — the emitter-identity subscription ignores
+    /// the old input's late events.
     pub(crate) fn prompt_new_folder_in(
         &mut self,
-        _dir: PathBuf,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
+        // The input row sits under the target folder's row, so the
+        // folder must be on screen (issue #66's pattern).
+        self.expanded.insert(dir.clone());
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(NEW_FOLDER_PLACEHOLDER));
+        self.subscribe_inline_input(&input, window, cx);
+        input.update(cx, |state, state_cx| state.focus(window, state_cx));
+        self.pending_inline_input = Some(PendingInlineInput {
+            kind: InlineInputKind::NewFolder { folder: dir },
+            input,
+        });
+        cx.notify();
+    }
+
+    /// Issue #124: Enter on the inline new-folder input — resolve the
+    /// text through the pure [`fs_ops::resolve_new_folder_name`]
+    /// (empty input defaults to `untitled folder`; a sibling collision
+    /// takes a " 2"-style suffix), create the folder inside the target
+    /// directory, refresh the tree, keep the parent expanded, and
+    /// select the new folder. The input closes either way; a failed
+    /// `create_dir` (permissions, a same-named sibling file) leaves
+    /// the disk untouched, mirroring [`Self::finish_new_file`]'s quiet
+    /// error style. Separator names never reach `create_dir`:
+    /// [`fs_ops::resolve_new_folder_name`] already rejects them to the
+    /// default name (review G1), so the joined path always lands
+    /// inside the target folder.
+    pub(crate) fn commit_new_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_inline_input.take() else {
+            return;
+        };
+        let InlineInputKind::NewFolder { folder } = pending.kind else {
+            // Defensive: the subscription dispatches on the pending
+            // kind, so this arm never fires in practice.
+            return;
+        };
+        let raw = pending.input.read(cx).value().to_string();
+        let existing = sibling_names(&folder);
+        let name = fs_ops::resolve_new_folder_name(&raw, &existing);
+        let path = folder.join(&name);
+        if std::fs::create_dir(&path).is_err() {
+            cx.notify();
+            return;
+        }
+        // Post-create (issue #124): the parent stays expanded and the
+        // new folder itself becomes the selection — the header
+        // [+ New File] button then targets it (the counterpart of
+        // `finish_new_file` selecting the new file's parent).
+        self.expanded.insert(folder.clone());
+        self.selected_folder = Some(path);
+        if let Some(root) = self.workspace_root.clone() {
+            self.tree = Some(workspace::scan_tree(&root));
+        }
+        cx.notify();
     }
 
     /// Issue #125: the Delete entry's target (design §5.3, decision
@@ -857,4 +938,20 @@ fn display_name_of(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Issue #124: the sibling names inside `dir` (files and folders
+/// alike — a file named `docs` blocks a folder `docs`) as the dedup
+/// input for [`fs_ops::resolve_new_folder_name`]. An unreadable or
+/// missing directory yields an empty list: the resolver then returns
+/// the base name and `create_dir` reports the failure.
+fn sibling_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().to_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
