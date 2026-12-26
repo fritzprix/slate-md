@@ -525,6 +525,11 @@ impl SlateApp {
             return;
         };
         if trash::delete(&prompt.path).is_err() {
+            // The prompt is already spent: notify so the dismissed
+            // confirm modal leaves the screen immediately instead of
+            // lingering until an unrelated event redraws (the
+            // `undo_delete` error-path pattern).
+            cx.notify();
             return;
         }
         // Decision #8's folder branch: an open document inside the
