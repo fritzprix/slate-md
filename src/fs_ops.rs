@@ -1,7 +1,10 @@
 //! External drag-and-drop copy for the file explorer (issue #115) and
-//! internal drag-and-drop move (issue #116): pure filesystem helpers
-//! that copy externally dropped files and folders into an explorer
-//! target directory, and move tree items between explorer targets.
+//! internal drag-and-drop move (issue #116), plus the context-menu
+//! helpers of issues #123 (rename) and #125 (delete): pure filesystem
+//! helpers that copy externally dropped files and folders into an
+//! explorer target directory, move tree items between explorer
+//! targets, rename in place, and count the files a folder delete would
+//! remove.
 //!
 //! Copy rules (mirroring the scan rules in `workspace.rs`): symlinks are
 //! skipped during the recursive copy (a symlink cycle cannot be followed),
@@ -388,6 +391,44 @@ pub fn rename_in_parent(path: &Path, new_name: &str) -> std::io::Result<PathBuf>
     let dest = parent.join(new_name);
     fs::rename(path, &dest)?;
     Ok(dest)
+}
+
+/// Issue #125: the recursive file count for the folder-delete confirm
+/// modal (design §5.3, decision #4) — every non-hidden *file* at any
+/// depth inside `dir`. The rules mirror the explorer scan
+/// (`workspace.rs::fill_dir`): symlinks are skipped (the scan skips
+/// them too, so they never render a row), hidden entries (dot-prefixed
+/// files and directories) stay out, and subdirectories are walked but
+/// not counted themselves — the modal copy counts *files*. An
+/// unreadable or missing directory contributes zero instead of
+/// failing the count: the modal is informational, and a folder that
+/// vanished between the menu click and the confirm simply reports 0.
+pub fn count_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let hidden = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        if hidden {
+            continue;
+        }
+        if file_type.is_dir() {
+            count += count_files_recursive(&path);
+        } else if file_type.is_file() {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -914,5 +955,31 @@ mod tests {
         // A bare file name has no parent to rename into.
         let err = rename_in_parent(Path::new("lonely.md"), "x.md").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The folder-delete count (issue #125): every visible file at any
+    /// depth counts; hidden entries, symlinks, and the directories
+    /// themselves do not; a missing directory reports zero.
+    #[test]
+    fn count_files_recursive_counts_visible_files_only() {
+        let root = temp_root("count");
+        let docs = root.join("docs");
+        touch(&docs.join("a.md"), "# a\n");
+        touch(&docs.join("sub/b.txt"), "b\n");
+        touch(&docs.join("sub/deep/c.md"), "# c\n");
+        touch(&docs.join(".hidden.md"), "h\n");
+        touch(&docs.join("sub/.also-hidden"), "h\n");
+        touch(&docs.join(".hiddendir/inside.md"), "h\n");
+        // A symlink never counts (the scan skips it). Creation may
+        // fail on a Windows runner without developer mode — the
+        // assertion holds either way.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(docs.join("a.md"), docs.join("link.md"));
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(docs.join("a.md"), docs.join("link.md"));
+
+        assert_eq!(count_files_recursive(&docs), 3);
+        assert_eq!(count_files_recursive(&docs.join("sub")), 2);
+        assert_eq!(count_files_recursive(&root.join("missing")), 0);
     }
 }

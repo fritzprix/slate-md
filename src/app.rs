@@ -226,16 +226,30 @@ pub struct SlateApp {
     /// meantime), and dropped by `open_file` when a different document
     /// is opened instead.
     pending_fragment: Option<(PathBuf, String)>,
-    /// Issue #114: the shared bottom-right toast message, if visible.
-    /// Set by `show_toast` (chrome.rs) with an auto-dismiss timer;
-    /// issues #115/#116 (drag-and-drop feedback) reuse the same state
-    /// and renderer.
-    toast: Option<String>,
+    /// Issue #114: the shared bottom-right toast, if visible. Set by
+    /// `show_toast` (chrome.rs) with an auto-dismiss timer; issues
+    /// #115/#116 (drag-and-drop feedback) reuse the same state and
+    /// renderer. Issue #125: the notice carries an optional `Undo`
+    /// action ([`ToastNotice`]) — the delete flow's dark 5s toast.
+    toast: Option<ToastNotice>,
     /// Issue #114: the single pending toast auto-dismiss wake —
     /// assigning a new task drops (and thereby cancels) the previous
     /// one, the pattern `PreviewView::stamp_edit` uses for the preview
     /// debounce (issue #71).
     toast_task: Option<Task<()>>,
+    /// Issue #125: the in-app undo buffer for the most recent file
+    /// delete (design §5.3, decisions #4/#6) — raw bytes for a
+    /// lossless restore plus the open-document capture when the
+    /// deleted file was the current document (decision #8). Held for
+    /// the undo toast's 5s window; expiry or a replacement toast drops
+    /// it and the OS trash is the only recovery path.
+    delete_undo: Option<DeleteUndo>,
+    /// Issue #125: the folder-delete confirm prompt (design §5.3,
+    /// decision #4) while its modal is open — `None` = no modal. The
+    /// modal renders above the unsaved-changes dialog; `Cancel` or
+    /// Escape (`on_cancel_menu`) dismiss it without deleting, the red
+    /// `Delete` button runs `confirm_folder_delete`.
+    pending_folder_delete: Option<FolderDeletePrompt>,
     /// Issue #115: the explorer drop target currently highlighted during
     /// an external drag — the folder path of the hovered `folder_row`,
     /// or the workspace root while `explorer_header` is hovered. Set by
@@ -386,6 +400,8 @@ impl SlateApp {
             pending_fragment: None,
             toast: None,
             toast_task: None,
+            delete_undo: None,
+            pending_folder_delete: None,
             drop_hover: None,
             drop_hover_task: None,
         }
@@ -484,6 +500,15 @@ impl SlateApp {
     /// is the result).
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.cancel_inline_input(cx) {
+            return;
+        }
+        // Issue #125: the folder-delete confirm modal dismisses on
+        // Escape without deleting (design §5.3 — `Cancel` and Escape
+        // are its two dismissal paths). It paints above every other
+        // overlay, so it takes Escape before the zoom viewer and the
+        // rest of the stack.
+        if self.pending_folder_delete.take().is_some() {
+            cx.notify();
             return;
         }
         if self.zoom_viewer.is_some() {
@@ -1065,6 +1090,15 @@ impl Render for SlateApp {
         } else {
             None
         };
+        // Issue #125: the folder-delete confirm modal paints above the
+        // unsaved-changes dialog (which itself paints above every
+        // menu) — the destructive action awaiting confirmation takes
+        // the topmost slot.
+        let folder_dialog = if self.pending_folder_delete.is_some() {
+            Some(self.folder_delete_dialog())
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("slate-root")
@@ -1116,6 +1150,11 @@ impl Render for SlateApp {
             root = root.child(menu);
         }
         if let Some(dialog) = dialog {
+            root = root.child(dialog);
+        }
+        // Issue #125: the folder-delete confirm modal stacks above the
+        // unsaved-changes dialog, below the toast.
+        if let Some(dialog) = folder_dialog {
             root = root.child(dialog);
         }
         // Issue #114: the shared toast is the last child — it paints

@@ -9,7 +9,10 @@ use super::*;
 /// four-entry set. Each entry dispatches to its flow: `New File` to
 /// the existing [`SlateApp::prompt_new_file_in`], `Rename` to the
 /// in-row inline input, and `New Folder`/`Delete`/`Search` to the
-/// dispatch hooks issues #124–#126 own.
+/// dispatch hooks issues #124–#126 own. Issue #125 implements the
+/// `Delete` flow here (design §5.3, decisions #4/#6/#8): a file moves
+/// to the OS trash immediately with the 5s undo toast; a folder raises
+/// the confirm modal and moves to the trash on confirm.
 pub(crate) const MENU_NEW_FILE: &str = "New File";
 pub(crate) const MENU_NEW_FOLDER: &str = "New Folder";
 pub(crate) const MENU_RENAME: &str = "Rename";
@@ -124,6 +127,51 @@ pub(crate) fn resolve_new_file_name(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Issue #125: the in-app undo buffer for the most recent file delete
+/// (design §5.3, decisions #4/#6). Held by [`SlateApp::delete_undo`]
+/// for the undo toast's 5s window; expiry or replacement drops it and
+/// the OS trash becomes the only recovery path.
+pub(crate) struct DeleteUndo {
+    /// The deleted file's path — the undo writes the buffer back here.
+    pub(crate) path: PathBuf,
+    /// The file's raw bytes at delete time. `Vec<u8>` rather than
+    /// `String` so non-Markdown/binary files restore losslessly (the
+    /// issue's scope: the editor opens Markdown only, the delete flow
+    /// serves every file row).
+    pub(crate) bytes: Vec<u8>,
+    /// When the deleted file was the open document (decision #8): the
+    /// text pair the undo reopens the document with. `None` for a
+    /// file that was not open.
+    pub(crate) document: Option<DeletedDocument>,
+}
+
+/// Issue #125 (decision #8): the open-document capture taken at delete
+/// time — the restore reopens the document with its content, and the
+/// dirty flag derives from the pair (`saved_text != live_text`), so
+/// unsaved edits survive the delete/undo round trip.
+pub(crate) struct DeletedDocument {
+    /// The document's saved text (as of the last open or save).
+    pub(crate) saved_text: String,
+    /// The editor buffer's live text at delete time, unsaved edits
+    /// included — folded from any open inline block edit first.
+    pub(crate) live_text: String,
+}
+
+/// Issue #125: the folder-delete confirm prompt (design §5.3, decision
+/// #4) — held by [`SlateApp::pending_folder_delete`] while the modal
+/// is open; `Cancel`/Escape dismiss it without deleting, the red
+/// `Delete` button runs [`SlateApp::confirm_folder_delete`]. No undo
+/// exists for a folder once confirmed (the issue's scope).
+pub(crate) struct FolderDeletePrompt {
+    /// The folder to move to the OS trash once confirmed.
+    pub(crate) path: PathBuf,
+    /// The folder's display name for the modal title.
+    pub(crate) name: String,
+    /// The recursive visible-file count for the modal body copy
+    /// ([`crate::fs_ops::count_files_recursive`]).
+    pub(crate) file_count: usize,
 }
 
 impl SlateApp {
@@ -425,14 +473,214 @@ impl SlateApp {
     ) {
     }
 
-    /// Issue #125 (dispatch hook): the Delete entry's target — the
-    /// clicked file or folder. A no-op stub until #125 lands.
+    /// Issue #125: the Delete entry's target (design §5.3, decision
+    /// #4) — a file deletes immediately to the OS trash with the 5s
+    /// undo toast; a folder raises the confirm modal (no undo after
+    /// confirm). The context menu has already closed before this
+    /// dispatch (the entry's `on_click` closes it first).
     pub(crate) fn delete_item(
         &mut self,
-        _path: PathBuf,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        if path.is_dir() {
+            self.prompt_folder_delete(&path, cx);
+        } else {
+            self.delete_file(&path, window, cx);
+        }
+    }
+
+    /// Issue #125: raise the folder-delete confirm modal with the
+    /// recursive visible-file count ([`crate::fs_ops::count_files_recursive`])
+    /// for the design §5.3 copy. `Cancel`/Escape dismiss without
+    /// deleting; the red `Delete` button runs
+    /// [`Self::confirm_folder_delete`].
+    fn prompt_folder_delete(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.pending_folder_delete = Some(FolderDeletePrompt {
+            path: path.to_path_buf(),
+            name: display_name_of(path),
+            file_count: fs_ops::count_files_recursive(path),
+        });
+        cx.notify();
+    }
+
+    /// Issue #125: the modal's `Cancel` button — dismiss without
+    /// deleting. Escape routes through `on_cancel_menu` (issue #125's
+    /// addition there) and takes the same path.
+    pub(crate) fn cancel_folder_delete(&mut self, cx: &mut Context<Self>) {
+        if self.pending_folder_delete.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Issue #125: the modal's red `Delete` button — move the folder
+    /// to the OS trash (decision #6; a failed move is silent like this
+    /// module's other filesystem failures), close the open document
+    /// when it lived inside the folder (decision #8), prune the
+    /// `expanded`/`selected_folder` bookkeeping under the vanished
+    /// path, and rescan the tree. No undo exists for a folder.
+    pub(crate) fn confirm_folder_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.pending_folder_delete.take() else {
+            return;
+        };
+        if trash::delete(&prompt.path).is_err() {
+            return;
+        }
+        // Decision #8's folder branch: an open document inside the
+        // deleted folder closes with it — `close_document` folds any
+        // open inline block edit first.
+        let doc_inside = self
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.path.starts_with(&prompt.path));
+        if doc_inside {
+            self.close_document(window, cx);
+        }
+        // `expanded` entries and the selection must not point at
+        // vanished paths (`Path::starts_with` covers the exact hit).
+        self.expanded
+            .retain(|entry| !entry.starts_with(&prompt.path));
+        let selection_gone = self
+            .selected_folder
+            .as_ref()
+            .is_some_and(|sel| sel.starts_with(&prompt.path));
+        if selection_gone {
+            self.selected_folder = None;
+        }
+        if let Some(root) = self.workspace_root.clone() {
+            self.tree = Some(workspace::scan_tree(&root));
+        }
+        cx.notify();
+    }
+
+    /// Issue #125: the file-delete flow (design §5.3, decisions #4/#6/
+    /// #8) — no confirmation: buffer the raw bytes, capture the open
+    /// document when the deleted file is it, move the file to the OS
+    /// trash, close the captured document, and show the dark 5s undo
+    /// toast. Every early return leaves the shell untouched (the
+    /// module's quiet-failure style): a file that cannot be read is
+    /// never buffered, and a failed trash keeps the document open.
+    fn delete_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => return,
+        };
+        // Decision #8: when the deleted file is the open document,
+        // capture the saved text and the live buffer. An open inline
+        // block edit folds into the buffer first so the capture is the
+        // post-fold text (`close_document` would fold it too — this
+        // makes the capture explicit and keeps the failure ordering
+        // below clean).
+        let was_open = self.document.as_ref().is_some_and(|doc| doc.path == path);
+        if was_open {
+            self.commit_block_edit(window, cx);
+        }
+        let document = if was_open {
+            self.document.as_ref().map(|doc| DeletedDocument {
+                saved_text: doc.saved_text.clone(),
+                live_text: self.editor_text(cx),
+            })
+        } else {
+            None
+        };
+        // Decision #6: the OS trash is the removal destination. A
+        // failed move is silent — and nothing was mutated yet, so the
+        // document stays open and no buffer is installed.
+        if trash::delete(path).is_err() {
+            return;
+        }
+        if was_open {
+            self.close_document(window, cx);
+        }
+        if let Some(root) = self.workspace_root.clone() {
+            self.tree = Some(workspace::scan_tree(&root));
+        }
+        let name = display_name_of(path);
+        self.show_undo_toast(
+            format!("\"{name}\" deleted"),
+            DeleteUndo {
+                path: path.to_path_buf(),
+                bytes,
+                document,
+            },
+            cx,
+        );
+    }
+
+    /// Issue #125: the undo toast's `Undo` action (decisions #4/#6/#8)
+    /// — write the buffered bytes back to the deleted path, spend the
+    /// toast, rescan the tree, and when the deleted file was the open
+    /// document reopen it: with no document open the restore rebuilds
+    /// it directly from the preserved text pair (unsaved edits
+    /// included — the dirty flag derives from the pair); when another
+    /// document is open in the meantime the reopen routes through
+    /// [`Self::request_open_file`] so its dirty check keeps the user's
+    /// place (the issue's safe-routing rule).
+    pub(crate) fn undo_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(undo) = self.delete_undo.take() else {
+            return;
+        };
+        // The toast (and its pending dismiss wake) is spent.
+        self.toast = None;
+        self.toast_task = None;
+        if std::fs::write(&undo.path, &undo.bytes).is_err() {
+            cx.notify();
+            return;
+        }
+        let path = undo.path;
+        if let Some(document) = undo.document {
+            if self.document.is_none() {
+                self.restore_document(path, document, window, cx);
+            } else {
+                self.request_open_file(path, window, cx);
+            }
+        }
+        if let Some(root) = self.workspace_root.clone() {
+            self.tree = Some(workspace::scan_tree(&root));
+        }
+        cx.notify();
+    }
+
+    /// Issue #125 (decision #8): rebuild the open document from the
+    /// preserved text pair after an undo — the same bookkeeping
+    /// `open_file` performs (the #12 zoom dismissal, the #7 selected
+    /// folder, the #64 stale fragment, the #58/#71 preview refresh),
+    /// with the preserved text instead of a disk read: the document's
+    /// saved text is the pre-delete saved text and the editor gets the
+    /// live buffer, so the dirty flag derives from the pair and unsaved
+    /// edits survive the round trip.
+    fn restore_document(
+        &mut self,
+        path: PathBuf,
+        document: DeletedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Mirror `open_file`'s #64 rule: a queued fragment aimed at
+        // another target cannot fire on this document.
+        let stale_fragment = self
+            .pending_fragment
+            .as_ref()
+            .is_some_and(|(queued, _)| *queued != path);
+        if stale_fragment {
+            self.pending_fragment = None;
+        }
+        self.zoom_viewer = None;
+        // The `filter` form (the `rename_in_parent` idiom) — a parent
+        // that exists but carries an empty name is not a target.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.selected_folder = Some(parent.to_path_buf());
+        }
+        self.document = Some(Document::open(path, document.saved_text));
+        self.editor_state.update(cx, |state, state_cx| {
+            state.set_value(document.live_text, window, state_cx);
+        });
+        self.preview_view.update(cx, |pv, cx| {
+            pv.last_edit_at = None;
+            pv.parse_now = true;
+            cx.notify();
+        });
     }
 
     /// Issue #126 (dispatch hook): the Search entry's target folder.
