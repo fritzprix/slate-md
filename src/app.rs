@@ -168,6 +168,15 @@ pub struct SlateApp {
     /// next frame repaints the chrome *and* the cached `PreviewView`
     /// without a restart (a plain `SlateApp` notify cannot do that).
     theme_colors: ThemeColors,
+    /// Issue #133 (design §5.3): the active preview palette, refreshed
+    /// at the top of every [`Render::render`] beside
+    /// [`Self::theme_colors`] from the same one theme source — the
+    /// zoom viewer's modal body paints `preview_palette.bg`, the same
+    /// expression the inline `figure_card()` card face paints (#132),
+    /// so themed transparent PNGs match the inline rendering
+    /// identically (custom themes included), and the backdrop scrim is
+    /// variant-aware via `zoom_viewer::zoom_backdrop`.
+    preview_palette: markdown_render::Palette,
     /// Open diagram zoom viewer (issue #12), if any.
     zoom_viewer: Option<ZoomViewer>,
     /// Current document pane mode.
@@ -402,6 +411,11 @@ impl SlateApp {
             // the gpui-component theme before the window opens); every
             // `render` refreshes it from the one theme source.
             theme_colors: ThemeColors::active(cx),
+            // Issue #133: same seed/refresh contract as `theme_colors`
+            // — the zoom viewer reads this snapshot per frame.
+            preview_palette: markdown_render::Palette::for_variant(editor_theme::active_variant(
+                cx,
+            )),
             zoom_viewer: None,
             mode: ViewMode::SplitEdit,
             // Issue #97: restore the persisted reading width; a
@@ -1067,6 +1081,12 @@ impl Render for SlateApp {
         // the chrome but leave the cached preview stale, so nothing may
         // rely on it for a variant switch (#82 owns the switcher).
         self.theme_colors = ThemeColors::active(cx);
+        // Issue #133: the preview palette follows the same single theme
+        // source every frame — the zoom viewer's modal body and scrim
+        // read this snapshot (design §5.3), so a flip while the viewer
+        // is closed makes the next open render in the new theme.
+        self.preview_palette =
+            markdown_render::Palette::for_variant(editor_theme::active_variant(cx));
         // Issue #115: stale drag-hover sweep. When a platform file drag
         // ends without a drop (`Exited`/`Ended`), gpui clears the
         // internal drag and refreshes the window (gpui-0.3.0
