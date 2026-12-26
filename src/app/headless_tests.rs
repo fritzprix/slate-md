@@ -51,7 +51,7 @@ use crate::{
 
 use super::{
     ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind, SEARCH_SCAN_DEBOUNCE, SlateApp,
-    TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS, ThemeColors, ToastAction,
+    TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS, ThemeColors, ToastAction, ToastMark,
 };
 
 /// Unique suffix for per-test temp dirs.
@@ -4457,7 +4457,12 @@ fn delete_file_shows_undo_toast_and_restores_within_the_window(cx: &mut TestAppC
     );
     let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
     assert_eq!(toast.as_deref(), Some("\"note.txt\" deleted"));
-    let action = cx.update(|_, app_cx| app.read(app_cx).toast.as_ref().map(|notice| notice.action));
+    let action = cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .toast
+            .as_ref()
+            .map(|notice| notice.action.clone())
+    });
     assert_eq!(action, Some(Some(ToastAction::Undo)), "the undo action");
     assert!(
         cx.debug_bounds("toast-undo").is_some(),
@@ -5790,16 +5795,21 @@ fn pdf_entry_points_disabled_without_document(cx: &mut TestAppContext) {
     );
 }
 
-/// Issue #134: the `Save PDF…` seam — a click flips the in-flight
-/// state and the popover stays open so `Exporting…` is visible; a
-/// second click is a no-op (the guard); the ⇧⌘E action still toggles
-/// the popover shut while exporting, and reopening shows the
-/// in-flight state. #135's worker owns the reset and the toast.
+/// Issue #134 seam, re-pinned by issue #135: a `Save PDF…` click opens
+/// the save dialog (the in-flight state rises with it), the ⇧⌘E action
+/// still toggles the popover, and the worker's landing resets the state
+/// and raises the toast. The headless TestPlatform *queues*
+/// `prompt_for_new_path` for a manual answer, so the test answers it
+/// with a cancel through `simulate_new_path_selection` — exercising
+/// the real cancel branch: no in-flight residue, no toast, popover
+/// untouched. The success landing is driven directly through
+/// `complete_pdf_export` — the same code path the background worker
+/// takes.
 #[gpui::test]
-fn export_pdf_flips_the_exporting_state(cx: &mut TestAppContext) {
+fn export_pdf_seam_opens_the_dialog_and_lands_through_toasts(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
-    let file = write_temp_md("pdf134-export.md", "# PDF export\n");
+    let file = write_temp_md("pdf135-export.md", "# PDF export\n");
     open_file(&app, cx, &file);
     draw_frame(&app, cx);
 
@@ -5809,32 +5819,153 @@ fn export_pdf_flips_the_exporting_state(cx: &mut TestAppContext) {
     click_probe(cx, "pdf-save-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    let (open, exporting, _) = pdf_menu_state(&app, cx);
-    assert!(exporting, "the click flipped the in-flight state");
-    assert!(open, "the popover stays open so `Exporting…` is visible");
+    // The headless TestPlatform queues the save dialog instead of
+    // answering it: while the dialog is pending, the in-flight state
+    // must be up (the button renders `Exporting…` behind it).
+    let (_, pending_exporting, _) = pdf_menu_state(&app, cx);
+    assert!(
+        pending_exporting,
+        "the in-flight state covers the pending dialog"
+    );
 
-    // A second click is a no-op — the guard.
-    click_probe(cx, "pdf-save-button");
+    // Answer the dialog with a cancel — the real auto-cancel branch.
+    cx.simulate_new_path_selection(|_| None);
     cx.run_until_parked();
     draw_frame(&app, cx);
-    assert!(pdf_menu_state(&app, cx).1, "still in flight");
+    let (open, exporting, _) = pdf_menu_state(&app, cx);
+    assert!(open, "the popover stays open through the dialog");
+    assert!(
+        !exporting,
+        "the cancelled dialog leaves no in-flight residue"
+    );
+    let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
+    assert!(toast.is_none(), "a cancelled dialog raises no toast");
 
-    // The shortcut still dismisses the popover while exporting.
+    // The shortcut still toggles the popover shut.
     cx.dispatch_action(ExportPdf);
     draw_frame(&app, cx);
     assert!(!pdf_menu_state(&app, cx).0, "⇧⌘E toggles it shut");
 
-    // Reopening shows the in-flight state.
-    click_probe(cx, "pdf-button");
-    cx.run_until_parked();
+    // The worker's success landing: the in-flight state resets and the
+    // dark success pill renders with its reveal link.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.complete_pdf_export(
+                PathBuf::from("/tmp/pdf135-export.pdf"),
+                Ok(crate::pdf_export::PdfExport {
+                    bytes: Vec::new(),
+                    pages: 3,
+                }),
+                cx,
+            );
+        });
+    });
     draw_frame(&app, cx);
-    let (open, exporting, _) = pdf_menu_state(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).1, "the landing resets the state");
     assert!(
-        open && exporting,
-        "the Exporting… state survives the toggle"
+        cx.debug_bounds("toast-show-in-folder").is_some(),
+        "the reveal link rendered"
     );
 
     cleanup_temp_md(&file);
+}
+
+/// Issue #135: the toast contract itself — the success pill's exact
+/// message (with the singular `(1 page)` form), its reveal action and
+/// green mark with the 5s window armed; the error pill's persistent
+/// (no wake armed) red-marked dismiss action; and the `Dismiss` link
+/// clearing the toast on click.
+#[gpui::test]
+fn pdf_export_toasts_match_the_mockup_contract(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+
+    // Success: message, action, mark, armed dismiss wake.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.show_pdf_exported_toast(Path::new("/tmp/out/architecture.pdf"), 3, cx);
+        });
+    });
+    let (message, action, mark, task) = cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (
+            shell.toast.as_ref().map(|notice| notice.message.clone()),
+            shell
+                .toast
+                .as_ref()
+                .and_then(|notice| notice.action.clone()),
+            shell.toast.as_ref().and_then(|notice| notice.mark),
+            shell.toast_task.is_some(),
+        )
+    });
+    assert_eq!(
+        message.as_deref(),
+        Some("Exported architecture.pdf (3 pages)")
+    );
+    assert_eq!(
+        action,
+        Some(ToastAction::ShowInFolder(PathBuf::from(
+            "/tmp/out/architecture.pdf"
+        )))
+    );
+    assert_eq!(mark, Some(ToastMark::Success));
+    assert!(task, "the 5s dismiss window is armed");
+
+    // The singular page form.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.show_pdf_exported_toast(Path::new("/tmp/out/one.pdf"), 1, cx);
+        });
+    });
+    let message = cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .toast
+            .as_ref()
+            .map(|notice| notice.message.clone())
+    });
+    assert_eq!(message.as_deref(), Some("Exported one.pdf (1 page)"));
+
+    // Error: persistent — no wake armed — red mark, dismiss action.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.show_pdf_error_toast("render engine exploded", cx);
+        });
+    });
+    let (message, action, mark, task) = cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (
+            shell.toast.as_ref().map(|notice| notice.message.clone()),
+            shell
+                .toast
+                .as_ref()
+                .and_then(|notice| notice.action.clone()),
+            shell.toast.as_ref().and_then(|notice| notice.mark),
+            shell.toast_task.is_some(),
+        )
+    });
+    assert_eq!(
+        message.as_deref(),
+        Some("PDF export failed: render engine exploded")
+    );
+    assert_eq!(action, Some(ToastAction::Dismiss));
+    assert_eq!(mark, Some(ToastMark::Error));
+    assert!(!task, "the error toast stays until dismissed");
+
+    // The Dismiss link renders and clears the toast.
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("toast-dismiss").is_some(),
+        "the dismiss link rendered"
+    );
+    click_probe(cx, "toast-dismiss");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
+    assert!(toast.is_none(), "Dismiss clears the toast");
+    assert!(
+        cx.debug_bounds("toast-dismiss").is_none(),
+        "the pill leaves the frame"
+    );
 }
 
 // ── Issue #132: themed figure card background (design §5.2) ─────────

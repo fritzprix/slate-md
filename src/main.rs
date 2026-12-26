@@ -31,6 +31,7 @@ mod fs_ops;
 mod link_routing;
 mod markdown;
 mod markdown_render;
+mod pdf_export;
 mod pdf_options;
 mod plantuml;
 mod recent;

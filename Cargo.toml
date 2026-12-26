@@ -103,6 +103,16 @@ resvg = { version = "0.49", default-features = false, features = ["text"] }
 # injected bundled-font database would be a different type.
 fontdb = "0.24"
 
+# Issue #135: the offline PDF export engine's pure-Rust building
+# blocks. `flate2` (zlib/deflate — `rust_backend` is miniz_oxide, no C)
+# compresses content streams, Type 3 glyph programs, and image planes;
+# `ttf-parser` reads the bundled Cousine faces and the probed system
+# faces for glyph mapping, advances, and outlines. Both already resolve
+# transitively in `Cargo.lock`; declaring them here keeps the
+# toolchain-free rule explicit and the versions unified with the tree.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ttf-parser = "0.25"
+
 # Issue #54: build-time embedding of the Windows app icon (resource ID
 # 1, which gpui_platform_windows loads for the window icon). Build
 # dependency only — `build.rs` gates on `CARGO_CFG_TARGET_OS`, so

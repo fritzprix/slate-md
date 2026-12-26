@@ -69,6 +69,20 @@ use daemon::{Job, Jvm, Outcome};
 use probe::{Probes, app_data_base, find_on_path, jar_path};
 pub use smetana::is_plantuml;
 
+/// Issue #135: theme-inject + native-render one PlantUML source for
+/// the PDF export worker — the same two steps the engine's native
+/// path takes ([`daemon`]'s `inject_theme` → `native::render_png`),
+/// minus the JVM fallback and the smetana branch: the export stays
+/// pure-Rust and offline by design, and a native failure becomes the
+/// degraded view's reason string, never an export abort.
+pub(crate) fn render_native_themed(
+    source: &str,
+    theme: &crate::diagram_theme::DiagramTheme,
+) -> Result<Vec<u8>, String> {
+    let prepared = theming::inject_theme(source, theme);
+    native::render_png(&prepared).map_err(|e| e.reason())
+}
+
 /// Settings that change the bytes the daemon produces. Frozen once at
 /// engine construction (the `dot` probe does not flip mid-session).
 /// The *theme* deliberately does not live here: the variant flips

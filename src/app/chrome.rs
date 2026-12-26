@@ -934,14 +934,54 @@ pub(crate) const TOAST_UNDO_BG: u32 = 0x1f2937;
 pub(crate) const TOAST_UNDO_FG: u32 = 0xffffff;
 pub(crate) const TOAST_UNDO_LINK: u32 = 0x93c5fd;
 
-/// Issue #125: the optional action link of the shared toast. Only
-/// `Undo` exists today; the enum keeps the door open for a second
-/// action without re-shaping the toast state.
+/// Issue #135: the PDF export toasts' status-mark colors — the
+/// mockup `pdf-export-option-c.html` `.ok{color:#34d399}` success
+/// green and the error red. Literal constants like the undo palette
+/// above: the toast marks are not one of the 13 themed chrome keys
+/// (design §6).
+pub(crate) const TOAST_OK_GREEN: u32 = 0x34d399;
+pub(crate) const TOAST_ERR_RED: u32 = 0xf87171;
+
+/// Issue #135: the optional status mark that prefixes a toast message
+/// — the mockup's colored `✓`/`!` glyph. The glyph renders as its own
+/// child so the message stays verbatim for the [`ToastNotice`] Deref
+/// assertions (issues #114–#123 tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastMark {
+    Success,
+    Error,
+}
+
+impl ToastMark {
+    pub(crate) fn glyph(self) -> &'static str {
+        match self {
+            Self::Success => "\u{2713}",
+            Self::Error => "!",
+        }
+    }
+    pub(crate) fn color(self) -> u32 {
+        match self {
+            Self::Success => TOAST_OK_GREEN,
+            Self::Error => TOAST_ERR_RED,
+        }
+    }
+}
+
+/// Issue #125: the optional action link of the shared toast. Issue
+/// #135 extends it with the PDF export's `Show in folder` reveal and
+/// the persistent error toast's `Dismiss`; the enum keeps the door
+/// open without re-shaping the toast state.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToastAction {
     /// Restore the last trashed file from the in-app buffer
     /// (design §5.3, decision #4).
     Undo,
+    /// Issue #135: reveal an exported file in the OS file manager
+    /// (the mockup's `Show in folder` link), then dismiss the toast.
+    ShowInFolder(std::path::PathBuf),
+    /// Issue #135: dismiss the notice by hand — the persistent error
+    /// toast's only exit.
+    Dismiss,
 }
 
 /// Issue #125: the shared toast's content — the message plus the
@@ -952,6 +992,9 @@ pub(crate) enum ToastAction {
 pub(crate) struct ToastNotice {
     pub message: String,
     pub action: Option<ToastAction>,
+    /// Issue #135: the optional colored status mark; `None` keeps the
+    /// pre-#135 look (plain notice or the undo toast).
+    pub mark: Option<ToastMark>,
 }
 
 /// Issue #125: the toast derefs to its visible message. The toast
@@ -981,8 +1024,9 @@ impl SlateApp {
             ToastNotice {
                 message: message.into(),
                 action: None,
+                mark: None,
             },
-            TOAST_DISMISS,
+            Some(TOAST_DISMISS),
             cx,
         );
     }
@@ -1003,28 +1047,94 @@ impl SlateApp {
             ToastNotice {
                 message: message.into(),
                 action: Some(ToastAction::Undo),
+                mark: None,
             },
-            TOAST_UNDO_DISMISS,
+            Some(TOAST_UNDO_DISMISS),
             cx,
         );
+    }
+
+    /// Issue #135: the PDF export success toast (mockup
+    /// `pdf-export-option-c.html`): the dark pill with the green `✓`
+    /// mark, the `Exported <name> (<N> pages)` message, a
+    /// `Show in folder` reveal action, and the 5s
+    /// [`TOAST_UNDO_DISMISS`] window.
+    pub(crate) fn show_pdf_exported_toast(
+        &mut self,
+        path: &std::path::Path,
+        pages: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let plural = if pages == 1 { "page" } else { "pages" };
+        self.delete_undo = None;
+        self.set_toast(
+            ToastNotice {
+                message: format!("Exported {file_name} ({pages} {plural})"),
+                action: Some(ToastAction::ShowInFolder(path.to_path_buf())),
+                mark: Some(ToastMark::Success),
+            },
+            Some(TOAST_UNDO_DISMISS),
+            cx,
+        );
+    }
+
+    /// Issue #135: the PDF export failure toast — the dark pill with
+    /// the red `!` mark and a `Dismiss` action. It stays until
+    /// dismissed: an export failure deserves more than a 3s glance,
+    /// and the reason may name a diagram the user wants to fix.
+    pub(crate) fn show_pdf_error_toast(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.delete_undo = None;
+        self.set_toast(
+            ToastNotice {
+                message: format!("PDF export failed: {reason}"),
+                action: Some(ToastAction::Dismiss),
+                mark: Some(ToastMark::Error),
+            },
+            None,
+            cx,
+        );
+    }
+
+    /// Issue #135: clear the toast and its pending dismiss wake right
+    /// away — the `Show in folder` and `Dismiss` actions end here.
+    pub(crate) fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast = None;
+        self.toast_task = None;
+        self.delete_undo = None;
+        cx.notify();
     }
 
     /// The shared toast engine behind [`Self::show_toast`] and
     /// [`Self::show_undo_toast`]: install `notice`, arm the dismiss
     /// wake, and notify. The wake clears the toast *and* the undo
     /// buffer — expiry ends the restore window (issue #125).
-    fn set_toast(&mut self, notice: ToastNotice, dismiss: Duration, cx: &mut Context<Self>) {
+    fn set_toast(
+        &mut self,
+        notice: ToastNotice,
+        dismiss: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
         self.toast = Some(notice);
-        self.toast_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(dismiss).await;
-            cx.update(|cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.toast = None;
-                    this.delete_undo = None;
-                    cx.notify();
+        // Issue #135: `None` installs a persistent toast — no wake is
+        // armed, so only the `Dismiss` action (or a replacement) ends
+        // it. The wake clears the toast *and* the undo buffer —
+        // expiry ends the restore window (issue #125).
+        self.toast_task = dismiss.map(|dismiss| {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(dismiss).await;
+                cx.update(|cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toast = None;
+                        this.delete_undo = None;
+                        cx.notify();
+                    });
                 });
-            });
-        }));
+            })
+        });
         cx.notify();
     }
 
@@ -1042,10 +1152,12 @@ impl SlateApp {
             .as_ref()
             .map(|notice| notice.message.clone())
             .unwrap_or_default();
-        let undo = self
-            .toast
-            .as_ref()
-            .is_some_and(|notice| notice.action == Some(ToastAction::Undo));
+        // Issue #135: a mark or any action renders the dark pill
+        // (the undo toast's look); `mark: None, action: None` keeps
+        // the plain themed notice.
+        let mark = self.toast.as_ref().and_then(|notice| notice.mark);
+        let action = self.toast.as_ref().and_then(|notice| notice.action.clone());
+        let dark = mark.is_some() || action.is_some();
         let mut panel = div()
             .id("toast-notice")
             .debug_selector(|| "toast-notice".to_string())
@@ -1057,32 +1169,53 @@ impl SlateApp {
             .py_2()
             .rounded_sm()
             .text_sm();
-        if undo {
+        if dark {
             // Issue #125: the dark delete-undo toast (mockup
             // `ctx-delete-option-c.html` `.toast`) — `#1f2937` fill,
             // white text, no border; the message and the `Undo` link
-            // sit in one centered row with the mockup's gap.
-            let entity = self.entity.clone();
+            // sit in one centered row with the mockup's gap. Issue
+            // #135: the same pill carries the PDF export toasts'
+            // colored status mark and their action links.
             panel = panel
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .bg(rgb(TOAST_UNDO_BG))
-                .text_color(rgb(TOAST_UNDO_FG))
-                .child(message)
-                .child(
+                .text_color(rgb(TOAST_UNDO_FG));
+            if let Some(mark) = mark {
+                panel = panel.child(div().text_color(rgb(mark.color())).child(mark.glyph()));
+            }
+            panel = panel.child(message);
+            if let Some(action) = action {
+                let (label, probe_id) = match action {
+                    ToastAction::Undo => ("Undo", "toast-undo"),
+                    ToastAction::ShowInFolder(_) => ("Show in folder", "toast-show-in-folder"),
+                    ToastAction::Dismiss => ("Dismiss", "toast-dismiss"),
+                };
+                let link_entity = self.entity.clone();
+                let probe_id = probe_id.to_string();
+                let probe_id_selector = probe_id.clone();
+                panel = panel.child(
                     div()
-                        .id("toast-undo")
-                        .debug_selector(|| "toast-undo".to_string())
+                        .id(probe_id)
+                        .debug_selector(move || probe_id_selector.clone())
                         .text_color(rgb(TOAST_UNDO_LINK))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
-                        .child("Undo")
+                        .child(label)
                         .on_click(move |_, window, cx| {
-                            entity.update(cx, |this, cx| this.undo_delete(window, cx))
+                            let _ = link_entity.update(cx, |this, cx| match action.clone() {
+                                ToastAction::Undo => this.undo_delete(window, cx),
+                                ToastAction::ShowInFolder(path) => {
+                                    this.reveal_in_file_manager(&path);
+                                    this.dismiss_toast(cx);
+                                }
+                                ToastAction::Dismiss => this.dismiss_toast(cx),
+                            });
                         }),
                 );
+            }
         } else {
             panel = panel
                 .border_1()

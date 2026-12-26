@@ -159,7 +159,11 @@ enum Outcome {
 /// no toolchain are involved; system discovery is bounded and
 /// cancellable inside merman-export's font catalog, and memoized
 /// process-wide (see [`shared_mermaid_font_context`]).
-struct WorkerEngines {
+///
+/// Issue #135: `pub(crate)` — the PDF export worker rebuilds these
+/// engines on its own thread and reuses [`render_surface`] for every
+/// diagram/math PNG it embeds, off the UI thread.
+pub(crate) struct WorkerEngines {
     mermaid: Result<merman::Renderer, String>,
     math_font: Result<latex_rust::MathFont, String>,
     /// Issue #131: compiled Mermaid themes memoized per theme hash —
@@ -259,7 +263,11 @@ fn build_mermaid_font_context(
     }
 }
 
-fn build_engines() -> WorkerEngines {
+/// Issue #135: `pub(crate)` — the PDF export worker builds these once
+/// per export via [`build_engines`] (the process-wide font-context
+/// memo makes the rebuild cheap) and renders every diagram surface
+/// with [`render_surface`].
+pub(crate) fn build_engines() -> WorkerEngines {
     let mermaid = shared_mermaid_font_context().and_then(|context| {
         merman::Renderer::builder()
             .with_native_font_context(context)
@@ -382,7 +390,9 @@ fn mermaid_theme_selection(
 /// #131: `theme` selects the colors — Mermaid through the compiled
 /// theme document, math through the palette's ink on a transparent
 /// PNG (the figure card supplies the backdrop on both themes).
-fn render_surface(
+/// Issue #135: `pub(crate)` — the PDF export worker renders every
+/// diagram/math surface through this same function off the UI thread.
+pub(crate) fn render_surface(
     kind: SurfaceKind,
     source: &str,
     engines: &mut WorkerEngines,
