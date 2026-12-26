@@ -14,8 +14,11 @@
 //! menus are mutually exclusive.
 //!
 //! The `Save PDF…` button routes through [`SlateApp::on_export_pdf`],
-//! the seam #135 wires to the real offline PDF engine (worker thread +
-//! toast); until then a click flips the in-flight `Exporting…` state.
+//! which opens the save dialog and hands the picked path to the
+//! issue-#135 offline export engine ([`crate::pdf_export`] via
+//! [`SlateApp::prompt_export_pdf`]): the in-flight `Exporting…` state
+//! covers the dialog, the worker runs off the UI thread, and the
+//! result lands as the success/error toast.
 //! All option state is pure ([`crate::pdf_options::PdfOptions`]) and
 //! persists best-effort to `<config>/ui-state.toml` next to the
 //! reading width — the `set_reading_width` contract.
@@ -120,19 +123,18 @@ impl SlateApp {
         cx.notify();
     }
 
-    /// Issue #134: the export seam. #135 replaces this body with the
-    /// real offline PDF engine — a worker thread per export (temp
-    /// sibling + atomic rename) plus the success/error toast. Until
-    /// then a click flips the in-flight state and the `Save PDF…`
-    /// button renders `Exporting…` (disabled): the popover stays open
-    /// so the state is visible, and #135's worker owns the reset.
-    /// Missing document or an export already in flight: no-op.
+    /// Issue #134 seam, wired by issue #135: open the save dialog
+    /// (`<stem>.pdf` beside the document), then run the offline export
+    /// on a background task. The in-flight state rises with the dialog
+    /// so `Save PDF…` renders `Exporting…` (disabled) while it waits;
+    /// a cancelled dialog resets it silently and the worker's landing
+    /// raises the success/error toast (`pdf_flow.rs`). Missing
+    /// document or an export already in flight: no-op.
     pub(crate) fn on_export_pdf(&mut self, cx: &mut Context<Self>) {
         if self.document.is_none() || self.pdf_exporting {
             return;
         }
-        self.pdf_exporting = true;
-        cx.notify();
+        self.prompt_export_pdf(cx);
     }
 
     /// Issue #134: the popover overlay — a transparent full-window

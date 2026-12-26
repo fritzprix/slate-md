@@ -6629,6 +6629,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slate-md"
 version = "0.4.0"
 dependencies = [
+ "flate2",
  "fontdb 0.24.0",
  "gpui",
  "gpui-base",
@@ -6647,6 +6648,7 @@ dependencies = [
  "syntect",
  "toml 0.8.23",
  "trash",
+ "ttf-parser",
  "two-face",
  "winresource",
 ]

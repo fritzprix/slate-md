@@ -82,6 +82,7 @@ mod folder_menu;
 #[cfg(test)]
 mod headless_tests;
 mod panes;
+mod pdf_flow;
 mod pdf_menu;
 mod preview_view;
 mod search;
