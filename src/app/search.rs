@@ -158,8 +158,14 @@ impl SlateApp {
                 // Auto-expand rule: every folder the pruned tree keeps
                 // opens over the pre-search snapshot — the snapshot's
                 // user chevrons stay, and the exit restores them.
+                // An empty query keeps the full tree, where the rule
+                // would open every folder: clearing the filter instead
+                // restores the snapshot verbatim (issue #126: clearing
+                // the query restores the original expansion state).
                 let mut expanded = search.expanded_snapshot.clone();
-                explorer_search::collect_dir_paths(&pruned, &mut expanded);
+                if !query.trim().is_empty() {
+                    explorer_search::collect_dir_paths(&pruned, &mut expanded);
+                }
                 self.expanded = expanded;
             }
         }
@@ -195,9 +201,13 @@ impl SlateApp {
         // guard below covers the wake that already landed.
         self.search_scan_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(SEARCH_SCAN_DEBOUNCE).await;
-            // Blocking file IO runs on the background thread; the
-            // explorer's own scan is equally synchronous here.
-            let hits = explorer_search::scan_content(&scope, &query);
+            // This closure resumes on the UI executor, so the blocking
+            // file IO is offloaded to the background thread pool —
+            // the highlighter parse's pattern (issue #72).
+            let hits = cx
+                .background_executor()
+                .spawn(async move { explorer_search::scan_content(&scope, &query) })
+                .await;
             cx.update(|cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if this.search_scan_generation != generation {
@@ -303,7 +313,10 @@ impl SlateApp {
         // An empty query scans nothing: no section at all — the tree
         // shows the unfiltered contents.
         if search.query.trim().is_empty() {
-            return div().id("explorer-search-section-idle").into_any_element();
+            return div()
+                .id("explorer-search-section-idle")
+                .debug_selector(|| "explorer-search-section-idle".to_string())
+                .into_any_element();
         }
         let c = self.theme_colors;
         let tree_kept = match pruned {
@@ -420,11 +433,13 @@ impl SlateApp {
     }
 
     /// Issue #126: the pruned subtree's rows — [`Self::tree_rows`]
-    /// mirrored for search mode: every kept subdirectory renders
-    /// expanded (its chevron set comes from the auto-expand union in
-    /// [`Self::on_search_changed`]), the inline-input rows stay out
-    /// (search mode cancelled them on open), and the folder/file rows
-    /// are reused verbatim so clicks, right-click menus, and drag
+    /// mirrored for search mode: a kept subdirectory renders its
+    /// children only while its chevron is in [`Self::expanded`] —
+    /// with a query, the auto-expand union from
+    /// [`Self::on_search_changed`]; with an empty query, the restored
+    /// pre-search snapshot — the inline-input rows stay out (search
+    /// mode cancelled them on open), and the folder/file rows are
+    /// reused verbatim so clicks, right-click menus, and drag
     /// behaviour are identical to the live tree.
     pub(crate) fn search_tree_rows(
         &self,
@@ -436,7 +451,14 @@ impl SlateApp {
         let mut rows = Vec::new();
         for sub in &node.subdirs {
             rows.push(self.folder_row(sub, depth));
-            rows.extend(self.search_tree_rows(sub, depth + 1, tint, dirty));
+            // The live tree's rule: a folder's children render only
+            // while its chevron is open. With a query, every kept
+            // folder is in the auto-expand union, so this is the same
+            // set; with an empty query it is the restored snapshot —
+            // clearing the filter must not flatten the tree.
+            if self.expanded.contains(&sub.path) {
+                rows.extend(self.search_tree_rows(sub, depth + 1, tint, dirty));
+            }
         }
         let open_path = self.document.as_ref().map(|d| d.path.clone());
         for file in &node.files {

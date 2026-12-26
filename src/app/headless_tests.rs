@@ -5258,6 +5258,79 @@ fn search_filter_prunes_the_tree_and_scans_file_contents(cx: &mut TestAppContext
     fs::remove_dir_all(&dir).ok();
 }
 
+/// Clearing the filter query restores the pre-search expansion
+/// snapshot verbatim (issue #126: "clearing the query ... restores
+/// the original tree and expansion state"): the auto-expanded folder
+/// collapses again, the unfiltered tree renders over the user's
+/// chevrons, and the matches section goes idle.
+#[gpui::test]
+fn clearing_the_filter_restores_the_expansion_snapshot(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(SlateApp::new);
+    let dir = unique_temp_dir("ws126-clear");
+    seed_search_workspace(&dir);
+    set_root(&app, cx, &dir);
+    draw_frame(&app, cx);
+
+    // Right-clicking a file row scopes Search to its parent folder —
+    // here the workspace root, so the whole tree is in scope.
+    let spec_row = leak_selector(format!("file-row-{}", dir.join("spec.md").display()));
+    open_search_via_menu(&app, cx, spec_row);
+
+    // Typing prunes the tree; the folder holding a name match
+    // auto-expands over the snapshot (only the root starts expanded).
+    cx.simulate_input("spec");
+    settle_search_scan(cx);
+    draw_frame(&app, cx);
+    let inner_row = leak_selector(format!(
+        "file-row-{}",
+        dir.join("docs").join("inner-spec.md").display()
+    ));
+    assert!(
+        cx.debug_bounds(inner_row).is_some(),
+        "the auto-expanded folder shows its match"
+    );
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(
+            shell.expanded.contains(&dir.join("docs")),
+            "the auto-expansion is live"
+        );
+    });
+
+    // Clearing the query through the real keystroke path.
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        let search = shell.explorer_search.as_ref().expect("search stays open");
+        assert!(search.query.is_empty(), "the filter is cleared");
+        assert!(search.hits.is_empty(), "the stale hits are cleared");
+        assert!(!search.scanning);
+        // The expansion state is the pre-search snapshot verbatim:
+        // only the root — the auto-expanded folder collapsed.
+        assert_eq!(shell.expanded.len(), 1, "the snapshot is restored");
+        assert!(shell.expanded.contains(&dir));
+        assert!(!shell.expanded.contains(&dir.join("docs")));
+    });
+    draw_frame(&app, cx);
+    let other_row = leak_selector(format!("file-row-{}", dir.join("other.md").display()));
+    assert!(
+        cx.debug_bounds(inner_row).is_none(),
+        "the collapsed folder hides its children"
+    );
+    assert!(
+        cx.debug_bounds(other_row).is_some(),
+        "the unfiltered tree is back"
+    );
+    assert!(
+        cx.debug_bounds("explorer-search-section-idle").is_some(),
+        "the matches section goes idle"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Clicking a hit opens its file and moves the editor caret to the
 /// matching line; a hit opened from Full Rendered switches to Split
 /// Edit first so the caret is on screen. The search stays open for
