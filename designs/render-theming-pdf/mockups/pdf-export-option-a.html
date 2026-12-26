@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<!-- Option A — File menu "Export PDF…" → modal options dialog.
+     Target: desktop 1280×800. Matches slate-md chrome (30px menu bar, 46px mode bar). -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup — PDF Export Option A: File menu + options modal</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#e5e7eb; --bg:#f6f7f9; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { position:relative; width:1280px; max-width:100%; height:720px; margin:16px auto; background:#fff; border:1px solid #d1d5db; border-radius:8px; overflow:hidden; display:flex; flex-direction:column; }
+  .menubar { height:30px; background:#f9fafb; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 12px; font-size:12.5px; gap:16px; position:relative; }
+  .menubar .item { padding:2px 8px; border-radius:4px; }
+  .menubar .item.active { background:#e5e7eb; font-weight:600; }
+  .modebar { height:46px; background:#fff; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; padding:0 14px; font-size:12.5px; }
+  .seg { display:flex; border:1px solid #d1d5db; border-radius:6px; overflow:hidden; }
+  .seg span { padding:4px 10px; background:#fff; color:var(--muted); }
+  .seg span.on { background:#eef2ff; color:var(--accent); font-weight:600; }
+  .btn { padding:4px 10px; border:1px solid #d1d5db; border-radius:6px; background:#fff; color:var(--fg); font-size:12.5px; }
+  .right { display:flex; align-items:center; gap:8px; }
+  .body { flex:1; display:flex; min-height:0; }
+  .side { width:220px; border-right:1px solid var(--line); background:#fafafa; padding:12px; font-size:12.5px; color:var(--muted); }
+  .side .row { padding:6px 8px; border-radius:5px; }
+  .side .row.on { background:#dbeafe; color:#1d4ed8; font-weight:600; }
+  .main { flex:1; padding:32px 60px; overflow:hidden; }
+  .doc { max-width:680px; }
+  .doc h1 { font-size:26px; margin-bottom:12px; }
+  .doc p { font-size:15px; line-height:1.75; margin-bottom:14px; color:#374151; }
+  .fig { border:1px solid var(--line); border-radius:8px; padding:16px; max-width:440px; background:#fff; display:flex; justify-content:center; }
+  /* File dropdown hint */
+  .dropdown { position:absolute; top:30px; left:8px; width:210px; background:#fff; border:1px solid #d1d5db; border-radius:6px; box-shadow:0 8px 20px rgba(0,0,0,.1); padding:4px 0; font-size:12.5px; z-index:5; opacity:.55; }
+  .dropdown .mi { padding:6px 12px; display:flex; justify-content:space-between; }
+  .dropdown .mi.sel { background:#eef2ff; color:var(--accent); font-weight:600; opacity:1; }
+  .dropdown .sep { height:1px; background:var(--line); margin:4px 8px; }
+  .kbd { color:var(--muted); font-size:11px; }
+  /* Backdrop + Modal */
+  .backdrop { position:absolute; inset:0; background:rgba(17,24,39,.48); display:flex; align-items:center; justify-content:center; z-index:10; }
+  .modal { width:640px; background:#fff; border:1px solid #d1d5db; border-radius:10px; box-shadow:0 20px 50px rgba(0,0,0,.22); overflow:hidden; }
+  .mhead { padding:14px 18px; background:#f9fafb; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; }
+  .mhead h2 { font-size:15px; }
+  .mhead .x { color:var(--muted); font-size:13px; border:1px solid #d1d5db; padding:2px 8px; border-radius:5px; background:#fff; }
+  .mbody { display:flex; gap:20px; padding:18px; }
+  .opts { flex:1; display:flex; flex-direction:column; gap:14px; font-size:13px; }
+  .field label { display:block; font-size:12px; font-weight:600; color:#374151; margin-bottom:6px; }
+  .pills { display:flex; gap:6px; }
+  .pill { padding:6px 12px; border:1px solid #d1d5db; border-radius:6px; font-size:12.5px; color:#374151; background:#fff; }
+  .pill.on { border-color:var(--accent); background:#eff6ff; color:#1d4ed8; font-weight:600; }
+  .chk { display:flex; align-items:center; gap:8px; font-size:12.5px; color:#374151; }
+  .chk .box { width:14px; height:14px; border-radius:3px; background:var(--accent); color:#fff; font-size:10px; display:flex; align-items:center; justify-content:center; }
+  .chk .box.off { background:#fff; border:1px solid #d1d5db; }
+  .prev { width:190px; display:flex; flex-direction:column; align-items:center; gap:8px; }
+  .prev .lbl { font-size:11.5px; color:var(--muted); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .sheet { width:168px; height:236px; border:1px solid #cbd5e1; background:#fff; box-shadow:0 4px 12px rgba(0,0,0,.08); padding:18px 14px; display:flex; flex-direction:column; gap:6px; }
+  .sheet .lh { height:8px; width:70%; background:#1f2937; border-radius:2px; }
+  .sheet .ln { height:4px; width:100%; background:#e5e7eb; border-radius:2px; }
+  .sheet .ln.s { width:78%; }
+  .sheet .bx { height:56px; border:1px solid #bfdbfe; background:#eff4ff; border-radius:4px; margin:6px 0; display:flex; align-items:center; justify-content:center; font-size:9px; color:#2563eb; }
+  .sheet .pg { margin-top:auto; text-align:center; font-size:8.5px; color:#9ca3af; }
+  .prev .meta { font-size:11.5px; color:var(--muted); }
+  .mfoot { padding:12px 18px; border-top:1px solid var(--line); background:#f9fafb; display:flex; justify-content:space-between; align-items:center; }
+  .mfoot .hint { font-size:12px; color:var(--muted); }
+  .mfoot .acts { display:flex; gap:8px; }
+  .btn.pri { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; padding:6px 14px; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option A — File menu "Export PDF…" → options modal</strong>
+    <span class="tradeoff">Tradeoff: full control (paper, theme, margins) with live sheet preview; one extra dialog before saving</span>
+  </div>
+
+  <div class="frame">
+    <div class="menubar">
+      <span class="item active">File</span>
+      <span style="color:#9ca3af">slate-md</span>
+      <div class="dropdown">
+        <div class="mi">New File <span class="kbd">⌘N</span></div>
+        <div class="mi">Open Folder… <span class="kbd">⌘O</span></div>
+        <div class="mi">Open Recent ▸</div>
+        <div class="sep"></div>
+        <div class="mi">Save <span class="kbd">⌘S</span></div>
+        <div class="mi sel">Export PDF… <span class="kbd">⇧⌘E</span></div>
+        <div class="mi">Close File <span class="kbd">⌘W</span></div>
+        <div class="mi">Quit <span class="kbd">⌘Q</span></div>
+      </div>
+    </div>
+    <div class="modebar">
+      <div class="seg"><span>Edit</span><span>Split</span><span class="on">Rendered</span></div>
+      <div class="right">
+        <span class="btn">Themes</span>
+        <div class="seg"><span class="on">Light</span><span>Dark</span></div>
+        <span class="btn">⚙</span>
+      </div>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="row on">architecture.md</div><div class="row">notes.md</div><div class="row">README.md</div>
+      </div>
+      <div class="main">
+        <div class="doc">
+          <h1>Architecture Overview</h1>
+          <p>slate-md renders Markdown, Mermaid, PlantUML, and LaTeX offline with no external toolchain.</p>
+          <div class="fig">
+            <svg width="260" height="84" viewBox="0 0 260 84">
+              <rect x="4" y="20" width="76" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="42" y="45" text-anchor="middle" font-size="12" fill="#1f2937">Parse</text>
+              <line x1="80" y1="40" x2="108" y2="40" stroke="#6b7280" stroke-width="1.5"/>
+              <rect x="108" y="20" width="76" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="146" y="45" text-anchor="middle" font-size="12" fill="#1f2937">Render</text>
+              <line x1="184" y1="40" x2="212" y2="40" stroke="#6b7280" stroke-width="1.5"/>
+              <rect x="212" y="20" width="44" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="234" y="45" text-anchor="middle" font-size="11" fill="#1f2937">PDF</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="backdrop">
+      <div class="modal">
+        <div class="mhead">
+          <h2>Export PDF — architecture.md</h2>
+          <span class="x">✕ Cancel</span>
+        </div>
+        <div class="mbody">
+          <div class="opts">
+            <div class="field">
+              <label>PDF theme</label>
+              <div class="pills">
+                <span class="pill on">Always light (print)</span>
+                <span class="pill">Follow active theme</span>
+              </div>
+            </div>
+            <div class="field">
+              <label>Paper size &amp; orientation</label>
+              <div class="pills">
+                <span class="pill on">A4</span>
+                <span class="pill">Letter</span>
+                <span class="pill on" style="margin-left:8px;">Portrait</span>
+                <span class="pill">Landscape</span>
+              </div>
+            </div>
+            <div class="field">
+              <label>Margins</label>
+              <div class="pills">
+                <span class="pill">Narrow (12mm)</span>
+                <span class="pill on">Normal (20mm)</span>
+                <span class="pill">Wide (28mm)</span>
+              </div>
+            </div>
+            <div class="field">
+              <label>Page chrome</label>
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <div class="chk"><span class="box">✓</span> Header with filename</div>
+                <div class="chk"><span class="box">✓</span> Footer with page numbers (1 / 3)</div>
+                <div class="chk"><span class="box off"></span> Preserve active dark figure cards</div>
+              </div>
+            </div>
+          </div>
+          <div class="prev">
+            <span class="lbl">Sheet Preview</span>
+            <div class="sheet">
+              <div style="font-size:8px;color:#9ca3af;margin-bottom:4px;">architecture.md</div>
+              <div class="lh"></div>
+              <div class="ln"></div><div class="ln"></div><div class="ln s"></div>
+              <div class="bx">Mermaid diagram</div>
+              <div class="ln"></div><div class="ln s"></div>
+              <div class="pg">1 / 3</div>
+            </div>
+            <span class="meta">~3 pages · A4 Portrait</span>
+          </div>
+        </div>
+        <div class="mfoot">
+          <span class="hint">Next: choose save path (architecture.pdf)</span>
+          <div class="acts">
+            <span class="btn">Cancel</span>
+            <span class="btn pri">Export PDF…</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <strong>What this option emphasizes</strong>
+    <ul>
+      <li>Keeps the mode bar untouched (`[Themes] [Light | Dark] [⚙]`) and places `Export PDF…` in the existing <code>File</code> dropdown right after `Save`.</li>
+      <li>Gives explicit control over print-friendly light vs. active theme, paper size, margins, and header/footer before opening the OS Save dialog.</li>
+      <li>Follows the existing zoom-viewer modal chrome pattern (backdrop + panel + ✕/Escape to close).</li>
+    </ul>
+  </div>
+</body>
+</html>

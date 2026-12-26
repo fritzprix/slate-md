@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<!-- Option B — File menu "Export PDF…" → direct OS Save dialog (no options modal).
+     Target: desktop 1280×800. Defaults: A4, print-friendly light, normal margins. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup — PDF Export Option B: Direct export + toast</title>
+<style>
+  :root { --fg:#1f2937; --muted:#6b7280; --line:#e5e7eb; --bg:#f6f7f9; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { position:relative; width:1280px; max-width:100%; height:720px; margin:16px auto; background:#fff; border:1px solid #d1d5db; border-radius:8px; overflow:hidden; display:flex; flex-direction:column; }
+  .menubar { height:30px; background:#f9fafb; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 12px; font-size:12.5px; gap:16px; position:relative; }
+  .menubar .item { padding:2px 8px; border-radius:4px; }
+  .menubar .item.active { background:#e5e7eb; font-weight:600; }
+  .modebar { height:46px; background:#fff; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; padding:0 14px; font-size:12.5px; }
+  .seg { display:flex; border:1px solid #d1d5db; border-radius:6px; overflow:hidden; }
+  .seg span { padding:4px 10px; background:#fff; color:var(--muted); }
+  .seg span.on { background:#eef2ff; color:var(--accent); font-weight:600; }
+  .btn { padding:4px 10px; border:1px solid #d1d5db; border-radius:6px; background:#fff; color:var(--fg); font-size:12.5px; }
+  .right { display:flex; align-items:center; gap:8px; }
+  .body { flex:1; display:flex; min-height:0; }
+  .side { width:220px; border-right:1px solid var(--line); background:#fafafa; padding:12px; font-size:12.5px; color:var(--muted); }
+  .side .row { padding:6px 8px; border-radius:5px; }
+  .side .row.on { background:#dbeafe; color:#1d4ed8; font-weight:600; }
+  .main { flex:1; padding:32px 60px; overflow:hidden; position:relative; }
+  .doc { max-width:680px; }
+  .doc h1 { font-size:26px; margin-bottom:12px; }
+  .doc p { font-size:15px; line-height:1.75; margin-bottom:14px; color:#374151; }
+  .fig { border:1px solid var(--line); border-radius:8px; padding:16px; max-width:440px; background:#fff; display:flex; justify-content:center; }
+  .dropdown { position:absolute; top:30px; left:8px; width:210px; background:#fff; border:1px solid #d1d5db; border-radius:6px; box-shadow:0 8px 20px rgba(0,0,0,.12); padding:4px 0; font-size:12.5px; z-index:5; }
+  .dropdown .mi { padding:6px 12px; display:flex; justify-content:space-between; }
+  .dropdown .mi.sel { background:#eef2ff; color:var(--accent); font-weight:600; }
+  .dropdown .sep { height:1px; background:var(--line); margin:4px 8px; }
+  .kbd { color:var(--muted); font-size:11px; }
+  /* Flow callout */
+  .callout { position:absolute; top:112px; left:240px; background:#f0f9ff; border:1px solid #bae6fd; border-radius:8px; padding:12px 16px; font-size:12.5px; color:#0c4a6e; max-width:340px; box-shadow:0 4px 12px rgba(0,0,0,.06); }
+  .callout strong { display:block; margin-bottom:4px; }
+  /* OS Save dialog placeholder */
+  .osdlg { position:absolute; top:190px; right:80px; width:360px; background:#f3f4f6; border:1px solid #9ca3af; border-radius:10px; box-shadow:0 16px 40px rgba(0,0,0,.18); overflow:hidden; }
+  .osdlg .bar { padding:8px 12px; background:#e5e7eb; font-size:12px; font-weight:600; display:flex; justify-content:space-between; color:#374151; }
+  .osdlg .in { padding:16px; font-size:12.5px; display:flex; flex-direction:column; gap:10px; }
+  .osdlg input { width:100%; padding:6px 8px; border:1px solid #9ca3af; border-radius:5px; background:#fff; font-size:12.5px; }
+  .osdlg .row { display:flex; justify-content:flex-end; gap:8px; margin-top:4px; }
+  .osdlg .obtn { padding:5px 12px; border:1px solid #9ca3af; border-radius:5px; background:#fff; font-size:12px; }
+  .osdlg .obtn.pri { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  /* Toast */
+  .toast { position:absolute; bottom:18px; right:18px; background:#111827; color:#fff; border-radius:8px; padding:10px 14px; font-size:12.5px; display:flex; align-items:center; gap:12px; box-shadow:0 10px 24px rgba(0,0,0,.22); }
+  .toast .ok { color:#34d399; font-weight:700; }
+  .toast .act { color:#93c5fd; font-weight:600; border-left:1px solid #374151; padding-left:10px; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option B — File menu "Export PDF…" → direct Save dialog</strong>
+    <span class="tradeoff">Tradeoff: zero-friction one-click export; no per-export paper/theme options (fixed defaults, or moved to Settings)</span>
+  </div>
+
+  <div class="frame">
+    <div class="menubar">
+      <span class="item active">File</span>
+      <span style="color:#9ca3af">slate-md</span>
+      <div class="dropdown">
+        <div class="mi">New File <span class="kbd">⌘N</span></div>
+        <div class="mi">Open Folder… <span class="kbd">⌘O</span></div>
+        <div class="mi">Open Recent ▸</div>
+        <div class="sep"></div>
+        <div class="mi">Save <span class="kbd">⌘S</span></div>
+        <div class="mi sel">Export PDF… <span class="kbd">⇧⌘E</span></div>
+        <div class="mi">Close File <span class="kbd">⌘W</span></div>
+        <div class="mi">Quit <span class="kbd">⌘Q</span></div>
+      </div>
+    </div>
+    <div class="modebar">
+      <div class="seg"><span>Edit</span><span>Split</span><span class="on">Rendered</span></div>
+      <div class="right">
+        <span class="btn">Themes</span>
+        <div class="seg"><span class="on">Light</span><span>Dark</span></div>
+        <span class="btn">⚙</span>
+      </div>
+    </div>
+    <div class="body">
+      <div class="side">
+        <div class="row on">architecture.md</div><div class="row">notes.md</div><div class="row">README.md</div>
+      </div>
+      <div class="main">
+        <div class="doc">
+          <h1>Architecture Overview</h1>
+          <p>slate-md renders Markdown, Mermaid, PlantUML, and LaTeX offline with no external toolchain.</p>
+          <div class="fig">
+            <svg width="260" height="84" viewBox="0 0 260 84">
+              <rect x="4" y="20" width="76" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="42" y="45" text-anchor="middle" font-size="12" fill="#1f2937">Parse</text>
+              <line x1="80" y1="40" x2="108" y2="40" stroke="#6b7280" stroke-width="1.5"/>
+              <rect x="108" y="20" width="76" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="146" y="45" text-anchor="middle" font-size="12" fill="#1f2937">Render</text>
+              <line x1="184" y1="40" x2="212" y2="40" stroke="#6b7280" stroke-width="1.5"/>
+              <rect x="212" y="20" width="44" height="40" rx="8" fill="#eff4ff" stroke="#2563eb" stroke-width="1.5"/>
+              <text x="234" y="45" text-anchor="middle" font-size="11" fill="#1f2937">PDF</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong>No custom modal needed</strong>
+          Clicking <b>Export PDF…</b> immediately opens the OS Save dialog using defaults (A4 · Portrait · 20mm · Light print theme).
+        </div>
+
+        <div class="osdlg">
+          <div class="bar"><span>Save PDF (OS native dialog)</span><span>✕</span></div>
+          <div class="in">
+            <div style="color:#6b7280;font-size:11.5px;">Folder: /home/user/docs</div>
+            <input value="architecture.pdf" readonly>
+            <div class="row">
+              <span class="obtn">Cancel</span>
+              <span class="obtn pri">Save</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="toast">
+          <span class="ok">✓</span>
+          <span>Exported <b>architecture.pdf</b> (3 pages)</span>
+          <span class="act">Show in folder</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <strong>What this option emphasizes</strong>
+    <ul>
+      <li><b>Fastest path</b> — one menu click straight into the native Save dialog; matches the existing `Open Folder…` / `Save` rhythm.</li>
+      <li>Minimal new UI surface: only the menu item and a completion/error toast (no new modal widget).</li>
+      <li>Tradeoff: users cannot toggle active-theme vs. print-light or A4 vs. Letter per export without adding settings elsewhere later.</li>
+    </ul>
+  </div>
+</body>
+</html>

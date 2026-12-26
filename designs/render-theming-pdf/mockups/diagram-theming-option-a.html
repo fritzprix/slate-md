@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!-- Option A — Full theme-color mapping. Target: desktop 1280×800 render view.
+     The diagram's ink, node strokes/fills and edges are derived from the ACTIVE
+     theme palette (accent / ink / border). Cache keyed per theme. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup — Option A: Full theme-color mapping</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .wrap { width:1280px; max-width:100%; margin:16px auto; }
+  .frame { background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-bottom:20px; }
+  .frame .cap { font-size:12px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); padding:8px 16px; border-bottom:1px solid var(--line); background:#fafafa; }
+  .app { display:flex; min-height:420px; }
+  .side { width:200px; border-right:1px solid var(--line); padding:14px; background:#fafafa; font-size:12px; color:var(--muted); }
+  .side .row { padding:6px 8px; border-radius:5px; margin-bottom:2px; }
+  .side .row.on { background:#e8edfb; color:#2563eb; font-weight:600; }
+  .main { flex:1; padding:32px 40px; }
+  .doc { max-width:640px; }
+  .doc h1 { font-size:26px; margin-bottom:14px; }
+  .doc p { font-size:15px; line-height:1.7; margin-bottom:16px; }
+  /* figure card follows the theme */
+  .card { border-radius:8px; padding:12px; max-width:420px; }
+  .card .inner { border-radius:7px; padding:18px; display:flex; justify-content:center; }
+  .figcap { font-size:12.5px; margin-top:8px; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+  svg text { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option A — Full theme-color mapping</strong>
+    <span class="tradeoff">Tradeoff: highest fidelity (user accent colors flow into the diagram); most engine/cache work</span>
+  </div>
+
+  <div class="wrap">
+    <!-- LIGHT THEME -->
+    <div class="frame">
+      <div class="cap">Light theme — diagram uses theme accent / ink / border</div>
+      <div class="app" style="--cardbg:#ffffff; --cardborder:#e5e7eb; --ink:#1f2937; --dim:#6b7280; --accent:#2563eb; --nodefill:#eff4ff; --docbg:#ffffff;">
+        <div class="side" style="background:#fafafa;border-color:#e5e7eb;color:#6b7280;">
+          <div class="row on">README.md</div><div class="row">notes.md</div><div class="row">diagrams.md</div>
+        </div>
+        <div class="main" style="background:#ffffff;color:#1f2937;">
+          <div class="doc">
+            <h1>Rendering &amp; Export</h1>
+            <p>Diagrams render offline and now <strong>follow the active theme</strong>. Node strokes and the accent terminator pick up the theme's accent color.</p>
+            <div class="card" style="background:var(--cardbg);border:1px solid var(--cardborder);">
+              <div class="inner" style="background:var(--cardbg);">
+                <svg width="240" height="220" viewBox="0 0 260 240">
+                  <defs><marker id="ahA" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" style="fill:var(--dim)"/></marker></defs>
+                  <rect x="65" y="10" width="130" height="40" rx="20" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:2"/>
+                  <text x="130" y="35" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--ink)">Start</text>
+                  <rect x="65" y="100" width="130" height="40" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:1.5"/>
+                  <text x="130" y="125" text-anchor="middle" font-size="14" style="fill:var(--ink)">Parse</text>
+                  <rect x="65" y="190" width="130" height="40" rx="20" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:2"/>
+                  <text x="130" y="215" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--ink)">Done</text>
+                  <line x1="130" y1="50" x2="130" y2="96" style="stroke:var(--dim);stroke-width:1.5" marker-end="url(#ahA)"/>
+                  <line x1="130" y1="140" x2="130" y2="186" style="stroke:var(--dim);stroke-width:1.5" marker-end="url(#ahA)"/>
+                </svg>
+              </div>
+            </div>
+            <div class="figcap" style="color:#6b7280;">Figure 1 — Mermaid flowchart, light theme</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DARK THEME -->
+    <div class="frame">
+      <div class="cap">Dark theme — same diagram, theme-derived dark palette</div>
+      <div class="app" style="--cardbg:#1a1c22; --cardborder:#2e3340; --ink:#e5e7eb; --dim:#9ca3af; --accent:#60a5fa; --nodefill:#232a36; --docbg:#1a1c22;">
+        <div class="side" style="background:#22262e;border-color:#2e3340;color:#9ca3af;">
+          <div class="row on" style="background:#1e3a5f;color:#60a5fa;">README.md</div><div class="row">notes.md</div><div class="row">diagrams.md</div>
+        </div>
+        <div class="main" style="background:#1a1c22;color:#e5e7eb;">
+          <div class="doc">
+            <h1>Rendering &amp; Export</h1>
+            <p>Diagrams render offline and now <strong>follow the active theme</strong>. Node strokes and the accent terminator pick up the theme's accent color.</p>
+            <div class="card" style="background:var(--cardbg);border:1px solid var(--cardborder);">
+              <div class="inner" style="background:var(--cardbg);">
+                <svg width="240" height="220" viewBox="0 0 260 240">
+                  <defs><marker id="ahB" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" style="fill:var(--dim)"/></marker></defs>
+                  <rect x="65" y="10" width="130" height="40" rx="20" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:2"/>
+                  <text x="130" y="35" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--ink)">Start</text>
+                  <rect x="65" y="100" width="130" height="40" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:1.5"/>
+                  <text x="130" y="125" text-anchor="middle" font-size="14" style="fill:var(--ink)">Parse</text>
+                  <rect x="65" y="190" width="130" height="40" rx="20" style="fill:var(--nodefill);stroke:var(--accent);stroke-width:2"/>
+                  <text x="130" y="215" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--ink)">Done</text>
+                  <line x1="130" y1="50" x2="130" y2="96" style="stroke:var(--dim);stroke-width:1.5" marker-end="url(#ahB)"/>
+                  <line x1="130" y1="140" x2="130" y2="186" style="stroke:var(--dim);stroke-width:1.5" marker-end="url(#ahB)"/>
+                </svg>
+              </div>
+            </div>
+            <div class="figcap" style="color:#9ca3af;">Figure 1 — Mermaid flowchart, dark theme</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <strong>What this option emphasizes</strong>
+    <ul>
+      <li><b>Exact theme fidelity</b> — node stroke/fill, edges and ink are computed from the active theme's <code>accent</code>/<code>ink</code>/<code>border</code>; a custom user theme's colors visibly drive the diagram.</li>
+      <li>Requires compiling a per-theme diagram style (merman custom <code>ThemeDocument</code> + PlantUML <code>skinparam</code> injection) and folding the theme id into the render cache key.</li>
+      <li>Best match for the theme-plugin system; most implementation surface of the three options.</li>
+    </ul>
+  </div>
+</body>
+</html>

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<!-- Option B — Built-in light/dark appearance presets. Target: desktop 1280×800.
+     Light variant → a curated LIGHT diagram preset (paper/studio-like); dark
+     variant → a curated DARK preset (tokyo/blueprint-like). Diagrams get a
+     polished, consistent look per variant; they do NOT mirror the user's exact
+     theme colors. Cards follow the theme. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup — Option B: Built-in appearance presets</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .wrap { width:1280px; max-width:100%; margin:16px auto; }
+  .frame { background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-bottom:20px; }
+  .frame .cap { font-size:12px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); padding:8px 16px; border-bottom:1px solid var(--line); background:#fafafa; }
+  .app { display:flex; min-height:420px; }
+  .side { width:200px; border-right:1px solid var(--line); padding:14px; background:#fafafa; font-size:12px; color:var(--muted); }
+  .side .row { padding:6px 8px; border-radius:5px; margin-bottom:2px; }
+  .side .row.on { background:#e8edfb; color:#2563eb; font-weight:600; }
+  .main { flex:1; padding:32px 40px; }
+  .doc { max-width:640px; }
+  .doc h1 { font-size:26px; margin-bottom:14px; }
+  .doc p { font-size:15px; line-height:1.7; margin-bottom:16px; }
+  .card { border-radius:8px; padding:12px; max-width:420px; }
+  .card .inner { border-radius:7px; padding:18px; display:flex; justify-content:center; }
+  .figcap { font-size:12.5px; margin-top:8px; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:2px 8px; border-radius:10px; margin-left:8px; vertical-align:middle; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+  svg text { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option B — Built-in appearance presets</strong>
+    <span class="tradeoff">Tradeoff: polished, consistent per-variant look with little work; diagrams don't mirror the user's exact colors</span>
+  </div>
+
+  <div class="wrap">
+    <!-- LIGHT THEME → "paper" preset -->
+    <div class="frame">
+      <div class="cap">Light theme → light preset <span class="badge" style="background:#f3ede2;color:#7a6a4f;">preset: paper</span></div>
+      <div class="app">
+        <div class="side">
+          <div class="row on">README.md</div><div class="row">notes.md</div><div class="row">diagrams.md</div>
+        </div>
+        <div class="main" style="background:#ffffff;color:#1f2937;">
+          <div class="doc">
+            <h1>Rendering &amp; Export</h1>
+            <p>Light documents get a curated <strong>light diagram preset</strong> — warm paper nodes with dark-ink labels, independent of the app's accent.</p>
+            <div class="card" style="background:#ffffff;border:1px solid #e5e7eb;">
+              <div class="inner" style="background:#ffffff;">
+                <svg width="240" height="220" viewBox="0 0 260 240">
+                  <defs><marker id="ahA" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#5b544a"/></marker></defs>
+                  <rect x="65" y="10" width="130" height="40" rx="20" fill="#f6efdd" stroke="#8a7a5c" stroke-width="2"/>
+                  <text x="130" y="35" text-anchor="middle" font-size="14" font-weight="600" fill="#3d372e">Start</text>
+                  <rect x="65" y="100" width="130" height="40" fill="#f6efdd" stroke="#8a7a5c" stroke-width="1.5"/>
+                  <text x="130" y="125" text-anchor="middle" font-size="14" fill="#3d372e">Parse</text>
+                  <rect x="65" y="190" width="130" height="40" rx="20" fill="#f6efdd" stroke="#8a7a5c" stroke-width="2"/>
+                  <text x="130" y="215" text-anchor="middle" font-size="14" font-weight="600" fill="#3d372e">Done</text>
+                  <line x1="130" y1="50" x2="130" y2="96" stroke="#5b544a" stroke-width="1.5" marker-end="url(#ahA)"/>
+                  <line x1="130" y1="140" x2="130" y2="186" stroke="#5b544a" stroke-width="1.5" marker-end="url(#ahA)"/>
+                </svg>
+              </div>
+            </div>
+            <div class="figcap" style="color:#6b7280;">Figure 1 — Mermaid flowchart, light preset</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DARK THEME → "tokyo" preset -->
+    <div class="frame">
+      <div class="cap">Dark theme → dark preset <span class="badge" style="background:#2a2d3a;color:#a9b1d6;">preset: tokyo</span></div>
+      <div class="app">
+        <div class="side" style="background:#22262e;border-color:#2e3340;color:#9ca3af;">
+          <div class="row on" style="background:#1e3a5f;color:#60a5fa;">README.md</div><div class="row">notes.md</div><div class="row">diagrams.md</div>
+        </div>
+        <div class="main" style="background:#1a1c22;color:#e5e7eb;">
+          <div class="doc">
+            <h1>Rendering &amp; Export</h1>
+            <p>Dark documents get a curated <strong>dark diagram preset</strong> — indigo nodes on a deep surface, light labels.</p>
+            <div class="card" style="background:#1a1c22;border:1px solid #2e3340;">
+              <div class="inner" style="background:#1a1c22;">
+                <svg width="240" height="220" viewBox="0 0 260 240">
+                  <defs><marker id="ahB" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#7aa2f7"/></marker></defs>
+                  <rect x="65" y="10" width="130" height="40" rx="20" fill="#2f3446" stroke="#7aa2f7" stroke-width="2"/>
+                  <text x="130" y="35" text-anchor="middle" font-size="14" font-weight="600" fill="#c0caf5">Start</text>
+                  <rect x="65" y="100" width="130" height="40" fill="#2f3446" stroke="#7aa2f7" stroke-width="1.5"/>
+                  <text x="130" y="125" text-anchor="middle" font-size="14" fill="#c0caf5">Parse</text>
+                  <rect x="65" y="190" width="130" height="40" rx="20" fill="#2f3446" stroke="#7aa2f7" stroke-width="2"/>
+                  <text x="130" y="215" text-anchor="middle" font-size="14" font-weight="600" fill="#c0caf5">Done</text>
+                  <line x1="130" y1="50" x2="130" y2="96" stroke="#7aa2f7" stroke-width="1.5" marker-end="url(#ahB)"/>
+                  <line x1="130" y1="140" x2="130" y2="186" stroke="#7aa2f7" stroke-width="1.5" marker-end="url(#ahB)"/>
+                </svg>
+              </div>
+            </div>
+            <div class="figcap" style="color:#9ca3af;">Figure 1 — Mermaid flowchart, dark preset</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <strong>What this option emphasizes</strong>
+    <ul>
+      <li><b>Low effort, high polish</b> — map the theme variant to a merman built-in preset (<code>with_theme_preset</code>) and a PlantUML <code>!theme</code>; the engine supplies a coherent palette.</li>
+      <li>Diagrams look intentional and on-brand per variant, but a user's <em>custom accent colors are not reflected</em> — a red-accent theme still gets the preset's colors.</li>
+      <li>Cache key gains the preset/appearance id (two variants), not every user theme.</li>
+    </ul>
+  </div>
+</body>
+</html>

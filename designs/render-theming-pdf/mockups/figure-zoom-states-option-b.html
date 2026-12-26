@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<!-- Round 3 Option B — Elevated tinted figure card (pal.table_head_bg / pre_bg) + contrast zoom canvas.
+     Target: desktop 1280×800. -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup — Card & Zoom Option B: Elevated tinted card</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .wrap { width:1280px; max-width:100%; margin:16px auto; display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .frame { background:#1a1c22; color:#e5e7eb; border:1px solid #2e3340; border-radius:8px; overflow:hidden; }
+  .cap { font-size:11.5px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:#9ca3af; padding:8px 14px; border-bottom:1px solid #2e3340; background:#22262e; }
+  .pane { padding:24px 28px; min-height:380px; position:relative; }
+  .pane h2 { font-size:19px; margin-bottom:10px; }
+  .pane p { font-size:13.5px; line-height:1.7; color:#d1d5db; margin-bottom:14px; }
+  /* Elevated tinted card: table_head_bg / subtle contrast lift */
+  .card { background:#22262e; border:1px solid #353b4a; border-radius:8px; padding:18px; display:flex; justify-content:center; margin-bottom:12px; box-shadow:0 2px 8px rgba(0,0,0,.22); }
+  .math { display:inline-block; color:#e5e7eb; font-family:"Times New Roman",serif; font-style:italic; font-size:15px; padding:0 3px; }
+  .mathblk { text-align:center; padding:12px; background:#22262e; border:1px solid #353b4a; border-radius:8px; font-family:"Times New Roman",serif; font-size:18px; color:#e5e7eb; }
+  .zbg { position:absolute; inset:0; background:rgba(17,24,39,.55); padding:24px; display:flex; flex-direction:column; }
+  .zmod { flex:1; background:#22262e; border:1px solid #353b4a; border-radius:8px; overflow:hidden; display:flex; flex-direction:column; }
+  .zbar { background:#262a33; border-bottom:1px solid #353b4a; padding:8px 12px; display:flex; justify-content:space-between; align-items:center; font-size:12.5px; }
+  .zbar .ctl { display:flex; gap:6px; align-items:center; }
+  .zbtn { border:1px solid #374151; background:#1a1c22; color:#e5e7eb; padding:2px 8px; border-radius:4px; font-size:12px; }
+  .zbody { flex:1; background:#22262e; display:flex; align-items:center; justify-content:center; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option B — Elevated tinted card (<code>pal.table_head_bg</code>) + matching zoom canvas</strong>
+    <span class="tradeoff">Tradeoff: clear visual separation between diagrams and prose; slightly heavier box weight on figure-dense docs</span>
+  </div>
+
+  <div class="wrap">
+    <div class="frame">
+      <div class="cap">Render View — Figure Card &amp; Math (Dark Theme)</div>
+      <div class="pane">
+        <h2>Pipeline</h2>
+        <p>Inline math <span class="math">E = mc²</span> blends cleanly using theme <code>ink</code> on transparent background.</p>
+        <div class="card">
+          <svg width="260" height="90" viewBox="0 0 260 90">
+            <rect x="6" y="25" width="70" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+            <text x="41" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">Input</text>
+            <line x1="76" y1="45" x2="96" y2="45" stroke="#9ca3af" stroke-width="1.5"/>
+            <rect x="96" y="25" width="70" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+            <text x="131" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">Theme</text>
+            <line x1="166" y1="45" x2="186" y2="45" stroke="#9ca3af" stroke-width="1.5"/>
+            <rect x="186" y="25" width="68" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+            <text x="220" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">PNG</text>
+          </svg>
+        </div>
+        <div class="mathblk">∑<sub>i=1</sub><sup>n</sup> x<sub>i</sub> = n · x̄</div>
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="cap">Diagram Zoom Viewer (Dark Theme)</div>
+      <div class="pane">
+        <h2>Pipeline</h2>
+        <p>Background doc dimmed behind modal.</p>
+        <div class="zbg">
+          <div class="zmod">
+            <div class="zbar">
+              <span>Mermaid diagram</span>
+              <div class="ctl">
+                <span class="zbtn">−</span><span>100%</span><span class="zbtn">+</span><span class="zbtn">✕ Close</span>
+              </div>
+            </div>
+            <div class="zbody">
+              <svg width="360" height="124" viewBox="0 0 260 90">
+                <rect x="6" y="25" width="70" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+                <text x="41" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">Input</text>
+                <line x1="76" y1="45" x2="96" y2="45" stroke="#9ca3af" stroke-width="1.5"/>
+                <rect x="96" y="25" width="70" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+                <text x="131" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">Theme</text>
+                <line x1="166" y1="45" x2="186" y2="45" stroke="#9ca3af" stroke-width="1.5"/>
+                <rect x="186" y="25" width="68" height="40" rx="8" fill="#2b3342" stroke="#60a5fa" stroke-width="1.5"/>
+                <text x="220" y="50" text-anchor="middle" font-size="12" fill="#e5e7eb">PNG</text>
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="notes">
+    <strong>What this option emphasizes</strong>
+    <ul>
+      <li>Gives diagrams and display math a distinct tinted surface (<code>ctx.pal.table_head_bg</code>) analogous to fenced code blocks' warm paper (<code>ctx.pal.pre_bg</code>).</li>
+      <li>Zoom viewer keeps the existing <code>ZOOM_BACKDROP</code> dimming and uses the same elevated card tint for its canvas.</li>
+      <li>High scannability in long technical docs where figures anchor sections.</li>
+    </ul>
+  </div>
+</body>
+</html>
