@@ -183,18 +183,24 @@ pub(crate) fn math_block(text: &str, ctx: &Ctx) -> AnyElement {
     }
 }
 
-/// A rendered figure on a light card: the engines emit dark-ink PNGs
-/// (transparent background), so the card keeps them readable on both
-/// themes without making the render cache theme-dependent. The 1px
-/// border uses the same background-padding trick as [`code_chrome`].
+/// A rendered figure on a themed card (issue #132, design §5.2): the
+/// engines emit theme-following transparent PNGs (issue #131 — the
+/// variant is part of the render cache key), so the card background
+/// follows the active palette's `bg` via `Palette::for_variant`. The
+/// light card is byte-identical to the old hardcoded white; the dark
+/// card is seamless with the page — no white flash on load or theme
+/// switch. The 1px border uses the same background-padding trick as
+/// [`code_chrome`]. The geometry, the `ReadingWidth` cap (#97), and
+/// the `debug_selector` / `img.max_w_full()` mechanics (#95) are
+/// unchanged.
 pub(crate) fn figure_card(bytes: &Arc<[u8]>, ctx: &Ctx, mb: f32) -> AnyElement {
-    // Issue #97: the white card's cap follows the active reading width
-    // preset — under `Wide` it stops at the 960px column, under `Full`
-    // the cap comes off (`max_w_full`) so the card grows to the
-    // column. The `debug_selector` and the `img` cap below are the
-    // issue #95 mechanics and stay unchanged.
+    // Issue #97: the figure card's cap follows the active reading
+    // width preset — under `Wide` it stops at the 960px column, under
+    // `Full` the cap comes off (`max_w_full`) so the card grows to
+    // the column. The `debug_selector` and the `img` cap below are
+    // the issue #95 mechanics and stay unchanged.
     let mut card = div()
-        .bg(rgb(0xFFFFFF))
+        .bg(rgb(ctx.pal.bg))
         .rounded(px(7.0))
         .p(px(12.0))
         // Issue #95: headless layout tests read the card's
