@@ -4314,3 +4314,78 @@ fn folder_rename_repoints_expansion_selection_and_open_document(
 
     fs::remove_dir_all(&dir).ok();
 }
+
+/// Review G1 (PR #127): renaming an ancestor folder re-points a
+/// `selected_folder` that targets a *descendant* — the nested folder
+/// an open file inside it selected — so the header [+ New File]
+/// button never targets the stale pre-rename path. The document and
+/// the selection both follow the rename into the nested folder.
+#[gpui::test]
+fn selected_folder_repoints_when_an_ancestor_is_renamed(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws123-ancestor");
+    // Chained joins keep the separator form consistent on Windows.
+    let deep = dir.join("sub").join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    let x_md = deep.join("x.md");
+    fs::write(&x_md, "# x\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+
+    // Opening a file inside the nested folder selects its parent
+    // (`sub/deep`) as the header [+ New File] target (issue #7).
+    open_file(&app, cx, &x_md);
+    draw_frame(&app, cx);
+    let (selection, doc_path) = cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (
+            shell.selected_folder.clone(),
+            shell.document.as_ref().map(|d| d.path.clone()),
+        )
+    });
+    assert_eq!(
+        selection,
+        Some(deep.clone()),
+        "the nested folder is the selected target"
+    );
+    assert_eq!(doc_path, Some(x_md.clone()));
+
+    // Rename the ancestor `sub`.
+    let sub_row = leak_selector(format!("folder-row-{}", dir.join("sub").display()));
+    right_click_probe(cx, sub_row);
+    draw_frame(&app, cx);
+    click_center(cx, "context-menu-rename");
+    draw_frame(&app, cx);
+    set_pending_input(&app, cx, "sub2");
+    cx.simulate_keystrokes("enter");
+    draw_frame(&app, cx);
+
+    let renamed_deep = dir.join("sub2").join("deep");
+    let (selection, doc_path) = cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (
+            shell.selected_folder.clone(),
+            shell.document.as_ref().map(|d| d.path.clone()),
+        )
+    });
+    assert_eq!(
+        selection,
+        Some(renamed_deep.clone()),
+        "the descendant selection follows the ancestor rename"
+    );
+    assert_eq!(
+        doc_path,
+        Some(renamed_deep.join("x.md")),
+        "the open document follows the ancestor rename"
+    );
+    assert!(
+        fs::read_to_string(renamed_deep.join("x.md")).is_ok(),
+        "the content moved on disk"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}

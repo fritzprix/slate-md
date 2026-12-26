@@ -391,8 +391,22 @@ impl SlateApp {
             self.expanded.remove(&entry);
             self.expanded.insert(replacement);
         }
-        if self.selected_folder.as_deref() == Some(old) {
-            self.selected_folder = Some(new.to_path_buf());
+        // Review G1 (PR #127): `selected_folder` re-points like
+        // `document.path` and the `expanded` entries — an exact hit
+        // takes the new path, and a *descendant* (a nested folder
+        // selected while an ancestor is renamed, or the parent folder
+        // of an open file inside it) is re-rooted via `strip_prefix`,
+        // so the header [+ New File] button never targets a stale
+        // pre-rename path.
+        let remapped_selection = self.selected_folder.as_ref().and_then(|sel| {
+            if sel == old {
+                Some(new.to_path_buf())
+            } else {
+                sel.strip_prefix(old).ok().map(|rest| new.join(rest))
+            }
+        });
+        if let Some(path) = remapped_selection {
+            self.selected_folder = Some(path);
         }
         if let Some(root) = self.workspace_root.clone() {
             self.tree = Some(workspace::scan_tree(&root));
