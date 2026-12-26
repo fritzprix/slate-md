@@ -127,6 +127,13 @@ impl SlateApp {
         // (issue #124), or rename) targets the old workspace's paths —
         // it cannot survive the switch.
         self.pending_inline_input = None;
+        // Issue #126: the search mode's scope and filter target the
+        // old workspace's paths too — the filter row, the pruned tree,
+        // and the matches section all disappear with the state, and a
+        // late scan wake is cancelled by the generation bump.
+        self.explorer_search = None;
+        self.search_scan_generation += 1;
+        self.search_scan_task = None;
         cx.notify();
     }
 
@@ -347,9 +354,16 @@ impl SlateApp {
 
     /// Scrollable tree container.
     pub(crate) fn tree_scroll(&self, tint: u32, dirty: bool) -> AnyElement {
-        let rows: Vec<AnyElement> = match &self.tree {
-            Some(tree) => self.tree_rows(tree, 0, tint, dirty),
-            None => Vec::new(),
+        // Issue #126: search mode replaces the live tree with the
+        // filter input on top, the pruned subtree in its place, and the
+        // "matches in files" section below (design §5.4, decision #5).
+        let rows: Vec<AnyElement> = if self.explorer_search.is_some() {
+            self.search_rows(tint, dirty)
+        } else {
+            match &self.tree {
+                Some(tree) => self.tree_rows(tree, 0, tint, dirty),
+                None => Vec::new(),
+            }
         };
         // Gatekeeper G3 (PR #121): the empty space around the tree rows
         // is a rejected drop target — an active drag moving over it

@@ -769,16 +769,6 @@ impl SlateApp {
         });
     }
 
-    /// Issue #126 (dispatch hook): the Search entry's target folder.
-    /// A no-op stub until #126 lands.
-    pub(crate) fn open_search_in(
-        &mut self,
-        _dir: PathBuf,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-    }
-
     pub(crate) fn finish_new_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
