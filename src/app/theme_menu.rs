@@ -67,6 +67,10 @@ impl SlateApp {
     /// the committed theme id — the slot as it stands — so hover
     /// previews know what to restore.
     pub(crate) fn open_theme_menu(&mut self, cx: &mut Context<Self>) {
+        // Issue #134: the PDF export popover closes when another menu
+        // opens — the menus are mutually exclusive (the File dropdown
+        // and context menu keep the same contract).
+        self.close_pdf_menu(cx);
         let committed_id = crate::theme::active_theme_id(editor_theme::active_variant(cx));
         self.theme_menu = Some(match theme_manage::themes_dir() {
             Some(dir) => {

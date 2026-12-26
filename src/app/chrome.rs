@@ -336,6 +336,10 @@ impl SlateApp {
                     // the segment stays the only variant control.
                     // Issue #100: the ⚙ Settings button closes the
                     // row — [Themes] [Light | Dark] [⚙].
+                    // Issue #134: the PDF export entry point joins the
+                    // row — [PDF ▾] [Themes] [Light | Dark] [⚙]
+                    // (design §5.4, decision #2 option C).
+                    .child(self.pdf_button())
                     .child(self.theme_button())
                     .child(self.variant_segment(variant))
                     .child(self.settings_button()),
@@ -376,6 +380,53 @@ impl SlateApp {
                 })
             })
             .into_any_element()
+    }
+
+    /// Issue #134: the `PDF ▾` button — toggles the PDF export
+    /// popover ([`SlateApp::toggle_pdf_menu`], `pdf_menu.rs`). Styled
+    /// exactly like [`SlateApp::theme_button`] so the right slot reads
+    /// as one control cluster. Without an open document it renders
+    /// muted — no cursor, no hover, no click handler (design §5.4's
+    /// disabled state; the File ▸ Export PDF… row and ⇧⌘E share it).
+    ///
+    /// While the popover is open the button carries no click handler
+    /// on purpose: the overlay's full-window catcher is the frontmost
+    /// hit target at the button's position (the theme picker's
+    /// documented issue-#91/#92 quirk, `themes_button_still_opens_picker`),
+    /// so a click runs the catcher's close — and a re-attached toggle
+    /// would close-then-re-open, leaving the popover stuck. Handler-
+    /// less, the second `PDF ▾` click dismisses (design §5.4).
+    pub(crate) fn pdf_button(&self) -> AnyElement {
+        let c = self.theme_colors;
+        let entity = self.entity.clone();
+        let has_doc = self.document.is_some();
+        let menu_open = self.pdf_menu_open;
+        let mut button = div()
+            .id("pdf-button")
+            .debug_selector(|| "pdf-button".to_string())
+            .flex()
+            .items_center()
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.surface))
+            .text_xs()
+            .child("PDF ▾");
+        if has_doc {
+            button = button.cursor_pointer().text_color(rgb(c.ink));
+            if !menu_open {
+                button = button
+                    .hover(|style| style.bg(rgb(c.hover_wash)))
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| this.toggle_pdf_menu(cx));
+                    });
+            }
+        } else {
+            button = button.text_color(rgb(c.muted));
+        }
+        button.into_any_element()
     }
 
     /// Issue #99: the ☰ explorer toggle — hides and shows the explorer

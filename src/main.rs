@@ -31,6 +31,7 @@ mod fs_ops;
 mod link_routing;
 mod markdown;
 mod markdown_render;
+mod pdf_options;
 mod plantuml;
 mod recent;
 mod render_cache;
@@ -66,7 +67,8 @@ actions!(
         ModeRendered,
         QuitApp,
         CancelMenu,
-        ToggleExplorer
+        ToggleExplorer,
+        ExportPdf
     ]
 );
 
@@ -167,6 +169,13 @@ fn main() {
             KeyBinding::new("cmd-b", ToggleExplorer, None),
             #[cfg(not(target_os = "macos"))]
             KeyBinding::new("ctrl-b", ToggleExplorer, None),
+            // Issue #134: ⇧⌘E / Ctrl+Shift+E toggles the PDF export
+            // popover (design §5.4, decision #2 option C — the
+            // mode-bar `PDF ▾` button and the File ▸ Export PDF… row
+            // open the same popover; the popover caption documents
+            // the shortcut).
+            KeyBinding::new("shift-cmd-e", ExportPdf, None),
+            KeyBinding::new("shift-ctrl-e", ExportPdf, None),
             // Quit (⌘Q). A dirty document confirms first (decision #12).
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),

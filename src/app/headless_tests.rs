@@ -35,6 +35,7 @@ use crate::cli;
 use crate::close_flow::{DialogChoice, PendingClose};
 use crate::editor_theme;
 use crate::markdown_render::ReadingWidth;
+use crate::pdf_options::{PaperSize, PdfMargins, PdfOptions, PdfTheme};
 use crate::plantuml::DiagramView;
 use crate::recent;
 use crate::surfaces::{RenderView, SurfaceKind};
@@ -44,8 +45,8 @@ use crate::theme_state::{THEME_STATE_FILE, ThemeState};
 use crate::ui_state::{UI_STATE_FILE, UiState};
 use crate::view_mode::ViewMode;
 use crate::{
-    CancelMenu, CloseFile, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp,
-    SaveFile, ToggleExplorer,
+    CancelMenu, CloseFile, ExportPdf, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder,
+    QuitApp, SaveFile, ToggleExplorer,
 };
 
 use super::{
@@ -144,6 +145,10 @@ fn seed_in(cx: &TestAppContext) {
             KeyBinding::new("cmd-3", ModeRendered, None),
             KeyBinding::new("cmd-q", QuitApp, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
+            // Issue #134: mirror main.rs — ⇧⌘E / Ctrl+Shift+E toggles
+            // the PDF export popover.
+            KeyBinding::new("shift-cmd-e", ExportPdf, None),
+            KeyBinding::new("shift-ctrl-e", ExportPdf, None),
             KeyBinding::new("escape", CancelMenu, None),
         ]);
     });
@@ -5523,4 +5528,311 @@ fn search_query_without_matches_reports_no_matches(cx: &mut TestAppContext) {
     );
 
     fs::remove_dir_all(&dir).ok();
+}
+// ----- Issue #134: the PDF export popover (design §5.4) -------------------
+
+/// The PDF popover's (open, in-flight export, options) snapshot —
+/// mirrors `file_menu_state`.
+fn pdf_menu_state(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> (bool, bool, PdfOptions) {
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        (shell.pdf_menu_open, shell.pdf_exporting, shell.pdf_options)
+    })
+}
+
+/// Issue #134: the `PDF ▾` button opens the popover — header, all
+/// three chip groups, the save button, and the caption render
+/// (probe-backed) — and every documented dismissal path works: the
+/// button again (the issue-#92 toggle contract), Escape
+/// (`CancelMenu`), and the outside-click catcher (the File
+/// dropdown's pattern).
+#[gpui::test]
+fn pdf_menu_opens_toggles_and_dismisses(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("pdf134.md", "# PDF export\n");
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).0, "the button opens the popover");
+    for selector in [
+        "pdf-menu-panel",
+        "pdf-menu-header",
+        "pdf-menu-title",
+        "pdf-menu-file",
+        "pdf-menu-theme-group",
+        "pdf-menu-paper-group",
+        "pdf-menu-margins-group",
+        "pdf-chip-theme-light",
+        "pdf-chip-theme-active",
+        "pdf-chip-paper-a4",
+        "pdf-chip-paper-letter",
+        "pdf-chip-margins-narrow",
+        "pdf-chip-margins-normal",
+        "pdf-chip-margins-wide",
+        "pdf-save-button",
+        "pdf-menu-caption",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} renders");
+    }
+
+    // The button again closes it. While the popover is open the
+    // catcher covers the button, so the click reaches the catcher —
+    // the toggle branch keeps the state machine correct either way.
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "the button toggles it closed");
+    assert!(
+        cx.debug_bounds("pdf-menu-panel").is_none(),
+        "the panel is gone"
+    );
+
+    // Escape dismisses (the CancelMenu binding) — reopen first.
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).0, "reopened");
+    cx.dispatch_action(CancelMenu);
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "Escape closes the popover");
+
+    // Reopen, then click the far corner — outside the panel — and
+    // the full-window catcher dismisses.
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).0, "reopened again");
+    let size = cx.update(|window, _| window.bounds().size);
+    cx.simulate_click(
+        Point::new(px(px_f32(size.width) - 24.), px(px_f32(size.height) - 24.)),
+        Modifiers::none(),
+    );
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "outside click closes");
+
+    cleanup_temp_md(&file);
+}
+
+/// Issue #134: clicking an option chip updates the options in memory
+/// and persists them to `<config>/ui-state.toml` (the best-effort
+/// `set_reading_width` contract), and the popover stays open for the
+/// next chip — the occluded panel's hitbox (the theme picker's G1
+/// fix). Clicking the selected chip again is a no-op.
+#[gpui::test]
+fn pdf_menu_chips_update_and_persist(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("pdf134-chips.md", "# PDF export\n");
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (_, _, defaults) = pdf_menu_state(&app, cx);
+    assert_eq!(defaults, PdfOptions::default(), "the design defaults load");
+
+    click_probe(cx, "pdf-chip-theme-active");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (open, _, options) = pdf_menu_state(&app, cx);
+    assert!(open, "a chip click keeps the popover open");
+    assert_eq!(options.theme, PdfTheme::ActiveTheme);
+
+    click_probe(cx, "pdf-chip-paper-letter");
+    cx.run_until_parked();
+    click_probe(cx, "pdf-chip-margins-wide");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (_, _, options) = pdf_menu_state(&app, cx);
+    assert_eq!(options.paper, PaperSize::Letter);
+    assert_eq!(options.margins, PdfMargins::Wide);
+    assert_eq!(
+        options.theme,
+        PdfTheme::ActiveTheme,
+        "later chips keep earlier ones"
+    );
+
+    // The change persisted to the isolated config dir's ui-state.toml.
+    let dir = recent::config_dir().expect("config dir override");
+    let saved = UiState::load(&dir).expect("the chip change persisted");
+    assert_eq!(saved.pdf, options);
+
+    // A click on the already-selected chip changes nothing.
+    click_probe(cx, "pdf-chip-paper-letter");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (_, _, options) = pdf_menu_state(&app, cx);
+    assert_eq!(options, saved.pdf);
+
+    cleanup_temp_md(&file);
+}
+
+/// Issue #134 (design §5.4): the popover and the File dropdown /
+/// theme picker are mutually exclusive — opening one closes the
+/// other, in both directions (the explicit-close contract the File
+/// dropdown documents, not just the click catchers). The
+/// File ▸ Export PDF… row routes to the same popover.
+#[gpui::test]
+fn pdf_menu_is_mutually_exclusive_with_other_menus(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("pdf134-exclusive.md", "# PDF export\n");
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+
+    // File dropdown → popover: the dropdown closes.
+    click_probe(cx, "file-menu-trigger");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(file_menu_state(&app, cx).0, "the dropdown opened");
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, cx| shell.open_pdf_menu(cx));
+    });
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).0, "the popover opened");
+    assert!(
+        !file_menu_state(&app, cx).0,
+        "opening it closed the dropdown"
+    );
+
+    // Popover → File dropdown: the popover closes.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, cx| shell.open_file_menu(cx));
+    });
+    draw_frame(&app, cx);
+    assert!(file_menu_state(&app, cx).0, "the dropdown reopened");
+    assert!(
+        !pdf_menu_state(&app, cx).0,
+        "reopening it closed the popover"
+    );
+
+    // Theme picker: opening it closes the popover, both directions.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, cx| shell.open_pdf_menu(cx));
+    });
+    assert!(pdf_menu_state(&app, cx).0, "the popover reopened");
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, cx| shell.open_theme_menu(cx));
+    });
+    draw_frame(&app, cx);
+    assert!(
+        cx.update(|_, app_cx| app.read(app_cx).theme_menu.is_some()),
+        "the theme picker opened"
+    );
+    assert!(
+        !pdf_menu_state(&app, cx).0,
+        "opening the picker closed the popover"
+    );
+
+    // The File ▸ Export PDF… row opens the popover and closes the
+    // dropdown (decision #2 option C — the row is the shortcut's twin).
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, cx| shell.close_theme_menu(cx));
+    });
+    click_probe(cx, "file-menu-trigger");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(file_menu_state(&app, cx).0, "the dropdown opened");
+    click_probe(cx, "file-menu-export-pdf");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).0, "the row opens the popover");
+    assert!(!file_menu_state(&app, cx).0, "and closes the dropdown");
+
+    cleanup_temp_md(&file);
+}
+
+/// Issue #134: without a document every entry point is disabled —
+/// the `PDF ▾` button renders (probe-backed) with no click handler,
+/// the File ▸ Export PDF… row renders disabled like Save/Close, and
+/// ⇧⌘E is a no-op.
+#[gpui::test]
+fn pdf_entry_points_disabled_without_document(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    // The button still renders — muted, no handler.
+    assert!(
+        cx.debug_bounds("pdf-button").is_some(),
+        "the button renders"
+    );
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "clicking it does nothing");
+
+    // The File dropdown's row renders disabled — the click passes
+    // through to the catcher, which dismisses the dropdown.
+    click_probe(cx, "file-menu-trigger");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("file-menu-export-pdf").is_some(),
+        "the disabled row still renders"
+    );
+    click_probe(cx, "file-menu-export-pdf");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "the disabled row does nothing");
+
+    // The shortcut is a no-op.
+    cx.dispatch_action(ExportPdf);
+    draw_frame(&app, cx);
+    assert!(
+        !pdf_menu_state(&app, cx).0,
+        "⇧⌘E is a no-op without a document"
+    );
+}
+
+/// Issue #134: the `Save PDF…` seam — a click flips the in-flight
+/// state and the popover stays open so `Exporting…` is visible; a
+/// second click is a no-op (the guard); the ⇧⌘E action still toggles
+/// the popover shut while exporting, and reopening shows the
+/// in-flight state. #135's worker owns the reset and the toast.
+#[gpui::test]
+fn export_pdf_flips_the_exporting_state(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("pdf134-export.md", "# PDF export\n");
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    click_probe(cx, "pdf-save-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (open, exporting, _) = pdf_menu_state(&app, cx);
+    assert!(exporting, "the click flipped the in-flight state");
+    assert!(open, "the popover stays open so `Exporting…` is visible");
+
+    // A second click is a no-op — the guard.
+    click_probe(cx, "pdf-save-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(pdf_menu_state(&app, cx).1, "still in flight");
+
+    // The shortcut still dismisses the popover while exporting.
+    cx.dispatch_action(ExportPdf);
+    draw_frame(&app, cx);
+    assert!(!pdf_menu_state(&app, cx).0, "⇧⌘E toggles it shut");
+
+    // Reopening shows the in-flight state.
+    click_probe(cx, "pdf-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let (open, exporting, _) = pdf_menu_state(&app, cx);
+    assert!(
+        open && exporting,
+        "the Exporting… state survives the toggle"
+    );
+
+    cleanup_temp_md(&file);
 }

@@ -17,25 +17,37 @@ use std::{fs, path::Path};
 use serde::{Deserialize, Serialize};
 
 use crate::markdown_render::ReadingWidth;
+use crate::pdf_options::PdfOptions;
 
 /// File name inside [`crate::recent::config_dir`].
 pub const UI_STATE_FILE: &str = "ui-state.toml";
 
-/// The persisted UI state: one field per setting so far (issue #97).
+/// The persisted UI state: one field per setting so far (issue #97,
+/// extended by issue #134).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiState {
     /// The reading width preset the rendered column and the figure
     /// cards use.
     pub reading_width: ReadingWidth,
+    /// Issue #134: the PDF export options (design §5.4), persisted
+    /// next to the reading width. `#[serde(default)]` is required:
+    /// `deny_unknown_fields` makes a *missing* known field an error
+    /// too, and files written before issue #134 contain only
+    /// `reading_width` — the default keeps them loadable without
+    /// resetting the reading width (regression-tested below).
+    #[serde(default)]
+    pub pdf: PdfOptions,
 }
 
 impl Default for UiState {
     /// The state a missing or invalid file leaves the caller with:
-    /// the `Wide` default (issue #97).
+    /// the `Wide` default (issue #97) and the PDF options'
+    /// `{ LightPrint, A4, Normal, false }` default (issue #134).
     fn default() -> Self {
         Self {
             reading_width: ReadingWidth::default(),
+            pdf: PdfOptions::default(),
         }
     }
 }
@@ -84,6 +96,7 @@ mod tests {
         let dir = tmp_dir("round-trip");
         let state = UiState {
             reading_width: ReadingWidth::Compact,
+            pdf: PdfOptions::default(),
         };
         state.save(&dir).unwrap();
         assert_eq!(UiState::load(&dir), Some(state));
@@ -146,5 +159,73 @@ mod tests {
     #[test]
     fn default_is_wide() {
         assert_eq!(UiState::default().reading_width, ReadingWidth::Wide);
+    }
+
+    /// Issue #134 (regression): a file written before the PDF options
+    /// existed — only `reading_width` — must still load. Without the
+    /// field's `#[serde(default)]` the strict deserializer rejects the
+    /// missing key, `load` returns `None`, and startup would reset the
+    /// reading width the user chose.
+    #[test]
+    fn legacy_file_without_pdf_loads_and_keeps_reading_width() {
+        let dir = tmp_dir("legacy-no-pdf");
+        fs::write(dir.join(UI_STATE_FILE), "reading_width = \"comfortable\"\n").unwrap();
+        let state = UiState::load(&dir).expect("legacy file loads");
+        assert_eq!(state.reading_width, ReadingWidth::Comfortable);
+        assert_eq!(state.pdf, PdfOptions::default());
+    }
+
+    /// Issue #134: the PDF options persist next to the reading width —
+    /// a full round trip through `save`/`load`, and the wire format
+    /// pins the `[pdf]` table with snake_case/lowercase variant names
+    /// (the `ReadingWidth` convention extended, design §5.4).
+    #[test]
+    fn pdf_options_round_trip_and_wire_format() {
+        let dir = tmp_dir("pdf-round-trip");
+        let state = UiState {
+            reading_width: ReadingWidth::Compact,
+            pdf: PdfOptions {
+                theme: crate::pdf_options::PdfTheme::ActiveTheme,
+                paper: crate::pdf_options::PaperSize::Letter,
+                margins: crate::pdf_options::PdfMargins::Narrow,
+                header_footer: true,
+            },
+        };
+        state.save(&dir).unwrap();
+        assert_eq!(UiState::load(&dir), Some(state));
+
+        let raw = fs::read_to_string(dir.join(UI_STATE_FILE)).unwrap();
+        assert!(
+            raw.contains("[pdf]"),
+            "the [pdf] table pins the wire: {raw}"
+        );
+        assert!(raw.contains("theme = \"active_theme\""), "{raw}");
+        assert!(raw.contains("paper = \"letter\""), "{raw}");
+        assert!(raw.contains("margins = \"narrow\""), "{raw}");
+        assert!(raw.contains("header_footer = true"), "{raw}");
+        assert!(raw.contains("reading_width = \"compact\""), "{raw}");
+    }
+
+    /// Issue #134: an unknown key or variant inside `[pdf]` rejects the
+    /// whole file — `load` yields `None` and startup keeps the
+    /// defaults (the best-effort contract, issue #97).
+    #[test]
+    fn pdf_section_rejects_unknown_keys_and_variants() {
+        let dir = tmp_dir("pdf-strict");
+        fs::write(
+            dir.join(UI_STATE_FILE),
+            "reading_width = \"wide\"\n[pdf]\ntheme = \"light_print\"\npaper = \"a4\"\n\
+             margins = \"normal\"\nheader_footer = false\nzoom = 2\n",
+        )
+        .unwrap();
+        assert_eq!(UiState::load(&dir), None);
+
+        fs::write(
+            dir.join(UI_STATE_FILE),
+            "reading_width = \"wide\"\n[pdf]\ntheme = \"Light_Print\"\npaper = \"a4\"\n\
+             margins = \"normal\"\nheader_footer = false\n",
+        )
+        .unwrap();
+        assert_eq!(UiState::load(&dir), None);
     }
 }
