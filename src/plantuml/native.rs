@@ -153,7 +153,10 @@ fn svg_to_png(svg: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Shared `fontdb` used by every native rasterization (issue #166).
-fn shared_font_db() -> Arc<fontdb::Database> {
+/// Issue #170 (G1): `pub(crate)` — the image surface's SVG decoder
+/// reuses it so repeated SVG decodes share one memoized database
+/// instead of rescanning the OS font directory per decode.
+pub(crate) fn shared_font_db() -> Arc<fontdb::Database> {
     SHARED_FONT_DB
         .get_or_init(|| Arc::new(bundled_font_db()))
         .clone()
@@ -164,11 +167,10 @@ fn shared_font_db() -> Arc<fontdb::Database> {
 /// (SVG family list + `Serif` fallback) always resolves offline.
 /// System fonts are loaded so missing glyphs (Hangul/CJK) can fall
 /// back; generic families are then pinned to Cousine again because
-/// `load_system_fonts` rewrites those mappings.
-/// Issue #170: `pub(crate)` — the image surface's SVG decoder reuses
-/// it so inline-image SVG text renders offline through the same
-/// bundled faces.
-pub(crate) fn bundled_font_db() -> fontdb::Database {
+/// `load_system_fonts` rewrites those mappings. Only
+/// [`shared_font_db`] builds on it, so the OS font scan runs at most
+/// once per process (issue #170 G1).
+fn bundled_font_db() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     for face in merman_export::bundled_font_data() {
         db.load_font_data(face);

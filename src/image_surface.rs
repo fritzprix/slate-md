@@ -379,12 +379,21 @@ pub(crate) fn load_and_decode_with_remote(
 /// only code in this module that opens a socket. Guardrails: a
 /// 10 s timeout, a 10 MB streaming body cap, at most
 /// [`MAX_REDIRECTS`] redirect hops with every resolved target
-/// re-validated as http(s), and no auth/cookies (a fresh anonymous
-/// agent; ureq sends no cookies and the URL carries no credentials).
-/// The `redirects(0)` + manual-follow discipline mirrors
+/// re-validated by [`target_is_fetchable`], and no auth/cookies (a
+/// fresh anonymous agent; ureq sends no cookies, and the initial URL
+/// and every hop are rejected when they carry credentials — issue
+/// #170 G2). The `redirects(0)` + manual-follow discipline mirrors
 /// [`crate::theme_github`]'s transport so each hop is re-checked
 /// instead of followed blindly.
 fn ureq_fetch(url: &str) -> Result<Vec<u8>, ImageReason> {
+    // G2: the initial URL is held to the same guardrail as every
+    // redirect hop; the check runs before the agent exists, so a
+    // credential-bearing target never opens a socket. `code: 0` —
+    // "fetch failed": the request never reached an HTTP response.
+    let initial = url::Url::parse(url).map_err(|_| ImageReason::FetchHttp { code: 0 })?;
+    if !target_is_fetchable(&initial) {
+        return Err(ImageReason::FetchHttp { code: 0 });
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout(REMOTE_TIMEOUT)
         .redirects(0)
@@ -426,16 +435,27 @@ fn ureq_fetch(url: &str) -> Result<Vec<u8>, ImageReason> {
     }
 }
 
+/// Fetch-target guardrail shared by the initial URL and every
+/// redirect hop: http(s) scheme only, and no embedded credentials.
+/// `url::Url` exposes userinfo via `username`/`password`; either one
+/// present means ureq would carry credentials on the wire, which the
+/// "no auth/cookies" rule (REQ-004) forbids (issue #170 G2).
+fn target_is_fetchable(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 /// Resolve one redirect `Location` against the current URL and
-/// re-validate the target as http(s): a redirect must not escape the
-/// scheme whitelist (no `file://`, `data:`, or credential-bearing
-/// targets through a 302). An unfetchable target reports the status
-/// that triggered it — "fetch failed" (REQ-006).
+/// re-validate the target with [`target_is_fetchable`]: a redirect
+/// must not escape the scheme whitelist (no `file://`, `data:`) nor
+/// carry credentials through a 302. An unfetchable target reports the
+/// status that triggered it — "fetch failed" (REQ-006).
 fn resolve_redirect(current: &str, location: &str, status: u16) -> Result<String, ImageReason> {
     let unfetchable = || ImageReason::FetchHttp { code: status };
     let base = url::Url::parse(current).map_err(|_| unfetchable())?;
     let next = base.join(location).map_err(|_| unfetchable())?;
-    if !matches!(next.scheme(), "http" | "https") {
+    if !target_is_fetchable(&next) {
         return Err(unfetchable());
     }
     Ok(next.to_string())
@@ -548,17 +568,20 @@ fn svg_candidate(bytes: &[u8]) -> Option<&[u8]> {
 
 /// Issue #170 (ADR-02): rasterize SVG through usvg + tiny-skia — the
 /// same in-tree stack [`crate::plantuml::native`] uses for PlantUML
-/// output, including the bundled Cousine font database so SVG text
-/// renders offline. The pixmap renders at the SVG's natural size,
-/// downscaled through the render transform past the pixel cap (a
-/// pathological 100k×100k viewBox never allocates first), then the
-/// premultiplied pixels are demultiplied onto the straight-alpha
-/// `RgbaImage` contract every other format already honors (D-09:
-/// transparency as-is, no matte).
+/// output, including the memoized shared Cousine font database
+/// ([`crate::plantuml::native::shared_font_db`]) so SVG text renders
+/// offline without a per-decode OS font rescan. The pixmap renders at
+/// the SVG's natural size, downscaled through the render transform
+/// past the pixel cap (a pathological 100k×100k viewBox never
+/// allocates first), then the premultiplied pixels are demultiplied
+/// onto the straight-alpha `RgbaImage` contract every other format
+/// already honors (D-09: transparency as-is, no matte).
 fn decode_svg(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
     let text = std::str::from_utf8(bytes).map_err(|_| ImageReason::UnsupportedFormat)?;
     let mut opts = resvg::usvg::Options::default();
-    opts.fontdb = std::sync::Arc::new(crate::plantuml::native::bundled_font_db());
+    // Issue #170 (G1): the memoized shared database — one OS font
+    // scan per process, not one per SVG decode.
+    opts.fontdb = crate::plantuml::native::shared_font_db();
     let tree =
         resvg::usvg::Tree::from_str(text, &opts).map_err(|_| ImageReason::UnsupportedFormat)?;
     let size = tree.size();
@@ -903,6 +926,48 @@ mod tests {
             }
         );
         assert_eq!(err.user_message(), "too large");
+    }
+
+    /// A redirect hop must not carry credentials (issue #170 G2): a
+    /// `Location` with userinfo — username, password, or both — is
+    /// rejected as "fetch failed" instead of being followed.
+    #[test]
+    fn redirect_to_credential_url_is_rejected() {
+        for location in [
+            "https://user:pass@other.example.com/b.png",
+            "https://user@other.example.com/b.png",
+            "https://:pass@other.example.com/b.png",
+        ] {
+            let err = resolve_redirect("https://example.com/a.png", location, 302).unwrap_err();
+            assert_eq!(err, ImageReason::FetchHttp { code: 302 });
+            assert_eq!(err.user_message(), "fetch failed");
+        }
+    }
+
+    /// A clean relative hop still resolves — the guard rejects only
+    /// scheme escapes and embedded credentials.
+    #[test]
+    fn clean_redirect_hop_still_resolves() {
+        let next =
+            resolve_redirect("https://example.com/a.png", "/b.png", 302).expect("relative hop");
+        assert_eq!(next, "https://example.com/b.png");
+    }
+
+    /// The initial URL is held to the same no-credentials rule (issue
+    /// #170 G2): the shared guard rejects userinfo, and the production
+    /// transport refuses a credential-bearing target before any
+    /// socket opens.
+    #[test]
+    fn initial_url_credential_guard() {
+        let cred = url::Url::parse("https://user:pass@example.com/a.png").expect("parses");
+        assert!(!target_is_fetchable(&cred));
+        let clean = url::Url::parse("https://example.com/a.png").expect("parses");
+        assert!(target_is_fetchable(&clean));
+        // End-to-end: `ureq_fetch` maps the rejection to "fetch
+        // failed" before building the agent.
+        let err = ureq_fetch("https://user:pass@example.com/a.png").unwrap_err();
+        assert_eq!(err, ImageReason::FetchHttp { code: 0 });
+        assert_eq!(err.user_message(), "fetch failed");
     }
 
     // ----- issue #170: M2 formats (REQ-009) -----
