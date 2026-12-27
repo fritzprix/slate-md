@@ -615,6 +615,10 @@ impl SlateApp {
         self.close_file_menu(cx);
         self.close_pdf_menu(cx);
         self.close_context_menu(cx);
+        // Issue #172 (REQ-004): the customizer replaces Settings in the
+        // shared right-side slot. Closing Settings also drops the GitHub
+        // install form so it cannot outlive the panel that hosts it.
+        self.close_settings(cx);
 
         let file_path = theme_manage::theme_file_path(&dir, &theme.id);
         let slot_at_open = crate::theme::active_user_theme();
@@ -687,13 +691,61 @@ impl SlateApp {
     /// REQ-004 entry point — the Settings panel's `Customize…` row:
     /// the committed user theme opens directly; the built-in goes
     /// through `Duplicate & Edit` (a built-in has no file to edit).
+    /// A preset also has no file, so it duplicates into a user copy.
+    #[allow(dead_code)] // headless tests still call the Settings customizer entry
     pub(crate) fn customize_active_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let variant = editor_theme::active_variant(cx);
         let id = crate::theme::active_theme_id(variant);
         if id.starts_with("builtin-") {
             self.duplicate_and_edit_builtin(variant, window, cx);
+        } else if crate::theme_presets::is_builtin_preset_id(&id) {
+            self.duplicate_and_edit_preset(id, window, cx);
         } else {
             self.edit_theme(id, window, cx);
+        }
+    }
+
+    /// Issue #172 (REQ-003): `Duplicate & Edit` on a preset — the
+    /// registry preset stays read-only; the unique user copy opens in
+    /// the customizer.
+    pub(crate) fn duplicate_and_edit_preset(
+        &mut self,
+        preset_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        match theme_manage::duplicate_preset(&dir, &preset_id) {
+            Ok(theme) => self.open_customizer(theme, dir, window, cx),
+            Err(err) => self.show_toast(err.to_string(), cx),
+        }
+    }
+
+    /// Issue #172 (REQ-003): `+ New Theme` duplicates the active theme
+    /// (or the built-in when no user/preset theme is active) and opens
+    /// the new copy in the customizer.
+    pub(crate) fn new_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let variant = editor_theme::active_variant(cx);
+        let id = crate::theme::active_theme_id(variant);
+        if id.starts_with("builtin-") {
+            self.duplicate_and_edit_builtin(variant, window, cx);
+            return;
+        }
+        if crate::theme_presets::is_builtin_preset_id(&id) {
+            self.duplicate_and_edit_preset(id, window, cx);
+            return;
+        }
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        let source = theme_manage::theme_file_path(&dir, &id);
+        match theme_manage::import(&dir, &source) {
+            Ok(imported) => self.open_customizer(imported.theme, dir, window, cx),
+            Err(err) => self.show_toast(err.to_string(), cx),
         }
     }
 
@@ -1011,7 +1063,9 @@ impl SlateApp {
         // The Settings panel's theme list follows a renamed theme.
         if self.settings_open {
             if let Some(dir) = theme_manage::themes_dir() {
-                self.settings_themes = theme_manage::rescan(&dir).themes;
+                let out = theme_manage::rescan(&dir);
+                self.settings_themes = out.themes;
+                self.settings_invalid = out.invalid;
             }
         }
         cx.notify();

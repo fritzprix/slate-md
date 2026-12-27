@@ -204,6 +204,15 @@ pub struct SlateApp {
     /// (the picker's rescan, `theme_menu.rs`); refreshed on every open
     /// so a freshly imported theme shows without a restart.
     settings_themes: Vec<crate::theme::Theme>,
+    /// Issue #172: invalid theme files from the Settings rescan — the
+    /// feedback area under `Theme Files & Import`.
+    settings_invalid: Vec<crate::theme_manage::InvalidFile>,
+    /// Issue #172: the last Settings management message (import,
+    /// install, export, delete, rescan). Replaced by the next operation.
+    settings_message: Option<String>,
+    /// Issue #172: whether the collapsible `Theme Files & Import`
+    /// subsection is expanded. Starts collapsed.
+    settings_files_open: bool,
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
@@ -494,6 +503,9 @@ impl SlateApp {
             // list fills on the first open.
             settings_open: false,
             settings_themes: Vec::new(),
+            settings_invalid: Vec::new(),
+            settings_message: None,
+            settings_files_open: false,
             workspace_root: None,
             tree: None,
             expanded: HashSet::new(),
@@ -695,7 +707,9 @@ impl SlateApp {
             self.rescan_themes(cx);
         }
         if self.settings_open {
-            self.settings_themes = crate::theme_manage::rescan(dir).themes;
+            let out = crate::theme_manage::rescan(dir);
+            self.settings_themes = out.themes;
+            self.settings_invalid = out.invalid;
         }
         let serves_active = crate::theme::active_user_theme().is_some_and(|theme| theme.id == id);
         if !serves_active {
@@ -733,7 +747,9 @@ impl SlateApp {
             self.rescan_themes(cx);
         }
         if self.settings_open {
-            self.settings_themes = crate::theme_manage::rescan(dir).themes;
+            let out = crate::theme_manage::rescan(dir);
+            self.settings_themes = out.themes;
+            self.settings_invalid = out.invalid;
         }
         self.show_toast(
             "the active theme file was deleted — fell back to the built-in theme",
@@ -848,8 +864,7 @@ impl SlateApp {
             return;
         }
         if self.settings_open {
-            self.settings_open = false;
-            cx.notify();
+            self.close_settings(cx);
         }
         self.commit_block_edit(window, cx);
         self.close_context_menu(cx);
@@ -1568,15 +1583,13 @@ impl Render for SlateApp {
             .w_full()
             .min_h_0()
             .child(div().id("document-area").flex_1().min_w_0().child(split));
-        if self.settings_open {
-            body = body.child(self.settings_panel(cx));
-        }
-        // Issue #148: the live Theme Customizer is a second in-flow
-        // right column (the settings panel's pattern — no backdrop, no
-        // click catcher), so the document stays visible and usable
-        // beside it while every edit previews live.
+        // Issue #172 (REQ-004): Settings and the Theme Customizer share
+        // one right-side slot. The customizer wins when both flags are
+        // set, so the document column is never squeezed by two panels.
         if self.theme_customizer.is_some() {
             body = body.child(self.customizer_panel(cx));
+        } else if self.settings_open {
+            body = body.child(self.settings_panel(cx));
         }
         root = root.child(body.into_any_element());
         if let Some(menu) = menu_overlay {

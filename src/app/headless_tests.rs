@@ -472,36 +472,50 @@ fn open_theme_menu(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
     cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.open_theme_menu(shell_cx)));
 }
 
-/// The picker's scanned user theme ids (empty when the menu is closed).
+/// The scanned user theme ids. Prefers the open picker; otherwise the
+/// Settings list (issue #172 moved management feedback into Settings).
 fn menu_theme_ids(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Vec<String> {
     cx.update(|_, app_cx| {
-        app.read(app_cx)
-            .theme_menu
-            .as_ref()
-            .map(|menu| menu.themes.iter().map(|theme| theme.id.clone()).collect())
-            .unwrap_or_default()
+        let shell = app.read(app_cx);
+        if let Some(menu) = shell.theme_menu.as_ref() {
+            menu.themes.iter().map(|theme| theme.id.clone()).collect()
+        } else {
+            shell
+                .settings_themes
+                .iter()
+                .map(|theme| theme.id.clone())
+                .collect()
+        }
     })
 }
 
-/// The picker's last operation message.
+/// The last operation message from the picker or Settings.
 fn menu_message(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
     cx.update(|_, app_cx| {
-        app.read(app_cx)
+        let shell = app.read(app_cx);
+        shell
             .theme_menu
             .as_ref()
             .and_then(|menu| menu.message.clone())
+            .or_else(|| shell.settings_message.clone())
     })
 }
 
-/// The picker's invalid-file count (issue #91 item 9 error list).
+/// The invalid-file count from the picker or Settings.
 fn menu_invalid_count(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> usize {
     cx.update(|_, app_cx| {
-        app.read(app_cx)
+        let shell = app.read(app_cx);
+        shell
             .theme_menu
             .as_ref()
             .map(|menu| menu.invalid.len())
-            .unwrap_or(0)
+            .unwrap_or(shell.settings_invalid.len())
     })
+}
+
+/// Opens Settings through the real handler (issue #172).
+fn open_settings(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.open_settings(shell_cx)));
 }
 
 /// Runs the real selection handler (`None` = the built-in).
@@ -1161,10 +1175,10 @@ fn delete_previewed_theme_keeps_committed(cx: &mut TestAppContext) {
 // (the issue #95/#100 pattern) and the handler seams the #91/#92
 // tests established.
 
-/// Issue #158 test 1 (REQ-008): the picker renders the three section
-/// headers in order, the built-in row, every preset row, and the user
-/// theme rows. Every preset row exposes `Duplicate`/`Export…` probes
-/// and carries no `Delete` (presets are read-only in code).
+/// Issue #158 test 1 / issue #172 REQ-001: the picker renders the three
+/// section headers in order, the built-in row, every preset row, and
+/// the user theme rows. Management actions are gone; the footer is
+/// `Manage & Customize Themes…`.
 #[gpui::test]
 fn theme_picker_renders_sections_and_preset_rows(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
@@ -1187,6 +1201,7 @@ fn theme_picker_renders_sections_and_preset_rows(cx: &mut TestAppContext) {
         "theme-row-preset-gruvbox",
         "theme-row-preset-solarized",
         "theme-row-zebra",
+        "theme-menu-manage",
     ] {
         assert!(
             cx.debug_bounds(selector).is_some(),
@@ -1203,33 +1218,23 @@ fn theme_picker_renders_sections_and_preset_rows(cx: &mut TestAppContext) {
         "sections render Built-in → Presets → User Themes, got y {builtin_y}/{presets_y}/{user_y}"
     );
 
-    // Every preset row carries Duplicate + Export actions…
+    // Issue #172: row-level and bottom management actions left the picker.
     for selector in [
         "theme-duplicate-preset-nord",
         "theme-export-preset-nord",
-        "theme-duplicate-preset-catppuccin",
-        "theme-export-preset-catppuccin",
-        "theme-duplicate-preset-gruvbox",
-        "theme-export-preset-gruvbox",
-        "theme-duplicate-preset-solarized",
-        "theme-export-preset-solarized",
-    ] {
-        assert!(
-            cx.debug_bounds(selector).is_some(),
-            "missing preset action probe {selector:?}"
-        );
-    }
-    // …and no Delete (nor Edit — the presets have no file to edit).
-    for selector in [
-        "theme-delete-preset-nord",
-        "theme-delete-preset-catppuccin",
-        "theme-delete-preset-gruvbox",
-        "theme-delete-preset-solarized",
-        "theme-edit-preset-nord",
+        "theme-menu-builtin-duplicate-edit",
+        "theme-edit-zebra",
+        "theme-export-zebra",
+        "theme-delete-zebra",
+        "theme-menu-import",
+        "theme-menu-github-install",
+        "theme-menu-dup-light",
+        "theme-menu-open-folder",
+        "theme-menu-rescan",
     ] {
         assert!(
             cx.debug_bounds(selector).is_none(),
-            "preset must not offer {selector:?}"
+            "picker must not offer {selector:?}"
         );
     }
 }
@@ -1305,7 +1310,7 @@ fn settings_panel_preset_rows_apply_and_persist(cx: &mut TestAppContext) {
         );
     }
 
-    click_probe(cx, "settings-theme-preset-gruvbox");
+    click_probe(cx, "settings-theme-preset-gruvbox-name");
     cx.run_until_parked();
     draw_frame(&app, cx);
     cx.update(|_, app_cx| {
@@ -2923,7 +2928,7 @@ fn settings_theme_and_variant_choices_apply(cx: &mut TestAppContext) {
         "the built-in row exists"
     );
 
-    click_probe(cx, "settings-theme-nord");
+    click_probe(cx, "settings-theme-nord-name");
     cx.run_until_parked();
     draw_frame(&app, cx);
     cx.update(|_, app_cx| {
@@ -2935,7 +2940,11 @@ fn settings_theme_and_variant_choices_apply(cx: &mut TestAppContext) {
         assert_eq!(ThemeColors::active(app_cx).accent, 0x2e3440);
     });
 
-    click_probe(cx, "settings-variant-dark");
+    assert!(
+        cx.debug_bounds("settings-variant-dark").is_none(),
+        "Light/Dark left the Settings panel"
+    );
+    click_probe(cx, "variant-cell-dark");
     cx.run_until_parked();
     draw_frame(&app, cx);
     cx.update(|_, app_cx| {
@@ -2999,6 +3008,198 @@ fn themes_button_still_opens_picker(cx: &mut TestAppContext) {
             "Escape closes the picker"
         );
     });
+}
+
+/// Issue #172 REQ-001: `Manage & Customize Themes…` closes the picker
+/// (restoring a hover preview) and opens Settings.
+#[gpui::test]
+fn manage_themes_footer_opens_settings(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    write_user_theme("zebra", "Zebra", "#00ff00");
+    open_theme_menu(&app, cx);
+    select_theme(&app, Some("nord"), cx);
+    preview_theme(&app, Some("zebra"), cx);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "theme-menu-manage");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(shell.theme_menu.is_none(), "the picker closed");
+        assert!(shell.settings_open, "Settings opened");
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
+        assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
+    });
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(cx.debug_bounds("settings-section-reading").is_some());
+    assert!(cx.debug_bounds("settings-section-themes").is_some());
+}
+
+/// Issue #172 REQ-002/REQ-003: Settings drops Light/Dark, separates
+/// Reading and Themes, and hosts management actions plus the
+/// collapsible Theme Files & Import subsection.
+#[gpui::test]
+fn settings_hosts_theme_management(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("zebra", "Zebra", "#111111");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    for selector in [
+        "settings-section-reading",
+        "settings-section-themes",
+        "settings-theme-new",
+        "settings-theme-builtin",
+        "settings-theme-builtin-duplicate-edit",
+        "settings-theme-preset-nord",
+        "settings-duplicate-preset-nord",
+        "settings-theme-zebra",
+        "settings-edit-zebra",
+        "settings-export-zebra",
+        "settings-delete-zebra",
+        "settings-files-toggle",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing settings probe {selector:?}"
+        );
+    }
+    assert!(cx.debug_bounds("settings-variant-light").is_none());
+    assert!(cx.debug_bounds("settings-variant-dark").is_none());
+    assert!(
+        cx.debug_bounds("settings-import").is_none(),
+        "Theme Files & Import starts collapsed"
+    );
+
+    click_probe(cx, "settings-files-toggle");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    for selector in [
+        "settings-import",
+        "settings-github-install",
+        "settings-open-folder",
+        "settings-open-external",
+        "settings-rescan",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing file action {selector:?}"
+        );
+    }
+}
+
+/// Issue #172 REQ-003: `+ New Theme` duplicates the active theme and
+/// opens the copy in the customizer, replacing Settings in the slot.
+#[gpui::test]
+fn settings_new_theme_opens_customizer(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    select_theme(&app, Some("nord"), cx);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    click_probe(cx, "settings-theme-new");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(!shell.settings_open, "Settings yielded the slot");
+        assert!(shell.theme_customizer.is_some(), "the customizer opened");
+    });
+    assert!(cx.debug_bounds("settings-panel").is_none());
+    assert!(cx.debug_bounds("theme-customizer-panel").is_some());
+    assert!(
+        themes_dir()
+            .join(format!("nord-2{}", theme_manage::THEME_FILE_SUFFIX))
+            .is_file(),
+        "the active user theme was duplicated"
+    );
+}
+
+/// Issue #172 REQ-004: opening the customizer replaces Settings, and
+/// `⚙` while the customizer is open does not discard it.
+#[gpui::test]
+fn customizer_replaces_settings_slot(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("settings-panel").is_some());
+
+    click_probe(cx, "settings-edit-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-panel").is_some());
+    assert!(
+        cx.debug_bounds("settings-panel").is_none(),
+        "Settings and the customizer never share the row"
+    );
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(
+            shell.theme_customizer.is_some(),
+            "⚙ must not discard the open customizer"
+        );
+        assert!(!shell.settings_open);
+    });
+    assert!(cx.debug_bounds("theme-customizer-panel").is_some());
+    assert!(cx.debug_bounds("settings-panel").is_none());
+}
+
+/// Gatekeeper G1 on issue #172: Themes-section actions (`Delete`,
+/// `Export…`, `Update`) write `settings_message`, which must stay
+/// visible while `Theme Files & Import` is collapsed.
+#[gpui::test]
+fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("zebra", "Zebra", "#111111");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    assert!(
+        cx.debug_bounds("settings-import").is_none(),
+        "Theme Files & Import starts collapsed"
+    );
+    assert!(cx.debug_bounds("settings-message").is_none());
+
+    click_probe(cx, "settings-delete-zebra");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Deleted zebra"), "message: {message}");
+    assert!(
+        cx.debug_bounds("settings-message").is_some(),
+        "Themes-section feedback must render while Theme Files & Import is collapsed"
+    );
+    assert!(
+        cx.debug_bounds("settings-import").is_none(),
+        "Delete must not expand Theme Files & Import"
+    );
 }
 // ----- issue #113: the in-window File menu ----------------------------
 //
@@ -7706,6 +7907,12 @@ fn customizer_settings_entry_points(cx: &mut TestAppContext) {
     customize_active_theme(&app, cx);
     let (theme_id, _) = customizer_state(&app, cx).expect("the panel opened");
     assert_eq!(theme_id, "builtin-light");
+    cx.update(|_, app_cx| {
+        assert!(
+            !app.read(app_cx).settings_open,
+            "the customizer replaced Settings in the right-side slot"
+        );
+    });
     assert!(
         themes_dir()
             .join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX))
@@ -8215,7 +8422,7 @@ fn github_install_single_theme_records_source_and_lists(cx: &mut TestAppContext)
     });
     inject_github_transport(&app, transport.clone(), cx);
 
-    open_theme_menu(&app, cx);
+    open_settings(&app, cx);
     select_theme(&app, None, cx);
     // REQ-009: zero background network calls on startup/open/selection.
     assert_eq!(transport.call_count(), 0);
@@ -8268,7 +8475,7 @@ fn github_install_multi_theme_presents_selection_list(cx: &mut TestAppContext) {
     });
     inject_github_transport(&app, transport.clone(), cx);
 
-    open_theme_menu(&app, cx);
+    open_settings(&app, cx);
     open_github_form_and_type(&app, "o/r", cx);
     submit_github_form(&app, cx);
     park_until_done(cx, |cx| {
@@ -8328,7 +8535,7 @@ fn github_update_refreshes_in_place_and_preserves_on_failure(cx: &mut TestAppCon
     )
     .unwrap();
 
-    open_theme_menu(&app, cx);
+    open_settings(&app, cx);
     assert_eq!(menu_theme_ids(&app, cx), vec!["nord".to_string()]);
     // Review G1: commit the theme first so the update lands on the
     // active slot — the repaint reads the slot, and the stale
@@ -8406,7 +8613,7 @@ fn github_install_error_states_render_actionable_messages(cx: &mut TestAppContex
     let _isolation = seed(cx);
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
 
-    open_theme_menu(&app, cx);
+    open_settings(&app, cx);
 
     // Invalid spec — parse fails on the UI thread; no network at all.
     let transport = GithubMockTransport::new(|url| Err(GitHubError::NotFound(url.to_string())));

@@ -134,7 +134,7 @@ pub fn unique_id(dir: &Path, base: &str) -> String {
 }
 
 /// A theme file that failed to parse or validate during [`rescan`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InvalidFile {
     /// Path of the offending file.
     pub path: PathBuf,

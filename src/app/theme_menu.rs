@@ -111,11 +111,17 @@ impl SlateApp {
             // committed theme again — the restore never writes state.
             self.restore_committed_theme(cx);
             self.theme_menu = None;
-            // Issue #149: the install form dies with the picker — an
-            // in-flight fetch's result is dropped when it lands.
-            self.github_install = None;
             cx.notify();
         }
+    }
+
+    /// Issue #172 (REQ-001): the picker's footer closes the popover
+    /// (restoring any hover preview) and opens Settings. A customizer
+    /// that is already open stays put so unsaved edits are not
+    /// discarded by this navigation.
+    pub(crate) fn manage_and_customize_themes(&mut self, cx: &mut Context<Self>) {
+        self.close_theme_menu(cx);
+        self.open_settings(cx);
     }
 
     /// Issue #91 item 6: select a theme by id — `None` selects the
@@ -284,6 +290,7 @@ impl SlateApp {
     }
 
     /// Issue #91 item 8 — duplicate a built-in as an editable user copy.
+    #[allow(dead_code)] // headless tests still call the duplicate handler directly
     pub(crate) fn duplicate_builtin_theme(&mut self, kind: VariantKind, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             self.set_theme_menu_message("theme directory unavailable".to_string(), cx);
@@ -318,6 +325,7 @@ impl SlateApp {
     /// (`preset-nord` → `nord`, collision-suffixed `nord-2`, …) and the
     /// copy is re-validated before it lands in the themes dir. The
     /// preset itself stays read-only in code (design trade-off 1).
+    #[allow(dead_code)] // headless tests still call the preset duplicate handler
     pub(crate) fn duplicate_preset_theme(&mut self, preset_id: String, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             self.set_theme_menu_message("theme directory unavailable".to_string(), cx);
@@ -335,7 +343,7 @@ impl SlateApp {
     /// Issue #158 (REQ-008): preset export dialog — save-path prompt
     /// suggested `<base>.slate-theme.toml` (the `preset-` prefix
     /// stripped), then the path goes to [`Self::export_preset_theme`].
-    fn prompt_export_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_export_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
         let directory = theme_manage::themes_dir().unwrap_or_else(|| PathBuf::from("."));
         let suggested = format!(
             "{}{}",
@@ -431,10 +439,14 @@ impl SlateApp {
         let Some(dir) = theme_manage::themes_dir() else {
             return;
         };
+        let out = theme_manage::rescan(&dir);
         if let Some(menu) = self.theme_menu.as_mut() {
-            let out = theme_manage::rescan(&dir);
-            menu.themes = out.themes;
-            menu.invalid = out.invalid;
+            menu.themes = out.themes.clone();
+            menu.invalid = out.invalid.clone();
+        }
+        if self.settings_open {
+            self.settings_themes = out.themes;
+            self.settings_invalid = out.invalid;
         }
         cx.notify();
     }
@@ -445,14 +457,17 @@ impl SlateApp {
     /// surface their messages through this same channel.
     pub(crate) fn set_theme_menu_message(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(menu) = self.theme_menu.as_mut() {
-            menu.message = Some(message);
+            menu.message = Some(message.clone());
+        }
+        if self.settings_open {
+            self.settings_message = Some(message);
         }
         cx.notify();
     }
 
     /// Import dialog: pick one theme file, then hand the path to
     /// [`Self::import_theme`] (the handler is the testable seam).
-    fn prompt_import_theme(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_import_theme(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -474,7 +489,7 @@ impl SlateApp {
 
     /// Export dialog: save-path prompt suggested `<id>.slate-theme.toml`,
     /// then the path goes to [`Self::export_theme`].
-    fn prompt_export_theme(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_export_theme(&mut self, id: String, cx: &mut Context<Self>) {
         let directory = theme_manage::themes_dir().unwrap_or_else(|| PathBuf::from("."));
         let suggested = format!("{id}{}", theme_manage::THEME_FILE_SUFFIX);
         let rx = cx.prompt_for_new_path(&directory, Some(suggested.as_str()));
@@ -560,23 +575,14 @@ impl SlateApp {
 
         // The built-in row — active whenever no user theme is shown;
         // hovering previews the built-in (issue #92 item 2). Issue
-        // #148 (REQ-004): the row also carries `Duplicate & Edit` —
-        // the built-in itself has no file, so the action duplicates it
-        // (the collision rule makes the copy unique) and opens the
-        // fresh copy in the live customizer.
+        // #172: management actions live in Settings, so the row is
+        // selection + hover preview only.
         let entity = self.entity.clone();
         let hover_entity = self.entity.clone();
-        let dup_entity = self.entity.clone();
         list = list.child(builtin_theme_row(
             selected_id.is_none(),
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.select_theme(None, cx)),
-            move |_, window, cx| {
-                dup_entity.update(cx, |this, cx| {
-                    let kind = editor_theme::active_variant(cx);
-                    this.duplicate_and_edit_builtin(kind, window, cx)
-                })
-            },
             Some(Box::new(move |_, cx| {
                 hover_entity.update(cx, |this, cx| this.preview_theme(None, cx))
             })),
@@ -587,9 +593,8 @@ impl SlateApp {
         // Solarized). The name click commits through the same
         // `select_theme` contract (the preset branch resolves the id
         // from the registry); hovering previews colors + typography
-        // with no state write (#92's contract, extended to presets);
-        // `Duplicate`/`Export…` act, and there is no `Delete` — the
-        // preset stays read-only in code (design trade-off 1).
+        // with no state write (#92's contract, extended to presets).
+        // Issue #172: Duplicate/Export live in Settings.
         list = list.child(theme_menu_section(
             "theme-menu-section-presets",
             THEME_MENU_SECTION_PRESETS,
@@ -600,10 +605,6 @@ impl SlateApp {
             let active = selected_id.as_deref() == Some(preset.id.as_str());
             let entity = self.entity.clone();
             let select_id = preset_id.clone();
-            let entity2 = self.entity.clone();
-            let dup_id = preset_id.clone();
-            let entity3 = self.entity.clone();
-            let export_id = preset_id.clone();
             let entity4 = self.entity.clone();
             let preview_preset_id = preset_id;
             list = list.child(preset_theme_row(
@@ -613,16 +614,6 @@ impl SlateApp {
                 move |_, _, cx| {
                     entity.update(cx, |this, cx| {
                         this.select_theme(Some(select_id.clone()), cx)
-                    })
-                },
-                move |_, _, cx| {
-                    entity2.update(cx, |this, cx| {
-                        this.duplicate_preset_theme(dup_id.clone(), cx)
-                    })
-                },
-                move |_, _, cx| {
-                    entity3.update(cx, |this, cx| {
-                        this.prompt_export_preset(export_id.clone(), cx)
                     })
                 },
                 Box::new(move |_, cx| {
@@ -641,36 +632,16 @@ impl SlateApp {
             &c,
         ));
 
-        // One row per valid user theme: name selects, Edit/Duplicate…/
-        // Export…/Delete act, hover previews (issue #92 item 2).
-        // Issue #148: `Edit` opens the live customizer on the file.
-        // Issue #149 (REQ-008): themes carrying a GitHub `[source]`
-        // also get the manual `Update` button.
+        // One row per valid user theme: name selects and hover
+        // previews (issue #92 item 2). Issue #172: Edit/Export/Delete/
+        // Update live in Settings.
         for theme in &menu.themes {
             let theme_id = theme.id.clone();
             let active = selected_id.as_deref() == Some(theme.id.as_str());
             let entity = self.entity.clone();
             let select_id = theme_id.clone();
-            let entity2 = self.entity.clone();
-            let edit_id = theme_id.clone();
-            let entity3 = self.entity.clone();
-            let export_id = theme_id.clone();
-            let entity4 = self.entity.clone();
-            let delete_id = theme_id.clone();
             let entity5 = self.entity.clone();
             let preview_id = theme_id.clone();
-            let has_source = theme_has_github_source(theme);
-            let updating = self.theme_updating.as_deref() == Some(theme.id.as_str());
-            let entity6 = self.entity.clone();
-            let update_id = theme_id.clone();
-            let on_update: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>> =
-                if has_source {
-                    Some(Box::new(move |_, _, cx| {
-                        entity6.update(cx, |this, cx| this.update_theme(update_id.clone(), cx))
-                    }))
-                } else {
-                    None
-                };
             list = list.child(user_theme_row(
                 theme,
                 active,
@@ -680,29 +651,18 @@ impl SlateApp {
                         this.select_theme(Some(select_id.clone()), cx)
                     })
                 },
-                move |_, window, cx| {
-                    entity2.update(cx, |this, cx| this.edit_theme(edit_id.clone(), window, cx))
-                },
-                move |_, _, cx| {
-                    entity3.update(cx, |this, cx| {
-                        this.prompt_export_theme(export_id.clone(), cx)
-                    })
-                },
-                move |_, _, cx| {
-                    entity4.update(cx, |this, cx| this.delete_theme(delete_id.clone(), cx))
-                },
                 Box::new(move |_, cx| {
                     entity5.update(cx, |this, cx| {
                         this.preview_theme(Some(preview_id.clone()), cx)
                     })
                 }),
-                on_update,
-                updating,
             ));
         }
         panel = panel.child(list);
 
-        // Management actions (issue #91 item 8).
+        // Issue #172 (REQ-001): one footer entry replaces the former
+        // management rows. Clicking it closes the popover (restoring
+        // any hover preview) and opens Settings.
         panel = panel.child(
             div()
                 .id("theme-menu-sep")
@@ -712,117 +672,13 @@ impl SlateApp {
         );
         let entity = self.entity.clone();
         panel = panel.child(theme_menu_row(
-            "theme-menu-import",
-            "Import…",
+            "theme-menu-manage",
+            "Manage & Customize Themes…",
             false,
             &c,
-            move |_, _, cx| entity.update(cx, |this, cx| this.prompt_import_theme(cx)),
+            move |_, _, cx| entity.update(cx, |this, cx| this.manage_and_customize_themes(cx)),
             None,
         ));
-        // Issue #149 (REQ-007): the `Install from GitHub…` entry — the
-        // row opens the inline input form inside the picker panel
-        // (design §4: discovery + fetch run on a background worker;
-        // the network is touched only by this explicit click).
-        let entity = self.entity.clone();
-        panel = panel.child(theme_menu_row(
-            "theme-menu-github-install",
-            "Install from GitHub…",
-            false,
-            &c,
-            move |_, window, cx| entity.update(cx, |this, cx| this.open_github_install(window, cx)),
-            None,
-        ));
-        for (id, kind, label) in [
-            (
-                "theme-menu-dup-light",
-                VariantKind::Light,
-                "Duplicate built-in Light",
-            ),
-            (
-                "theme-menu-dup-dark",
-                VariantKind::Dark,
-                "Duplicate built-in Dark",
-            ),
-        ] {
-            let entity = self.entity.clone();
-            panel = panel.child(theme_menu_row(
-                id,
-                label,
-                false,
-                &c,
-                move |_, _, cx| {
-                    entity.update(cx, |this, cx| this.duplicate_builtin_theme(kind, cx))
-                },
-                None,
-            ));
-        }
-        // Issue #148 (REQ-004): one-click access to the underlying
-        // files — both create the themes dir when absent and hand the
-        // path to the OS default handler.
-        let entity = self.entity.clone();
-        panel = panel.child(theme_menu_row(
-            "theme-menu-open-folder",
-            "Open Themes Folder",
-            false,
-            &c,
-            move |_, _, cx| entity.update(cx, |this, cx| this.open_themes_folder(cx)),
-            None,
-        ));
-        let entity = self.entity.clone();
-        panel = panel.child(theme_menu_row(
-            "theme-menu-open-external",
-            "Open in External Editor",
-            false,
-            &c,
-            move |_, _, cx| entity.update(cx, |this, cx| this.open_theme_file_externally(cx)),
-            None,
-        ));
-
-        let entity = self.entity.clone();
-        panel = panel.child(theme_menu_row(
-            "theme-menu-rescan",
-            "Rescan",
-            false,
-            &c,
-            move |_, _, cx| entity.update(cx, |this, cx| this.rescan_themes(cx)),
-            None,
-        ));
-
-        // Issue #149: the install form (input / progress / selection
-        // list) renders inside the picker panel, above the message
-        // area. `None` when the form is closed.
-        if let Some(section) = self.github_install_section() {
-            panel = panel.child(section);
-        }
-
-        // Message area + invalid files (issue #91 item 9).
-        if let Some(message) = &menu.message {
-            panel = panel.child(
-                div()
-                    .id("theme-menu-message")
-                    .px_3()
-                    .py(px(2.))
-                    .text_xs()
-                    .text_color(rgb(c.accent))
-                    .child(message.clone()),
-            );
-        }
-        for (index, file) in menu.invalid.iter().enumerate() {
-            let name = file
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| file.path.display().to_string());
-            panel = panel.child(
-                div()
-                    .id(format!("theme-menu-invalid-{index}"))
-                    .px_3()
-                    .py(px(1.))
-                    .text_xs()
-                    .text_color(rgb(c.muted))
-                    .child(format!("{name}: {}", file.errors.join("; "))),
-            );
-        }
 
         div()
             .id("theme-menu-overlay")
@@ -843,7 +699,7 @@ impl SlateApp {
 /// Issue #92: theme rows carry an optional hover-preview callback (run
 /// when the pointer enters the row); management rows pass `None`.
 fn theme_menu_row(
-    id: &str,
+    id: &'static str,
     label: &str,
     active: bool,
     colors: &ThemeColors,
@@ -851,7 +707,8 @@ fn theme_menu_row(
     on_preview: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     let row = div()
-        .id(id.to_string())
+        .id(id)
+        .debug_selector(move || id.to_string())
         .flex()
         .items_center()
         .px_3()
@@ -882,29 +739,19 @@ fn theme_menu_row(
     }
 }
 
-/// A user theme row: the name (click selects) plus Edit/Export…/Delete
-/// action buttons on the right (issue #148 adds `Edit` — the live
-/// customizer's entry point). Issue #149 (REQ-008): a theme carrying a
-/// GitHub `[source]` also shows the manual `Update` button (`on_update`
-/// `Some`, labelled "Updating…" while its fetch is in flight).
-/// Issue #92: hovering anywhere on the row previews the theme
-/// (`on_preview`).
-#[allow(clippy::too_many_arguments)]
+/// A user theme row: the name click selects. Issue #92: hovering
+/// anywhere on the row previews the theme (`on_preview`). Issue #172
+/// moved Edit/Export/Delete/Update into Settings.
 fn user_theme_row(
     theme: &Theme,
     active: bool,
     colors: &ThemeColors,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_export: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_preview: Box<dyn Fn(&mut Window, &mut App) + 'static>,
-    on_update: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
-    updating: bool,
 ) -> impl IntoElement {
     let row_selector = format!("theme-row-{}", theme.id);
     let name_selector = format!("theme-name-{}", theme.id);
-    let mut row = div()
+    div()
         .id(format!("theme-row-{}", theme.id))
         // Issue #158: the row ids double as the headless-test probes.
         .debug_selector(move || row_selector.clone())
@@ -928,50 +775,21 @@ fn user_theme_row(
                 .cursor_pointer()
                 .child(theme.name.clone())
                 .on_click(on_select),
-        );
-    row = row.child(theme_action_button(
-        format!("theme-edit-{}", theme.id),
-        "Edit",
-        colors,
-        on_edit,
-    ));
-    if let Some(on_update) = on_update {
-        row = row.child(theme_action_button(
-            format!("theme-update-{}", theme.id),
-            if updating { "Updating…" } else { "Update" },
-            colors,
-            on_update,
-        ));
-    }
-    row = row
-        .child(theme_action_button(
-            format!("theme-export-{}", theme.id),
-            "Export…",
-            colors,
-            on_export,
-        ))
-        .child(theme_action_button(
-            format!("theme-delete-{}", theme.id),
-            "Delete",
-            colors,
-            on_delete,
-        ));
-    row.on_hover(move |hovered, window, app_cx| {
-        if *hovered {
-            on_preview(window, app_cx);
-        }
-    })
+        )
+        .on_hover(move |hovered, window, app_cx| {
+            if *hovered {
+                on_preview(window, app_cx);
+            }
+        })
 }
 
-/// Issue #148: the built-in row — the label selects the built-in and
-/// the `Duplicate & Edit` action duplicates it into a unique user copy
-/// that opens in the live customizer (REQ-003: built-ins are never
-/// overwritten in place). The hover preview keeps the #92 contract.
+/// The built-in row — the label selects the built-in. Issue #172
+/// moved `Duplicate & Edit` into Settings. The hover preview keeps
+/// the #92 contract.
 fn builtin_theme_row(
     active: bool,
     colors: &ThemeColors,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_duplicate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_preview: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
 ) -> impl IntoElement {
     let row = div()
@@ -997,13 +815,7 @@ fn builtin_theme_row(
                 .cursor_pointer()
                 .child(THEME_MENU_BUILTIN.to_string())
                 .on_click(on_select),
-        )
-        .child(theme_action_button(
-            "theme-menu-builtin-duplicate-edit".to_string(),
-            "Duplicate & Edit",
-            colors,
-            on_duplicate,
-        ));
+        );
     match on_preview {
         Some(preview) => row.on_hover(move |hovered, window, app_cx| {
             if *hovered {
@@ -1060,26 +872,20 @@ fn theme_menu_section(id: &'static str, label: &str, colors: &ThemeColors) -> im
         .child(label.to_string())
 }
 
-/// Issue #158 (REQ-008): a built-in preset row — the name (click
-/// selects through the `select_theme` preset branch) plus `Duplicate`
-/// and `Export…` action buttons on the right. Presets are read-only in
-/// code (design trade-off 1: duplicate to get an editable copy), so
-/// there is no `Edit` and no `Delete`. Hovering previews the preset
-/// like every other theme row (#92's contract, extended to registry
-/// ids); the row and its controls carry `debug_selector` probes for
-/// the headless structural tests.
+/// Issue #158 (REQ-008): a built-in preset row — the name click
+/// selects through the `select_theme` preset branch. Issue #172 moved
+/// Duplicate/Export into Settings. Hovering previews the preset like
+/// every other theme row (#92's contract, extended to registry ids).
 fn preset_theme_row(
     preset: &Theme,
     active: bool,
     colors: &ThemeColors,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_duplicate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_export: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_preview: Box<dyn Fn(&mut Window, &mut App) + 'static>,
 ) -> impl IntoElement {
     let row_selector = format!("theme-row-{}", preset.id);
     let name_selector = format!("theme-name-{}", preset.id);
-    let mut row = div()
+    div()
         .id(format!("theme-row-{}", preset.id))
         .debug_selector(move || row_selector.clone())
         .flex()
@@ -1102,23 +908,10 @@ fn preset_theme_row(
                 .cursor_pointer()
                 .child(preset.name.clone())
                 .on_click(on_select),
-        );
-    row = row
-        .child(theme_action_button(
-            format!("theme-duplicate-{}", preset.id),
-            "Duplicate",
-            colors,
-            on_duplicate,
-        ))
-        .child(theme_action_button(
-            format!("theme-export-{}", preset.id),
-            "Export…",
-            colors,
-            on_export,
-        ));
-    row.on_hover(move |hovered, window, app_cx| {
-        if *hovered {
-            on_preview(window, app_cx);
-        }
-    })
+        )
+        .on_hover(move |hovered, window, app_cx| {
+            if *hovered {
+                on_preview(window, app_cx);
+            }
+        })
 }
