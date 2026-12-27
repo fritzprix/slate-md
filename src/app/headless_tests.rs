@@ -53,7 +53,7 @@ use super::preview_view::RENDER_WAKE_POLL;
 use super::{
     ColorBlock, ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind,
     SEARCH_SCAN_DEBOUNCE, SlateApp, TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS,
-    ThemeColors, ToastAction, ToastMark, sha256_hex,
+    ThemeColors, ToastAction, ToastMark, clear_recorded_opens, recorded_opens, sha256_hex,
 };
 
 /// Unique suffix for per-test temp dirs.
@@ -7167,7 +7167,9 @@ fn customizer_validation_error_blocks_save(cx: &mut TestAppContext) {
 
 /// Issue #148 REQ-004: `Open Themes Folder` creates the directory when
 /// absent; `Open in External Editor` opens the committed theme's file —
-/// the built-in goes through the duplicate first.
+/// the built-in goes through the duplicate first. PR #159 finding G1:
+/// under `#[cfg(test)]` the OS launcher records instead of spawning, so
+/// the test asserts the recorded paths and no desktop process starts.
 #[gpui::test]
 fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
@@ -7177,9 +7179,15 @@ fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
         !dir.exists(),
         "the isolation seed does not create the themes dir"
     );
+    clear_recorded_opens();
 
     cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.open_themes_folder(shell_cx)));
     assert!(dir.is_dir(), "the folder action created the themes dir");
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone()],
+        "Open Themes Folder recorded the themes dir instead of spawning"
+    );
 
     // The built-in is committed → the duplicate's copy opens.
     cx.update(|_, app_cx| {
@@ -7187,10 +7195,15 @@ fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
             shell.open_theme_file_externally(shell_cx)
         })
     });
+    let builtin_copy = dir.join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX));
     assert!(
-        dir.join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX))
-            .is_file(),
+        builtin_copy.is_file(),
         "the built-in duplicate landed for the external editor"
+    );
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone(), builtin_copy.clone()],
+        "the external-editor open recorded the duplicate's file"
     );
 
     // A committed user theme opens its own file (no new file created).
@@ -7202,6 +7215,11 @@ fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
     });
     let count = fs::read_dir(&dir).unwrap().count();
     assert_eq!(count, 1, "the user-theme path creates nothing new");
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone(), builtin_copy.clone(), builtin_copy],
+        "the committed theme's own file was recorded, untouched"
+    );
 }
 
 /// Issue #148: the syntax section's add row writes an override into

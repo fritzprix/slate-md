@@ -528,29 +528,70 @@ fn field_value_for(draft: &Theme, edit_variant: VariantKind, field_id: &str) -> 
     }
 }
 
+/// Paths recorded by [`open_path_with_default_app`] while tests run
+/// (PR #159 finding G1): the test harness must not spawn desktop
+/// processes (`xdg-open` / `open` / `explorer`) — it records the
+/// requested path instead, so tests can assert on it.
+#[cfg(test)]
+static RECORDED_OPENS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The paths [`open_path_with_default_app`] recorded since the last
+/// [`clear_recorded_opens`], in call order. Test-only (PR #159 G1).
+#[cfg(test)]
+pub(crate) fn recorded_opens() -> Vec<PathBuf> {
+    RECORDED_OPENS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+/// Empties the [`RECORDED_OPENS`] log. Test-only (PR #159 G1).
+#[cfg(test)]
+pub(crate) fn clear_recorded_opens() {
+    RECORDED_OPENS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
+}
+
 /// Opens `path` with the OS default handler (REQ-004 — the themes
 /// folder and the theme file itself). A failed spawn is silent, the
-/// same contract as [`crate::app::pdf_flow`]'s reveal helper.
+/// same contract as [`crate::app::pdf_flow`]'s reveal helper. Under
+/// `#[cfg(test)]` the path is recorded in [`RECORDED_OPENS`] instead of
+/// spawned — `cargo test` must never launch desktop file-manager or
+/// editor processes on the host (PR #159 finding G1); see
+/// [`recorded_opens`].
 pub(crate) fn open_path_with_default_app(path: &Path) {
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = std::process::Command::new("open");
-        command.arg(path);
-        command
-    };
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("explorer");
-        command.arg(path.display().to_string());
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = std::process::Command::new("xdg-open");
-        command.arg(path);
-        command
-    };
-    let _ = command.spawn();
+    #[cfg(test)]
+    {
+        RECORDED_OPENS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(path.to_path_buf());
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = std::process::Command::new("open");
+            command.arg(path);
+            command
+        };
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut command = std::process::Command::new("explorer");
+            command.arg(path.display().to_string());
+            command
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path);
+            command
+        };
+        let _ = command.spawn();
+    }
 }
 
 // ---------------------------------------------------------------------------
