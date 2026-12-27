@@ -40,6 +40,7 @@ mod rendered;
 mod scroll_sync;
 mod surfaces;
 mod theme;
+mod theme_github;
 mod theme_manage;
 mod theme_state;
 mod ui_state;
