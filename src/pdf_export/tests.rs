@@ -712,6 +712,69 @@ fn tounicode_cmap_makes_cjk_extractable() {
     );
 }
 
+/// Issue #141 gatekeeper G1: every `beginbfchar … endbfchar` section
+/// holds at most 100 mappings (ISO 32000-1 §9.10.3 / Adobe TN #5014)
+/// — a pointable instance (32..=255) can carry up to 224 entries, so
+/// the CMap must emit them in 100-entry chunks instead of one block.
+#[test]
+fn to_unicode_bfchar_sections_respect_the_100_entry_limit() {
+    // 158 distinct pointable characters: printable ASCII (0x21..=0x7E,
+    // 94) plus Latin-1 letters (0xC0..=0xFF, 64) — far above the
+    // 100-entry section limit, all within the code-as-point range.
+    let mut source = String::new();
+    for code in 0x21u32..=0x7E {
+        if code == 0x5C {
+            // Markdown consumes a lone `\` as an escape character;
+            // `\\` renders one literal backslash.
+            source.push_str("\\\\");
+        } else {
+            source.push(char::from_u32(code).unwrap());
+        }
+    }
+    for code in 0xC0u32..=0xFF {
+        source.push(char::from_u32(code).unwrap());
+    }
+    source.push('\n');
+
+    let export = export_light(&source);
+    // Parse every bfchar section: declared count vs actual mapping
+    // lines, per section.
+    let mut sections: Vec<(usize, usize)> = Vec::new();
+    let mut current: Option<(usize, usize)> = None;
+    for line in inflated_str(&export.bytes).lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_suffix("beginbfchar") {
+            let declared: usize = rest
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("bfchar count {rest:?} is not a number"));
+            current = Some((declared, 0));
+        } else if t == "endbfchar" {
+            let (declared, actual) = current.take().expect("endbfchar without beginbfchar");
+            assert_eq!(
+                declared, actual,
+                "bfchar section declares {declared} entries but maps {actual}"
+            );
+            sections.push((declared, actual));
+        } else if current.is_some() && t.starts_with('<') {
+            current.as_mut().unwrap().1 += 1;
+        }
+    }
+    assert!(!sections.is_empty(), "no bfchar sections found");
+    for &(declared, _) in &sections {
+        assert!(
+            declared <= 100,
+            "bfchar section declares {declared} entries — the limit is 100"
+        );
+    }
+    let total: usize = sections.iter().map(|&(d, _)| d).sum();
+    assert_eq!(
+        total,
+        94 + 64,
+        "every distinct pointable character keeps exactly one mapping"
+    );
+}
+
 /// Issue #141 AC: strikethrough text is not underlined — the emitter
 /// draws exactly one rule for a `~~strike~~` paragraph (it used to
 /// draw two: `underline` leaked from `strike`).

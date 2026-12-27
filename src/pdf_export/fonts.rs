@@ -882,13 +882,20 @@ impl FontBook {
              <00> <FF>\n\
              endcodespacerange\n",
         );
-        cmap.push_str(&format!("{} beginbfchar\n", pairs.len()));
-        for &(ch, code) in pairs {
-            cmap.push_str(&format!("<{code:02X}> <{}>\n", utf16be_hex(ch)));
+        // Gatekeeper G1 (issue #141): a single `beginbfchar …
+        // endbfchar` section holds at most 100 mappings (ISO 32000-1
+        // §9.10.3, Adobe TN #5014), and the pointable instance can
+        // carry up to 224 entries (32..=255) — emit one section per
+        // 100-entry chunk so strict viewers never reject or truncate
+        // the CMap.
+        for chunk in pairs.chunks(100) {
+            cmap.push_str(&format!("{} beginbfchar\n", chunk.len()));
+            for &(ch, code) in chunk {
+                cmap.push_str(&format!("<{code:02X}> <{}>\n", utf16be_hex(ch)));
+            }
+            cmap.push_str("endbfchar\n");
         }
-        cmap.push_str(
-            "endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n",
-        );
+        cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
         let to_unicode = doc.add_stream("/Type /CMap", cmap.as_bytes());
 
         let (ascent, descent) = self.descriptor_metrics(key);
