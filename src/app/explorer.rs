@@ -55,11 +55,16 @@ pub(crate) const ROW_PAD_LEFT: f32 = 6.0;
 pub(crate) const EXTERNAL_DROP_EXPAND_DWELL: Duration = Duration::from_millis(600);
 
 impl SlateApp {
-    pub(crate) fn on_open_folder(&mut self, _: &OpenFolder, _window: &mut Window, cx: &mut Context<Self>) {
-        self.prompt_open_folder(cx);
+    pub(crate) fn on_open_folder(
+        &mut self,
+        _: &OpenFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_open_folder(window, cx);
     }
 
-    pub(crate) fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_open_folder(&mut self, window: &Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -67,16 +72,21 @@ impl SlateApp {
             prompt: Some("Open a folder".into()),
         });
         let entity = self.entity.clone();
-        cx.spawn(async move |_entity, cx| {
+        // Issue #142: the resolution is window-bound — the switch
+        // closes the open document (folding an inline block edit
+        // first), and `close_document` needs the `Window`. `spawn_in`
+        // ties the task to the spawning window: if the window is gone
+        // by resolution the update no-ops — with no window left there
+        // is no document pane to close either.
+        cx.spawn_in(window, async move |_entity, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(dir) = paths.first().cloned() {
-                    cx.update(|cx| {
+                    let _ = cx.update(|window, app| {
                         // Issue #113: the prompt's resolution routes
                         // through the dirty-document guard like the
-                        // File menu's recent rows — the async context
-                        // carries no `Window`, and the switch destroys
-                        // no buffer, so none is needed.
-                        let _ = entity.update(cx, |this, cx| this.request_switch_folder(dir, cx));
+                        // File menu's recent rows.
+                        let _ = entity
+                            .update(app, |this, cx| this.request_switch_folder(dir, window, cx));
                     });
                 }
             }
@@ -87,24 +97,56 @@ impl SlateApp {
     /// Issue #113: switch the workspace with the dirty-document guard
     /// (decision #12, extended): a dirty document confirms first via
     /// the unsaved-changes dialog; a clean or absent one switches at
-    /// once. The open document *survives* the switch — this confirmation
-    /// guards the context change, not a buffer replacement — so no
-    /// inline block edit is folded first (nothing is destroyed; the
-    /// check reads the buffer as it stands, unlike [`Self::on_quit`]).
-    /// Used by `Open Folder…` (explorer empty state, mode-bar shortcut,
-    /// and the File menu row) and the File menu's `Open Recent ▸` rows.
-    pub(crate) fn request_switch_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    /// once. Issue #142: the switch *closes* the open document — it
+    /// belongs to the old workspace — so an inline block edit is
+    /// folded into the buffer before the dirty check, exactly like
+    /// [`Self::on_close_file`]. Both resolutions run through
+    /// [`Self::switch_folder_now`]: the Proceed path here, and the
+    /// dialog's Save / Don't Save via `complete_close`. Used by
+    /// `Open Folder…` (explorer empty state, mode-bar shortcut, and
+    /// the File menu row), the File menu's `Open Recent ▸` rows, and
+    /// the explorer's recent rows.
+    pub(crate) fn request_switch_folder(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Issue #142: same fold-first contract as [`Self::on_close_file`]
+        // — the switch destroys the document, so the dirty check must
+        // see an open inline block edit folded into the buffer.
+        self.commit_block_edit(window, cx);
         match decide_close(
             CloseIntent::SwitchFolder(dir.clone()),
             self.document.is_some(),
             self.is_dirty(cx),
         ) {
-            CloseDecision::Proceed => self.set_workspace_root(dir, cx),
+            CloseDecision::Proceed => self.switch_folder_now(dir, window, cx),
             CloseDecision::Confirm(_) => {
                 self.pending_close = Some(PendingClose::SwitchFolder(dir));
                 cx.notify();
             }
         }
+    }
+
+    /// Issue #142: carry out an approved (or unguarded) workspace
+    /// switch: close the open document first — it belongs to the old
+    /// workspace — dismiss the document-bound PDF export popover, then
+    /// scan and reset the workspace state for the new root.
+    /// [`Self::close_document`] folds an open block edit and clears
+    /// the zoom viewer and the queued fragment/line targets itself.
+    pub(crate) fn switch_folder_now(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_document(window, cx);
+        // The PDF export popover (issue #134) is document-bound; the
+        // document's close path does not own it, so the switch
+        // dismisses it here.
+        self.pdf_menu_open = false;
+        self.set_workspace_root(dir, cx);
     }
 
     pub(crate) fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -202,8 +244,8 @@ impl SlateApp {
                     .underline()
                     .cursor_pointer()
                     .child(EXPLORER_EMPTY_ACTION)
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.prompt_open_folder(cx))
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.prompt_open_folder(window, cx))
                     }),
             );
         if !self.recent.is_empty() {
@@ -1019,10 +1061,14 @@ fn recent_row(folder: PathBuf, entity: Entity<SlateApp>, colors: ThemeColors) ->
         .flex()
         .flex_col()
         .cursor_pointer()
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             entity.update(cx, |this, cx| {
                 if folder.is_dir() {
-                    this.set_workspace_root(folder.clone(), cx);
+                    // Issue #142: route through the guarded switch
+                    // like every other folder-open path — the empty
+                    // state can hold an open document, and it closes
+                    // with the switch.
+                    this.request_switch_folder(folder.clone(), window, cx);
                 } else {
                     // Issue #63: gone from disk — drop it and persist.
                     this.recent.remove(&folder);

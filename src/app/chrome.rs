@@ -217,13 +217,12 @@ impl SlateApp {
             PendingClose::SwitchTo(path) => self.open_file(path, window, cx),
             PendingClose::Quit => cx.quit(),
             // Issue #113: Close File and the workspace switch resolve
-            // through the same dialog. `close_document` folds an open
-            // block edit itself; the folder switch keeps the document
-            // open — nothing is destroyed, so the fold-first contract
-            // does not apply here (`request_switch_folder` decided on
-            // the buffer as it stands).
+            // through the same dialog. Issue #142: the folder switch
+            // destroys the document — `switch_folder_now` closes it
+            // (folding an open block edit first, like
+            // `close_document` does) before the workspace rescans.
             PendingClose::CloseDocument => self.close_document(window, cx),
-            PendingClose::SwitchFolder(dir) => self.set_workspace_root(dir, cx),
+            PendingClose::SwitchFolder(dir) => self.switch_folder_now(dir, window, cx),
         }
     }
 

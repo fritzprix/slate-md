@@ -157,17 +157,18 @@ impl SlateApp {
 
         // Open Folder… — the Ctrl/⌘O contract; the OS prompt's
         // resolution routes through `request_switch_folder`, so a dirty
-        // document confirms before the workspace changes.
+        // document confirms before the workspace changes, and the open
+        // document closes with the switch (issue #142).
         let entity = self.entity.clone();
         panel = panel.child(file_menu_row(
             "file-menu-open-folder",
             EXPLORER_EMPTY_ACTION,
             &c,
             true,
-            Some(Box::new(move |_, cx| {
+            Some(Box::new(move |window, cx| {
                 entity.update(cx, |this, cx| {
                     this.close_file_menu(cx);
-                    this.prompt_open_folder(cx);
+                    this.prompt_open_folder(window, cx);
                 });
             })),
         ));
@@ -390,11 +391,11 @@ fn recent_folder_row(
         .cursor_pointer()
         .text_sm()
         .hover(|style| style.bg(rgb(c.hover_wash)))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             row_entity.update(cx, |this, cx| {
                 if row_target.is_dir() {
                     this.close_file_menu(cx);
-                    this.request_switch_folder(row_target.clone(), cx);
+                    this.request_switch_folder(row_target.clone(), window, cx);
                 } else {
                     // Issue #63: gone from disk — drop it and persist.
                     this.recent.remove(&row_target);

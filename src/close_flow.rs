@@ -52,8 +52,9 @@ pub enum CloseIntent {
     Quit,
     /// Close the current document (issue #113).
     CloseDocument,
-    /// Switch the workspace to this folder (issue #113); the open
-    /// document survives the switch.
+    /// Switch the workspace to this folder (issue #113). Issue
+    /// #142: the switch closes the open document — it belongs to the
+    /// old workspace — once the dirty guard resolves.
     SwitchFolder(PathBuf),
 }
 
@@ -101,7 +102,8 @@ pub enum PendingClose {
     /// Close the document once confirmed (issue #113).
     CloseDocument,
     /// Switch the workspace folder once confirmed (issue #113); the
-    /// document survives the switch.
+    /// resolution closes the open document before switching
+    /// (issue #142).
     SwitchFolder(PathBuf),
 }
 
