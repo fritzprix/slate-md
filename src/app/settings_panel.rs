@@ -6,7 +6,8 @@
 //! bar owns that switch), theme rows carry Edit / Duplicate & Edit /
 //! Export / Delete / Update, and the collapsible `Theme Files & Import`
 //! subsection hosts Import, GitHub install, folder/editor access,
-//! Rescan, and status feedback.
+//! Rescan, and invalid-file feedback. Status messages from every
+//! Settings action render even while that subsection is collapsed.
 //!
 //! The panel is a plain in-flow child of the body row (`app.rs`'s
 //! `render`): no backdrop, no click catcher, no dimming — the document
@@ -313,19 +314,19 @@ impl SlateApp {
         if let Some(section) = github_section {
             panel = panel.child(section);
         }
+        if let Some(message) = message {
+            panel = panel.child(
+                div()
+                    .id("settings-message")
+                    .debug_selector(|| "settings-message".to_string())
+                    .px_2()
+                    .py(px(2.))
+                    .text_xs()
+                    .text_color(rgb(c.accent))
+                    .child(message),
+            );
+        }
         if files_open {
-            if let Some(message) = message {
-                panel = panel.child(
-                    div()
-                        .id("settings-message")
-                        .debug_selector(|| "settings-message".to_string())
-                        .px_2()
-                        .py(px(2.))
-                        .text_xs()
-                        .text_color(rgb(c.accent))
-                        .child(message),
-                );
-            }
             for (index, file) in invalid.iter().enumerate() {
                 let name = file
                     .path

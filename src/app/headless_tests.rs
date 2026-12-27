@@ -3165,6 +3165,42 @@ fn customizer_replaces_settings_slot(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("theme-customizer-panel").is_some());
     assert!(cx.debug_bounds("settings-panel").is_none());
 }
+
+/// Gatekeeper G1 on issue #172: Themes-section actions (`Delete`,
+/// `Export…`, `Update`) write `settings_message`, which must stay
+/// visible while `Theme Files & Import` is collapsed.
+#[gpui::test]
+fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("zebra", "Zebra", "#111111");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    assert!(
+        cx.debug_bounds("settings-import").is_none(),
+        "Theme Files & Import starts collapsed"
+    );
+    assert!(cx.debug_bounds("settings-message").is_none());
+
+    click_probe(cx, "settings-delete-zebra");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Deleted zebra"), "message: {message}");
+    assert!(
+        cx.debug_bounds("settings-message").is_some(),
+        "Themes-section feedback must render while Theme Files & Import is collapsed"
+    );
+    assert!(
+        cx.debug_bounds("settings-import").is_none(),
+        "Delete must not expand Theme Files & Import"
+    );
+}
 // ----- issue #113: the in-window File menu ----------------------------
 //
 // Probe mechanics: the menu bar row (`menu-bar`), the `File` trigger
