@@ -730,6 +730,85 @@ mod tests {
         DiagramTheme::from_palette(&crate::markdown_render::Palette::light())
     }
 
+    /// Issue #165: the dark palette's theme, so the showcase guard
+    /// covers both variants.
+    fn dark_theme() -> DiagramTheme {
+        DiagramTheme::from_palette(&crate::markdown_render::Palette::dark())
+    }
+
+    /// Count `$$` delimiters in `src`, ignoring fenced and inline
+    /// code so documentation mentions of the syntax do not inflate the
+    /// total. Issue #165: every remaining pair must parse into a
+    /// [`SurfaceKind::MathDisplay`] surface.
+    fn display_math_delimiter_pairs(src: &str) -> usize {
+        let mut delimiters = 0usize;
+        let mut in_fence = false;
+        let mut fence_ticks = 0usize;
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            let ticks = trimmed.chars().take_while(|c| *c == '`').count();
+            if ticks >= 3 {
+                if in_fence {
+                    if ticks >= fence_ticks {
+                        in_fence = false;
+                        fence_ticks = 0;
+                    }
+                } else {
+                    in_fence = true;
+                    fence_ticks = ticks;
+                }
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            delimiters += dollar_delimiters_outside_inline_code(line);
+        }
+        delimiters
+    }
+
+    fn dollar_delimiters_outside_inline_code(line: &str) -> usize {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut count = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - start;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        let close_start = i;
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                        if i - close_start == ticks {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    // Unclosed inline code: treat the rest of the line as code.
+                    break;
+                }
+                continue;
+            }
+            if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                count += 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        count
+    }
+
     fn settle_with(engine: &mut SurfaceEngine, blocks: &[Block], theme: &DiagramTheme) -> Surfaces {
         for _ in 0..SETTLE_ITERATIONS {
             engine.ensure_requests(blocks, theme);
@@ -1081,12 +1160,23 @@ mod tests {
             plantuml.len()
         );
 
-        let theme = light_theme();
-        let mut engine = SurfaceEngine::new();
-        let snap = settle_with(&mut engine, &blocks, &theme);
-        engine.take_done();
+        let math_display = surfaces
+            .iter()
+            .filter(|(kind, _)| *kind == SurfaceKind::MathDisplay)
+            .count();
+        let delimiters = display_math_delimiter_pairs(&src);
+        assert_eq!(
+            delimiters % 2,
+            0,
+            "docs/showcase.md has an unpaired $$ delimiter ({delimiters} found)"
+        );
+        assert_eq!(
+            math_display * 2,
+            delimiters,
+            "every $$ pair in docs/showcase.md must parse into MathDisplay \
+             (found {math_display} MathDisplay surfaces, {delimiters} $$ delimiters)"
+        );
 
-        let mut failed: Vec<(String, String)> = Vec::new();
         let snippet = |s: &str| -> String {
             let flat = s.replace('\n', "\\n");
             if flat.chars().count() > 90 {
@@ -1095,49 +1185,58 @@ mod tests {
                 flat
             }
         };
-        for (kind, source) in &surfaces {
-            match snap.view(*kind, source) {
-                RenderView::Image(bytes) if !bytes.is_empty() => {}
-                RenderView::Image(_) => failed.push((
-                    format!("{kind:?} {}", snippet(source)),
-                    "empty PNG".to_string(),
-                )),
-                RenderView::Failed(msg) => {
-                    failed.push((format!("{kind:?} {}", snippet(source)), msg))
-                }
-                RenderView::Pending => {
-                    failed.push((format!("{kind:?} {}", snippet(source)), "still pending".into()))
+
+        for (label, theme) in [("light", light_theme()), ("dark", dark_theme())] {
+            let mut engine = SurfaceEngine::new();
+            let snap = settle_with(&mut engine, &blocks, &theme);
+            engine.take_done();
+
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (kind, source) in &surfaces {
+                match snap.view(*kind, source) {
+                    RenderView::Image(bytes) if !bytes.is_empty() => {}
+                    RenderView::Image(_) => failed.push((
+                        format!("{label} {kind:?} {}", snippet(source)),
+                        "empty PNG".to_string(),
+                    )),
+                    RenderView::Failed(msg) => {
+                        failed.push((format!("{label} {kind:?} {}", snippet(source)), msg))
+                    }
+                    RenderView::Pending => failed.push((
+                        format!("{label} {kind:?} {}", snippet(source)),
+                        "still pending".into(),
+                    )),
                 }
             }
-        }
 
-        let mut degraded = Vec::new();
-        for source in &plantuml {
-            match crate::plantuml::render_native_themed(source, &theme) {
-                Ok(bytes) if !bytes.is_empty() => {}
-                Ok(_) => failed.push(("PlantUML".into(), "empty PNG".into())),
-                Err(reason) => {
-                    if reason.contains("does not implement") {
-                        degraded.push(reason);
-                    } else {
-                        failed.push(("PlantUML".into(), reason));
+            let mut degraded = Vec::new();
+            for source in &plantuml {
+                match crate::plantuml::render_native_themed(source, &theme) {
+                    Ok(bytes) if !bytes.is_empty() => {}
+                    Ok(_) => failed.push((format!("{label} PlantUML"), "empty PNG".into())),
+                    Err(reason) => {
+                        if reason.contains("does not implement") {
+                            degraded.push(reason);
+                        } else {
+                            failed.push((format!("{label} PlantUML"), reason));
+                        }
                     }
                 }
             }
-        }
 
-        println!(
-            "showcase: {} mermaid/math surfaces + {} plantuml fences, {} native-miss (JVM path)",
-            surfaces.len(),
-            plantuml.len(),
-            degraded.len()
-        );
-        for reason in &degraded {
-            println!("  JVM-fallback family: {reason}");
+            println!(
+                "showcase ({label}): {} mermaid/math surfaces + {} plantuml fences, {} native-miss (JVM path)",
+                surfaces.len(),
+                plantuml.len(),
+                degraded.len()
+            );
+            for reason in &degraded {
+                println!("  JVM-fallback family: {reason}");
+            }
+            assert!(
+                failed.is_empty(),
+                "showcase surfaces failed to render under {label}: {failed:#?}"
+            );
         }
-        assert!(
-            failed.is_empty(),
-            "showcase surfaces failed to render: {failed:#?}"
-        );
     }
 }
