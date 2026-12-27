@@ -1024,4 +1024,120 @@ mod tests {
             RenderView::Image(light_math)
         );
     }
+
+    // ----- docs/showcase.md guard -----
+
+    /// Every PlantUML fence in a parsed document, at any nesting
+    /// (Mirrors [`collect_surfaces`], which covers Mermaid and math).
+    fn collect_plantuml_fences(blocks: &[Block], out: &mut Vec<String>) {
+        for block in blocks {
+            match block {
+                Block::CodeBlock { info, text, .. }
+                    if crate::plantuml::is_plantuml(info.as_deref()) =>
+                {
+                    out.push(text.clone());
+                }
+                Block::BlockQuote { children, .. } => collect_plantuml_fences(children, out),
+                Block::List { items, .. } => {
+                    for item in items {
+                        collect_plantuml_fences(&item.blocks, out);
+                    }
+                }
+                Block::Table { rows, .. } => {
+                    for row in rows {
+                        for cell in &row.cells {
+                            collect_plantuml_fences(&cell.blocks, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `docs/showcase.md` is the shipped feature demo: every Mermaid,
+    /// PlantUML, and math surface in it must render offline with the
+    /// real engines, so the document never shows a broken block.
+    /// PlantUML families `plantuml-core` does not implement are the
+    /// documented JVM-fallback case and are reported, not failed.
+    #[test]
+    fn showcase_document_renders_every_surface_offline() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/showcase.md");
+        let src = std::fs::read_to_string(path).expect("docs/showcase.md must exist");
+        let blocks = parse(&src);
+
+        let mut surfaces = Vec::new();
+        collect_surfaces(&blocks, &mut surfaces);
+        let mut plantuml = Vec::new();
+        collect_plantuml_fences(&blocks, &mut plantuml);
+        assert!(
+            surfaces.len() >= 10,
+            "expected the showcase's mermaid/math surfaces, found {}",
+            surfaces.len()
+        );
+        assert!(
+            plantuml.len() >= 8,
+            "expected the showcase's plantuml fences, found {}",
+            plantuml.len()
+        );
+
+        let theme = light_theme();
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_with(&mut engine, &blocks, &theme);
+        engine.take_done();
+
+        let mut failed: Vec<(String, String)> = Vec::new();
+        let snippet = |s: &str| -> String {
+            let flat = s.replace('\n', "\\n");
+            if flat.chars().count() > 90 {
+                format!("{}…", flat.chars().take(90).collect::<String>())
+            } else {
+                flat
+            }
+        };
+        for (kind, source) in &surfaces {
+            match snap.view(*kind, source) {
+                RenderView::Image(bytes) if !bytes.is_empty() => {}
+                RenderView::Image(_) => failed.push((
+                    format!("{kind:?} {}", snippet(source)),
+                    "empty PNG".to_string(),
+                )),
+                RenderView::Failed(msg) => {
+                    failed.push((format!("{kind:?} {}", snippet(source)), msg))
+                }
+                RenderView::Pending => {
+                    failed.push((format!("{kind:?} {}", snippet(source)), "still pending".into()))
+                }
+            }
+        }
+
+        let mut degraded = Vec::new();
+        for source in &plantuml {
+            match crate::plantuml::render_native_themed(source, &theme) {
+                Ok(bytes) if !bytes.is_empty() => {}
+                Ok(_) => failed.push(("PlantUML".into(), "empty PNG".into())),
+                Err(reason) => {
+                    if reason.contains("does not implement") {
+                        degraded.push(reason);
+                    } else {
+                        failed.push(("PlantUML".into(), reason));
+                    }
+                }
+            }
+        }
+
+        println!(
+            "showcase: {} mermaid/math surfaces + {} plantuml fences, {} native-miss (JVM path)",
+            surfaces.len(),
+            plantuml.len(),
+            degraded.len()
+        );
+        for reason in &degraded {
+            println!("  JVM-fallback family: {reason}");
+        }
+        assert!(
+            failed.is_empty(),
+            "showcase surfaces failed to render: {failed:#?}"
+        );
+    }
 }
