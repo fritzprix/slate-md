@@ -498,6 +498,10 @@ impl SlateApp {
             let on = kind == active;
             div()
                 .id(format!("variant-cell-{}", kind.as_str()))
+                .debug_selector(move || match kind {
+                    crate::theme::VariantKind::Light => "variant-cell-light".to_string(),
+                    crate::theme::VariantKind::Dark => "variant-cell-dark".to_string(),
+                })
                 .flex()
                 .items_center()
                 .justify_center()

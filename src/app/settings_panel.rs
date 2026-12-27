@@ -1,48 +1,99 @@
-//! Issue #100: the right-side Settings panel — Reading width, Theme,
-//! and Light/Dark controls in one flex row beside the document.
+//! Issue #100: the right-side Settings panel — Reading width and Theme
+//! controls in one flex row beside the document.
+//!
+//! Issue #172 rebuilds the panel as the theme-management hub: `Reading`
+//! and `Themes` are visually separated, `Light / Dark` is gone (the top
+//! bar owns that switch), theme rows carry Edit / Duplicate & Edit /
+//! Export / Delete / Update, and the collapsible `Theme Files & Import`
+//! subsection hosts Import, GitHub install, folder/editor access,
+//! Rescan, and status feedback.
 //!
 //! The panel is a plain in-flow child of the body row (`app.rs`'s
 //! `render`): no backdrop, no click catcher, no dimming — the document
 //! stays visible and usable next to it (issue #100 goal). The `⚙`
 //! button in the mode bar's right slot (`chrome.rs`) toggles it, and
 //! Escape closes it through `CancelMenu` (`app.rs`'s `on_cancel_menu`).
-//!
-//! Every row calls an existing contract handler: `set_reading_width`
-//! (issue #97 — preset + `ui-state.toml`), `select_theme` (issue #91 —
-//! slot + repaint + `theme-state.toml`), and `set_variant` (issue #82 —
-//! `Theme::change` + editor overrides + state). Import, duplicate,
-//! export, delete, and rescan stay in the Themes picker (out of scope).
+//! Settings and the Theme Customizer share one right-side slot
+//! (REQ-004): opening the customizer closes Settings.
 
 use super::*;
+use crate::theme::Theme;
 use crate::theme_manage;
 use crate::theme_presets;
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px, rgb,
+};
 
 impl SlateApp {
     /// Issue #100 item 1: the `⚙` button handler — toggles the panel.
     /// Opening runs the same themes-dir rescan the picker runs when it
-    /// opens (issue #91, [`SlateApp::open_theme_menu`]) so the theme
-    /// rows reflect freshly imported or renamed files; an unresolvable
-    /// dir leaves the list empty and the built-in row still works.
+    /// opens so the theme rows reflect freshly imported or renamed
+    /// files. Issue #172 (REQ-004): while the Theme Customizer occupies
+    /// the right-side slot, `⚙` is a no-op so unsaved edits are never
+    /// discarded silently.
     pub(crate) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_open = !self.settings_open;
-        if self.settings_open {
-            self.settings_themes = match theme_manage::themes_dir() {
-                Some(dir) => theme_manage::rescan(&dir).themes,
-                None => Vec::new(),
-            };
+        if self.theme_customizer.is_some() {
+            return;
         }
+        if self.settings_open {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(cx);
+        }
+    }
+
+    /// Issue #172: open Settings and rescan the themes dir. A no-op
+    /// when the customizer already holds the right-side slot.
+    pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.theme_customizer.is_some() {
+            return;
+        }
+        self.settings_open = true;
+        self.refresh_settings_lists();
         cx.notify();
     }
 
-    /// Issue #100 item 3: the panel itself — three sections of
-    /// selectable rows. The active choice of each section carries the
-    /// accent `✓` marker; every row is a `debug_selector` probe for the
-    /// headless tests (issue #100 item 5).
+    /// Issue #172: close Settings and drop the GitHub install form that
+    /// lives inside it. An in-flight fetch's result is dropped when it
+    /// lands.
+    pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open && self.github_install.is_none() {
+            return;
+        }
+        self.settings_open = false;
+        self.github_install = None;
+        cx.notify();
+    }
+
+    /// Rescan user themes and invalid files into the Settings lists.
+    fn refresh_settings_lists(&mut self) {
+        match theme_manage::themes_dir() {
+            Some(dir) => {
+                let out = theme_manage::rescan(&dir);
+                self.settings_themes = out.themes;
+                self.settings_invalid = out.invalid;
+            }
+            None => {
+                self.settings_themes = Vec::new();
+                self.settings_invalid = Vec::new();
+            }
+        }
+    }
+
+    /// Issue #172: expand or collapse `Theme Files & Import`.
+    pub(crate) fn toggle_settings_files(&mut self, cx: &mut Context<Self>) {
+        self.settings_files_open = !self.settings_files_open;
+        cx.notify();
+    }
+
+    /// Issue #100 item 3 / issue #172: the panel itself. Reading and
+    /// Themes are separated by headers, captions, and a divider. Active
+    /// choices keep the accent `✓` marker. Every interactive row is a
+    /// `debug_selector` probe for the headless tests.
     pub(crate) fn settings_panel(&self, cx: &App) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
         let selected_theme = crate::theme::active_user_theme().map(|theme| theme.id);
-        let variant = editor_theme::active_variant(cx);
 
         // ----- Reading width (the issue #97 setter) -----------------
         let mut width_rows = Vec::new();
@@ -64,31 +115,52 @@ impl SlateApp {
             ));
         }
 
-        // ----- Theme (the issue #91 selection contract) -------------
+        // ----- Themes -----------------------------------------------
+        let new_entity = entity.clone();
+        let new_theme_row = settings_action_row(
+            "settings-theme-new",
+            "+ New Theme",
+            &c,
+            Box::new(move |window, cx| {
+                new_entity.update(cx, |this, cx| this.new_theme(window, cx))
+            }),
+        );
+
         let mut theme_rows = Vec::new();
         let builtin_entity = entity.clone();
-        theme_rows.push(settings_row(
-            "settings-theme-builtin".to_string(),
+        let builtin_dup_entity = entity.clone();
+        theme_rows.push(settings_theme_row(
+            "settings-theme-builtin",
             "Built-in",
             selected_theme.is_none(),
             &c,
             Box::new(move |_, cx| {
                 builtin_entity.update(cx, |this, cx| this.select_theme(None, cx))
             }),
+            vec![settings_theme_action(
+                "settings-theme-builtin-duplicate-edit",
+                "Duplicate & Edit",
+                &c,
+                Box::new(move |window, cx| {
+                    builtin_dup_entity.update(cx, |this, cx| {
+                        let kind = editor_theme::active_variant(cx);
+                        this.duplicate_and_edit_builtin(kind, window, cx)
+                    })
+                }),
+            )],
         ));
-        // Issue #158 (REQ-008): the four built-in presets — one-click
-        // selection through the same `select_theme` contract (its
-        // preset branch resolves the id from the compiled-in registry);
-        // the active preset carries the accent `✓` like every other
-        // row. Duplicating/exporting a preset stays in the Themes
-        // picker (the preset rows' `Duplicate`/`Export…` actions).
+
         for preset in theme_presets::builtin_presets() {
             let id = preset.id.clone();
             let active = selected_theme.as_deref() == Some(preset.id.as_str());
             let label = preset.name.clone();
             let row_entity = entity.clone();
             let click_id = id.clone();
-            theme_rows.push(settings_row(
+            let dup_entity = entity.clone();
+            let dup_id = id.clone();
+            let export_entity = entity.clone();
+            let export_id = id.clone();
+            theme_rows.push(settings_theme_row(
                 format!("settings-theme-{id}"),
                 &label,
                 active,
@@ -96,58 +168,109 @@ impl SlateApp {
                 Box::new(move |_, cx| {
                     row_entity.update(cx, |this, cx| this.select_theme(Some(click_id.clone()), cx))
                 }),
+                vec![
+                    settings_theme_action(
+                        format!("settings-duplicate-{id}"),
+                        "Duplicate & Edit",
+                        &c,
+                        Box::new(move |window, cx| {
+                            dup_entity.update(cx, |this, cx| {
+                                this.duplicate_and_edit_preset(dup_id.clone(), window, cx)
+                            })
+                        }),
+                    ),
+                    settings_theme_action(
+                        format!("settings-export-{id}"),
+                        "Export…",
+                        &c,
+                        Box::new(move |_, cx| {
+                            export_entity.update(cx, |this, cx| {
+                                this.prompt_export_preset(export_id.clone(), cx)
+                            })
+                        }),
+                    ),
+                ],
             ));
         }
+
         for theme in &self.settings_themes {
-            let id = theme.id.clone();
-            let active = selected_theme.as_deref() == Some(theme.id.as_str());
-            let label = theme.name.clone();
-            let row_entity = entity.clone();
-            let click_id = id.clone();
-            theme_rows.push(settings_row(
-                format!("settings-theme-{id}"),
-                &label,
-                active,
+            theme_rows.push(self.settings_user_theme_row(theme, selected_theme.as_deref(), &c));
+        }
+
+        let files_entity = entity.clone();
+        let files_open = self.settings_files_open;
+        let files_header = settings_action_row(
+            "settings-files-toggle",
+            if files_open {
+                "▾ Theme Files & Import"
+            } else {
+                "▸ Theme Files & Import"
+            },
+            &c,
+            Box::new(move |_, cx| {
+                files_entity.update(cx, |this, cx| this.toggle_settings_files(cx))
+            }),
+        );
+
+        let mut files_body = Vec::new();
+        if files_open {
+            let import_entity = entity.clone();
+            files_body.push(settings_action_row(
+                "settings-import",
+                "Import…",
                 &c,
                 Box::new(move |_, cx| {
-                    row_entity.update(cx, |this, cx| this.select_theme(Some(click_id.clone()), cx))
+                    import_entity.update(cx, |this, cx| this.prompt_import_theme(cx))
                 }),
             ));
-        }
-
-        // ----- Customize… (issue #148, REQ-004: the settings-panel
-        // entry point — the committed user theme opens in the live
-        // customizer; the built-in goes through Duplicate & Edit) -----
-        let customize_entity = entity.clone();
-        theme_rows.push(settings_row(
-            "settings-theme-customize".to_string(),
-            "Customize…",
-            false,
-            &c,
-            Box::new(move |window, cx| {
-                customize_entity.update(cx, |this, cx| this.customize_active_theme(window, cx))
-            }),
-        ));
-
-        // ----- Light/Dark (the issue #82 switch contract) -----------
-        let mut variant_rows = Vec::new();
-        for kind in [VariantKind::Light, VariantKind::Dark] {
-            let row_entity = entity.clone();
-            variant_rows.push(settings_row(
-                format!("settings-variant-{}", kind.as_str()),
-                kind.as_str(),
-                kind == variant,
+            let github_entity = entity.clone();
+            files_body.push(settings_action_row(
+                "settings-github-install",
+                "Install from GitHub…",
                 &c,
-                Box::new(move |_, cx| row_entity.update(cx, |this, cx| this.set_variant(kind, cx))),
+                Box::new(move |window, cx| {
+                    github_entity.update(cx, |this, cx| this.open_github_install(window, cx))
+                }),
+            ));
+            let folder_entity = entity.clone();
+            files_body.push(settings_action_row(
+                "settings-open-folder",
+                "Open Themes Folder",
+                &c,
+                Box::new(move |_, cx| {
+                    folder_entity.update(cx, |this, cx| this.open_themes_folder(cx))
+                }),
+            ));
+            let external_entity = entity.clone();
+            files_body.push(settings_action_row(
+                "settings-open-external",
+                "Open in External Editor",
+                &c,
+                Box::new(move |_, cx| {
+                    external_entity.update(cx, |this, cx| this.open_theme_file_externally(cx))
+                }),
+            ));
+            let rescan_entity = entity.clone();
+            files_body.push(settings_action_row(
+                "settings-rescan",
+                "Rescan",
+                &c,
+                Box::new(move |_, cx| rescan_entity.update(cx, |this, cx| this.rescan_themes(cx))),
             ));
         }
 
-        div()
+        let github_section = if files_open {
+            self.github_install_section()
+        } else {
+            None
+        };
+
+        let message = self.settings_message.clone();
+        let invalid = self.settings_invalid.clone();
+
+        let mut panel = div()
             .id("settings-panel")
             .debug_selector(|| "settings-panel".to_string())
-            // The row child: a fixed ~300px column that flex never
-            // shrinks, wearing the explorer's hairline on its left
-            // edge (the explorer pane mirrors it on the right).
             .flex_none()
             .w(px(300.))
             .flex()
@@ -167,33 +290,182 @@ impl SlateApp {
                     .text_sm()
                     .child("Settings"),
             )
-            .child(settings_section("Reading width", &c))
+            .child(settings_section(
+                "settings-section-reading",
+                "Reading",
+                "Column width for the rendered document.",
+                &c,
+            ))
             .children(width_rows)
-            .child(settings_section("Theme", &c))
+            .child(settings_divider(&c))
+            .child(settings_section(
+                "settings-section-themes",
+                "Themes",
+                "Select a theme, or create and edit copies.",
+                &c,
+            ))
+            .child(new_theme_row)
             .children(theme_rows)
-            .child(settings_section("Light / Dark", &c))
-            .children(variant_rows)
-            .into_any_element()
+            .child(settings_divider(&c))
+            .child(files_header)
+            .children(files_body);
+
+        if let Some(section) = github_section {
+            panel = panel.child(section);
+        }
+        if files_open {
+            if let Some(message) = message {
+                panel = panel.child(
+                    div()
+                        .id("settings-message")
+                        .debug_selector(|| "settings-message".to_string())
+                        .px_2()
+                        .py(px(2.))
+                        .text_xs()
+                        .text_color(rgb(c.accent))
+                        .child(message),
+                );
+            }
+            for (index, file) in invalid.iter().enumerate() {
+                let name = file
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                let selector = format!("settings-invalid-{index}");
+                panel = panel.child(
+                    div()
+                        .id(selector.clone())
+                        .debug_selector(move || selector.clone())
+                        .px_2()
+                        .py(px(1.))
+                        .text_xs()
+                        .text_color(rgb(c.muted))
+                        .child(format!("{name}: {}", file.errors.join("; "))),
+                );
+            }
+        }
+
+        let _ = cx;
+        panel.into_any_element()
+    }
+
+    /// One user-theme row in Settings: the name selects, and the row
+    /// carries Edit / Export / Delete, plus Update when the theme has a
+    /// GitHub `[source]`.
+    fn settings_user_theme_row(
+        &self,
+        theme: &Theme,
+        selected_theme: Option<&str>,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let id = theme.id.clone();
+        let active = selected_theme == Some(theme.id.as_str());
+        let label = theme.name.clone();
+        let row_entity = self.entity.clone();
+        let click_id = id.clone();
+        let edit_entity = self.entity.clone();
+        let edit_id = id.clone();
+        let export_entity = self.entity.clone();
+        let export_id = id.clone();
+        let delete_entity = self.entity.clone();
+        let delete_id = id.clone();
+        let mut actions = vec![
+            settings_theme_action(
+                format!("settings-edit-{id}"),
+                "Edit",
+                c,
+                Box::new(move |window, cx| {
+                    edit_entity.update(cx, |this, cx| this.edit_theme(edit_id.clone(), window, cx))
+                }),
+            ),
+            settings_theme_action(
+                format!("settings-export-{id}"),
+                "Export…",
+                c,
+                Box::new(move |_, cx| {
+                    export_entity.update(cx, |this, cx| {
+                        this.prompt_export_theme(export_id.clone(), cx)
+                    })
+                }),
+            ),
+            settings_theme_action(
+                format!("settings-delete-{id}"),
+                "Delete",
+                c,
+                Box::new(move |_, cx| {
+                    delete_entity.update(cx, |this, cx| this.delete_theme(delete_id.clone(), cx))
+                }),
+            ),
+        ];
+        if theme_has_github_source(theme) {
+            let update_entity = self.entity.clone();
+            let update_id = id.clone();
+            let updating = self.theme_updating.as_deref() == Some(theme.id.as_str());
+            actions.insert(
+                1,
+                settings_theme_action(
+                    format!("settings-update-{id}"),
+                    if updating { "Updating…" } else { "Update" },
+                    c,
+                    Box::new(move |_, cx| {
+                        update_entity
+                            .update(cx, |this, cx| this.update_theme(update_id.clone(), cx))
+                    }),
+                ),
+            );
+        }
+        settings_theme_row(
+            format!("settings-theme-{id}"),
+            &label,
+            active,
+            c,
+            Box::new(move |_, cx| {
+                row_entity.update(cx, |this, cx| this.select_theme(Some(click_id.clone()), cx))
+            }),
+            actions,
+        )
     }
 }
 
-/// Issue #100 item 3: one muted section label.
-fn settings_section(label: &str, c: &ThemeColors) -> AnyElement {
+/// Issue #100 item 3 / issue #172: one section header with a short
+/// caption describing the controls under it.
+fn settings_section(id: &'static str, label: &str, caption: &str, c: &ThemeColors) -> AnyElement {
     div()
+        .id(id)
+        .debug_selector(move || id.to_string())
         .px_2()
         .pt(px(8.))
         .pb(px(2.))
-        .text_xs()
-        .text_color(rgb(c.muted))
-        .child(label.to_string())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(c.ink))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(c.muted))
+                .child(caption.to_string()),
+        )
+        .into_any_element()
+}
+
+/// A hairline divider between Settings sections.
+fn settings_divider(c: &ThemeColors) -> AnyElement {
+    div()
+        .id("settings-divider")
+        .h(px(1.))
+        .my_2()
+        .bg(rgb(c.hairline))
         .into_any_element()
 }
 
 /// Issue #100 item 3: one selectable row — the label on the left, an
-/// accent `✓` marker when the row is the active choice. Styled after
-/// the picker's rows (issue #91): ink text, subtle hover wash. The
-/// `on_click` box captures its own entity clone, so every row stays
-/// independent of the builder's borrow of `self`.
+/// accent `✓` marker when the row is the active choice.
 fn settings_row(
     id: String,
     label: &str,
@@ -220,6 +492,98 @@ fn settings_row(
         })
         .child(label.to_string())
         .when(active, |row| row.child("✓"))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// A theme row: the name selects, action buttons sit on the right, and
+/// the active choice keeps the accent marker on the name.
+fn settings_theme_row(
+    id: impl Into<String>,
+    label: &str,
+    active: bool,
+    c: &ThemeColors,
+    on_select: Box<dyn Fn(&mut Window, &mut App)>,
+    actions: Vec<AnyElement>,
+) -> AnyElement {
+    let id = id.into();
+    let selector = id.clone();
+    let name_id = format!("{id}-name");
+    let name_selector = name_id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .px_2()
+        .py(px(4.))
+        .rounded_sm()
+        .text_xs()
+        .text_color(rgb(if active { c.accent } else { c.ink }))
+        .child(
+            div()
+                .id(name_id)
+                .debug_selector(move || name_selector.clone())
+                .flex_1()
+                .overflow_x_hidden()
+                .cursor_pointer()
+                .child(if active {
+                    format!("{label} ✓")
+                } else {
+                    label.to_string()
+                })
+                .on_click(move |_, window, cx| on_select(window, cx)),
+        )
+        .children(actions)
+        .into_any_element()
+}
+
+/// One compact action button on a Settings theme row.
+fn settings_theme_action(
+    id: impl Into<String>,
+    label: &str,
+    c: &ThemeColors,
+    on_click: Box<dyn Fn(&mut Window, &mut App)>,
+) -> AnyElement {
+    let id = id.into();
+    let selector = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .px_1()
+        .ml_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(c.control_border))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(c.hover_wash)))
+        .child(label.to_string())
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// A full-width Settings action row (`+ New Theme`, file operations).
+fn settings_action_row(
+    id: &'static str,
+    label: &str,
+    c: &ThemeColors,
+    on_click: Box<dyn Fn(&mut Window, &mut App)>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .px_2()
+        .py(px(6.))
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(c.ink))
+        .hover(|style| style.bg(rgb(c.hover_wash)))
+        .child(label.to_string())
         .on_click(move |_, window, cx| on_click(window, cx))
         .into_any_element()
 }

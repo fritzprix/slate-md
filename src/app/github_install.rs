@@ -3,9 +3,10 @@
 //! installer core (`src/theme_github.rs`, issue #145) and the theme
 //! file manager (`src/theme_manage.rs`).
 //!
-//! The flow lives inside the `Themes` picker panel: the "Install from
-//! GitHub…" management row opens an inline input form (the explorer's
-//! issue-#66 input pattern), Enter submits it, and discovery + fetch
+//! The flow lives inside the Settings panel's `Theme Files & Import`
+//! subsection (issue #172): the "Install from GitHub…" row opens an
+//! inline input form (the explorer's issue-#66 input pattern), Enter
+//! submits it, and discovery + fetch
 //! run on the background executor behind the app's injectable
 //! [`HttpTransport`] (production: `UreqTransport`; headless tests: a
 //! scripted mock — the acceptance seam for 100% offline UI tests).
@@ -21,10 +22,10 @@
 //! item-9 channel), with the raw-URL workaround hint appended to
 //! rate-limit errors (M4's deferred-risk mitigation).
 //!
-//! Form lifecycle: the form dies with the picker (`close_theme_menu`
-//! clears it), so a result that lands after the picker closed is
+//! Form lifecycle: the form dies with Settings (`close_settings`
+//! clears it), so a result that lands after Settings closed is
 //! dropped — a later open starts a fresh fetch. Escape cancels the
-//! form before the picker it renders in (`on_cancel_menu` order).
+//! form before Settings itself (`on_cancel_menu` order).
 
 use super::*;
 use crate::theme::{Source, Theme};
@@ -165,14 +166,16 @@ pub(crate) fn theme_has_github_source(theme: &Theme) -> bool {
 }
 
 impl SlateApp {
-    /// Issue #149: open the `Install from GitHub…` form inside the
-    /// picker panel — a fresh single-line input takes focus (the
-    /// explorer's issue-#66 pattern). A no-op when the form is already
-    /// open.
+    /// Issue #149: open the `Install from GitHub…` form inside Settings
+    /// — a fresh single-line input takes focus (the explorer's
+    /// issue-#66 pattern). A no-op when the form is already open.
+    /// Issue #172: the form lives in the collapsible `Theme Files &
+    /// Import` subsection, so opening it expands that subsection.
     pub(crate) fn open_github_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.github_install.is_some() {
             return;
         }
+        self.settings_files_open = true;
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(GITHUB_INSTALL_PLACEHOLDER));
         self.subscribe_github_install(&input, window, cx);
