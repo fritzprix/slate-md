@@ -564,6 +564,13 @@ fn no_leading_zero(segment: &str) -> bool {
 /// Invalid input degrades to `0.0.0` (callers validate SemVer first).
 fn semver_newer(a: &str, b: &str) -> bool {
     let core = |v: &str| -> (u64, u64, u64, bool) {
+        // Issue #144 (review G1): strip `+build` metadata *before*
+        // splitting on `-` — `is_semver` accepts `+build`, and a
+        // hyphen inside build metadata is not a prerelease separator.
+        // Otherwise `0.4.5+build.1` parses its patch segment as
+        // `"5+build"` -> 0 (wrongly comparing equal to `0.4.0`), and
+        // `0.4.0+build-1` is misclassified as a prerelease.
+        let v = v.split_once('+').map_or(v, |(c, _)| c);
         let (core, rest) = match v.split_once('-') {
             Some((c, r)) => (c, Some(r)),
             None => (v, None),
@@ -2118,6 +2125,12 @@ repositor = "x/y"
         assert!(!semver_newer("1.0.0", "1.0.0"));
         assert!(!semver_newer("0.9.0", "1.0.0"));
         assert!(semver_newer("99.0.0", SLATE_VERSION));
+        // Issue #144 (review G1): `+build` metadata is stripped before
+        // the prerelease/core split — the gatekeeper's counterexamples.
+        assert!(semver_newer("0.4.5+build.1", "0.4.0"));
+        assert!(!semver_newer("0.4.0+build-1", "0.4.0"));
+        assert!(semver_newer("1.0.0+build", "1.0.0-rc.1"));
+        assert!(!semver_newer("1.0.0-rc.1+build.5", "1.0.0"));
     }
 
     #[test]
