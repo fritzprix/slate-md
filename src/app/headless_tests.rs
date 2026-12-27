@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use gpui::{
     Entity, ExternalPaths, FileDropEvent, Focusable, KeyBinding, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Size, TestAppContext,
-    VisualTestContext, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    ScrollSource, Size, TestAppContext, TouchPhase, VisualTestContext, px,
 };
 use gpui_component::{Theme, ThemeMode};
 
@@ -9390,4 +9390,170 @@ fn github_install_error_states_render_actionable_messages(cx: &mut TestAppContex
         "the rate-limit message must carry the raw-URL workaround hint: {message}"
     );
     assert_eq!(gh_phase(&app, cx).as_deref(), Some("form"));
+}
+
+/// Issue #175 (REQ-011): deleting the active user theme from the
+/// Settings Themes row falls back to the built-in, restores colors,
+/// and records `builtin-light` in `theme-state.toml`.
+#[gpui::test]
+fn settings_delete_active_theme_falls_back_to_builtin(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#ff0000");
+    let builtin = cx.update(|_, app_cx| ThemeColors::active(app_cx));
+    select_theme(&app, Some("nord"), cx);
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    click_probe(cx, "settings-delete-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.update(|_, app_cx| {
+        assert!(theme::active_user_theme().is_none());
+        assert_eq!(theme::active_theme_id(VariantKind::Light), "builtin-light");
+        assert_eq!(ThemeColors::active(app_cx), builtin);
+        assert!(app.read(app_cx).settings_open, "Settings stays open");
+    });
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "builtin-light");
+    assert!(
+        !themes_dir()
+            .join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX))
+            .exists(),
+        "the deleted theme file is gone"
+    );
+    let message = menu_message(&app, cx).unwrap_or_default();
+    assert!(message.contains("Deleted nord"), "message: {message}");
+}
+
+/// Issue #175 (REQ-011): a short window keeps the Settings (300px) and
+/// Customizer (360px) panels at their fixed widths, and the lower
+/// sections stay reachable through the panels' vertical scroll.
+#[gpui::test]
+fn narrow_window_keeps_settings_and_customizer_scrollable(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    draw_frame(&app, cx);
+
+    open_settings(&app, cx);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.simulate_resize(Size {
+        width: px(720.),
+        height: px(360.),
+    });
+    draw_frame(&app, cx);
+
+    let settings = cx
+        .debug_bounds("settings-panel")
+        .expect("settings panel probed");
+    assert!(
+        (px_f32(settings.size.width) - 300.0).abs() <= 2.5,
+        "Settings stays ~300px wide, got {:?}",
+        settings.size.width
+    );
+    assert!(
+        px_f32(settings.size.height) <= 360.0,
+        "Settings is clipped to the short window, got {:?}",
+        settings.size.height
+    );
+    assert!(
+        cx.debug_bounds("settings-files-toggle").is_some(),
+        "the lower Settings section stays laid out for scrolling"
+    );
+    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-files-toggle");
+    click_probe(cx, "settings-files-toggle");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("settings-import").is_some(),
+        "Theme Files & Import remains reachable in a short window"
+    );
+
+    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-edit-nord");
+    click_probe(cx, "settings-edit-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    let customizer = cx
+        .debug_bounds("theme-customizer-panel")
+        .expect("customizer panel probed");
+    assert!(
+        (px_f32(customizer.size.width) - 360.0).abs() <= 2.5,
+        "Customizer stays ~360px wide, got {:?}",
+        customizer.size.width
+    );
+    assert!(
+        px_f32(customizer.size.height) <= 360.0,
+        "Customizer is clipped to the short window, got {:?}",
+        customizer.size.height
+    );
+    for selector in [
+        "theme-customizer-section-typography",
+        "theme-customizer-section-preview",
+        "theme-customizer-section-details",
+        "theme-customizer-actions",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "customizer probe {selector:?} stays laid out for scrolling"
+        );
+    }
+    scroll_probe_into_panel(
+        &app,
+        cx,
+        "theme-customizer-panel",
+        "theme-customizer-section-details",
+    );
+}
+
+/// Scroll `panel` until `selector` sits inside the panel's visible
+/// bounds. A short window clips the lower Settings / Customizer rows;
+/// overflow_y_scroll is what keeps them reachable.
+fn scroll_probe_into_panel(
+    app: &Entity<SlateApp>,
+    cx: &mut VisualTestContext,
+    panel: &'static str,
+    selector: &'static str,
+) {
+    for _ in 0..24 {
+        draw_frame(app, cx);
+        let panel_bounds = cx
+            .debug_bounds(panel)
+            .unwrap_or_else(|| panic!("no panel probe for {panel:?}"));
+        let target = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no probe for {selector:?}"));
+        let panel_top = px_f32(panel_bounds.origin.y);
+        let panel_bottom = panel_top + px_f32(panel_bounds.size.height);
+        let target_top = px_f32(target.origin.y);
+        let target_bottom = target_top + px_f32(target.size.height);
+        if target_bottom > panel_top && target_top < panel_bottom {
+            return;
+        }
+        let center = Point::new(
+            px(px_f32(panel_bounds.origin.x) + px_f32(panel_bounds.size.width) / 2.0),
+            px(panel_top + px_f32(panel_bounds.size.height) / 2.0),
+        );
+        let delta_y = if target_top >= panel_bottom {
+            px(-80.)
+        } else {
+            px(80.)
+        };
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(Point::new(px(0.), delta_y)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+    }
+    panic!("{selector:?} never scrolled into {panel:?}");
 }

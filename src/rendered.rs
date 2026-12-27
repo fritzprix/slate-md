@@ -34,7 +34,10 @@ pub fn splice(source: &str, range: Range<usize>, replacement: &str) -> String {
 }
 
 /// Apply one inline block edit in a single call: [`content_range`] of the
-/// block followed by [`splice`] (issue #3 edit flow).
+/// block followed by [`splice`] (issue #3 edit flow). Production callers
+/// use the two steps separately (`src/app/block_edit.rs`); the combined
+/// helper stays available to the unit tests.
+#[cfg(test)]
 pub fn apply_block_edit(source: &str, range: Range<usize>, replacement: &str) -> String {
     splice(source, content_range(source, range), replacement)
 }
