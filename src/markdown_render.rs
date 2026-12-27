@@ -13,8 +13,15 @@
 //!   not exist, so families are checked through
 //!   `TextSystem::resolve_font` before use — the same technique
 //!   gpui-component applies to its monospace default.
-//! - Code font: the theme's resolved `mono_font_family` (guaranteed
+//! - Code font: the theme's resolved `[typography]` `mono_font` when
+//!   installed, else the global `mono_font_family` (guaranteed
 //!   installed by `gpui_component::init`).
+//! - Theme typography (issue #146): the active theme's resolved
+//!   `[typography]` (`crate::theme::active_typography`) scales the body
+//!   size and line height and names the body / heading / mono families.
+//!   Every family is probed through [`family_is_installed`] before use,
+//!   and an omitted or missing one keeps the built-in default above, so
+//!   a theme without `[typography]` renders exactly as before.
 //! - Inline runs are laid out as flex-wrap "chips" (gpui has no rich
 //!   text runs inside a single element); a soft break is a space chip so
 //!   paragraphs reflow within the measure (CommonMark), a hard break is
@@ -33,12 +40,12 @@ use std::sync::atomic::Ordering;
 
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::Theme;
 
 use crate::link_routing::AnchorIds;
 use crate::markdown::Block;
 use crate::plantuml::Diagrams;
 use crate::surfaces::Surfaces;
+use crate::theme::ResolvedTypography;
 
 // ----- palette (design doc §6; mockup option A for light) -----
 
@@ -110,13 +117,14 @@ impl AnchorStore {
 /// The pane is a vertically scrolling surface holding the centered,
 /// measure-capped [`column`] (mockup option A). Callers own the parse
 /// cache; this function is a pure function of
-/// `(blocks, palette, diagrams, surfaces, theme)`.
+/// `(blocks, palette, typo, diagrams, surfaces, theme)`.
 /// Full Rendered uses this standalone pane for an empty document and
 /// the per-block edit rows otherwise (issue #10); Split Edit hosts
 /// [`column`] inside its own scroll-synced surface (issue #8).
 pub fn preview(
     blocks: &[Block],
     palette: &Palette,
+    typo: &ResolvedTypography,
     width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
@@ -135,7 +143,7 @@ pub fn preview(
         .flex_col()
         .items_center();
     root.child(column(
-        blocks, palette, width, diagrams, surfaces, on_link, store, cx,
+        blocks, palette, typo, width, diagrams, surfaces, on_link, store, cx,
     ))
 }
 
@@ -151,7 +159,14 @@ pub fn begin_render() {
 /// Full Rendered (issue #10) fills this with per-block edit rows.
 /// Issue #97: the cap follows the `ReadingWidth` preset — `Full`
 /// leaves it off so the column fills the pane inside the padding.
-pub fn measure_column(palette: &Palette, width: ReadingWidth, cx: &App) -> Stateful<Div> {
+/// Issue #146: the body size / line height and the body font family
+/// come from the theme's resolved `[typography]` (`typo`).
+pub fn measure_column(
+    palette: &Palette,
+    typo: &ResolvedTypography,
+    width: ReadingWidth,
+    cx: &App,
+) -> Stateful<Div> {
     let mut column = div()
         .id("md-column")
         // Issue #95: headless layout tests read this column's bounds via
@@ -161,18 +176,22 @@ pub fn measure_column(palette: &Palette, width: ReadingWidth, cx: &App) -> State
         .flex()
         .flex_col()
         .text_color(rgb(palette.ink))
-        .text_size(px(BASE_SIZE))
-        .line_height(px(BASE_LH));
+        // Issue #146: the theme's resolved body size × line-height
+        // multiplier; the built-in defaults (16px / 1.85 = 29.6px)
+        // reproduce `BASE_SIZE`'s mockup body exactly, so an omitted
+        // `[typography]` renders it unchanged.
+        .text_size(px(typo.body_size_px))
+        .line_height(px(body_line_height_px(typo)));
     // Issue #97: the preset's pixel cap; `Full` (cap `None`) keeps the
     // bare `.w_full()` above.
     if let Some(cap) = width.cap() {
         column = column.max_w(px(cap));
     }
-    // Serif body typography where the machine has a serif installed;
-    // otherwise inherit the app's UI font (never name a missing family:
-    // gpui panics on it).
-    if let Some(serif) = serif_family(cx) {
-        column = column.font_family(serif);
+    // Issue #146: the theme's body font where installed, else the
+    // built-in serif probe; when neither is available inherit the app's
+    // UI font (never name a missing family: gpui panics on it).
+    if let Some(body) = body_font_family(cx, typo) {
+        column = column.font_family(body);
     }
     column
 }
@@ -180,9 +199,13 @@ pub fn measure_column(palette: &Palette, width: ReadingWidth, cx: &App) -> State
 /// Render one top-level block with the same typography as [`column`].
 /// Call [`begin_render`] once before a sequence of these. Issue #97:
 /// `width` feeds the [`Ctx`] the figure cards read their cap from.
+/// Issue #146: `typo` is the active theme's resolved `[typography]`;
+/// the mono and heading families are probed here so the element tree
+/// never names a missing family.
 pub fn render_block(
     block: &Block,
     palette: &Palette,
+    typo: &ResolvedTypography,
     width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
@@ -190,10 +213,13 @@ pub fn render_block(
     store: &AnchorStore,
     cx: &App,
 ) -> AnyElement {
-    let mono = Theme::global(cx).mono_font_family.clone();
+    let mono = mono_font_family(cx, typo);
+    let heading_font = heading_font_family(cx, typo);
     let ctx = Ctx {
         pal: palette,
         mono: &mono,
+        typo,
+        heading_font: &heading_font,
         width,
         diagrams,
         surfaces,
@@ -207,13 +233,16 @@ pub fn render_block(
 /// The rendered document column: full-width up to the active
 /// [`ReadingWidth`] preset's cap (mockup option A — G3: a cap, not a
 /// fixed width, so narrow panes cannot clip it) with the confirmed
-/// body typography (probed serif, 16px / 1.85 leading, theme ink).
+/// body typography (issue #146: the theme's resolved `[typography]` —
+/// probed body font, scaled size and leading, theme ink; the built-in
+/// defaults reproduce the mockup's probed serif 16px / 1.85 body).
 /// Exposed so the Split Edit pane (issue #8) can host the same column
 /// inside its scroll-synced surface. Pure function of
-/// `(blocks, palette, width, diagrams, surfaces, theme)`.
+/// `(blocks, palette, typo, width, diagrams, surfaces, theme)`.
 pub fn column(
     blocks: &[Block],
     palette: &Palette,
+    typo: &ResolvedTypography,
     width: ReadingWidth,
     diagrams: &Diagrams,
     surfaces: &Surfaces,
@@ -225,10 +254,13 @@ pub fn column(
     // frame; a per-render counter keeps them stable across frames for an
     // unchanged document (the render order is deterministic).
     begin_render();
-    let mono = Theme::global(cx).mono_font_family.clone();
+    let mono = mono_font_family(cx, typo);
+    let heading_font = heading_font_family(cx, typo);
     let ctx = Ctx {
         pal: palette,
         mono: &mono,
+        typo,
+        heading_font: &heading_font,
         width,
         diagrams,
         surfaces,
@@ -237,7 +269,7 @@ pub fn column(
         store,
     };
 
-    let mut column = measure_column(palette, width, cx);
+    let mut column = measure_column(palette, typo, width, cx);
     for block in blocks {
         column = column.child(block_element(block, &ctx));
     }

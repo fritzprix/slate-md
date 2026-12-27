@@ -45,6 +45,10 @@ pub(crate) fn block_element(block: &Block, ctx: &Ctx) -> AnyElement {
 
 /// Heading with the mockup's size/measure ladder (1.3 line-height, the
 /// margins from `preview-typography-option-a.html`; halved inside lists).
+/// Issue #146: the size ladder scales proportionally with the theme's
+/// resolved `body_size_px` ([`scaled_px`]; the built-in 16px default is
+/// the identity) and the family follows the theme's probed heading font
+/// ([`Ctx::heading_font`], `None` = inherit the column's body font).
 pub(crate) fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement {
     let (size, mt, mb) = match (level, ctx.tight) {
         (1, false) => (30.0, 0.0, 18.0),
@@ -58,6 +62,9 @@ pub(crate) fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement 
         (3, true) => (16.0, 10.0, 4.0),
         (_, true) => (14.0, 8.0, 4.0),
     };
+    // Issue #146: scale the ladder with the theme's body size; the
+    // line height keeps the mockup's 1.3 ratio of the scaled size.
+    let size = scaled_px(size, ctx.typo);
     // Issue #64: render the heading as a scroll target for `#fragment`
     // links — a stable, deduplicated anchor id derived from its text,
     // plus a `ScrollAnchor` bound to the mode's tracked handle and
@@ -72,14 +79,21 @@ pub(crate) fn heading(level: u32, children: &[Inline], ctx: &Ctx) -> AnyElement 
         .anchors
         .borrow_mut()
         .insert(anchor_id.clone(), anchor.clone());
-    div()
+    let mut heading = div()
         .id(anchor_id)
         .anchor_scroll(Some(anchor))
         .mt(px(mt))
         .mb(px(mb))
         .text_size(px(size))
         .line_height(px(size * 1.3))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::BOLD);
+    // Issue #146: the theme's heading font when one is installed
+    // (probed in `column` / `render_block`); `None` inherits the
+    // column's resolved body font.
+    if let Some(family) = ctx.heading_font {
+        heading = heading.font_family(family.clone());
+    }
+    heading
         .child(inline_runs(children, ctx, true))
         .into_any_element()
 }
@@ -263,6 +277,8 @@ pub(crate) fn blockquote(children: &[Block], ctx: &Ctx) -> AnyElement {
     let inner = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        typo: ctx.typo,
+        heading_font: ctx.heading_font,
         width: ctx.width,
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,
@@ -314,6 +330,8 @@ pub(crate) fn list_element(list: &Block, ctx: &Ctx) -> AnyElement {
     let tight_ctx = Ctx {
         pal: ctx.pal,
         mono: ctx.mono,
+        typo: ctx.typo,
+        heading_font: ctx.heading_font,
         width: ctx.width,
         diagrams: ctx.diagrams,
         surfaces: ctx.surfaces,

@@ -767,6 +767,200 @@ fn set_variant_keeps_selected_user_theme(cx: &mut TestAppContext) {
     assert_eq!(state.variant, VariantKind::Dark);
 }
 
+// ── Issue #146: theme typography wiring ──────────────────────────────
+
+/// Issue #146: a `schema = 2` theme's `[typography]` rescales the
+/// rendered column immediately. `NoopTextSystem` lays text out at a
+/// size-proportional advance, so the column height tracks the body
+/// size × line height on every platform while the font families (all
+/// reported missing under the noop text system) cannot interfere.
+/// Switching back to the built-in — and to a `schema = 2` theme
+/// without `[typography]` — restores the identical built-in layout,
+/// the omission-identity criterion.
+#[gpui::test]
+fn typography_theme_rescales_the_preview_column(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md(
+        "typography.md",
+        "# Title\n\nFirst paragraph of body text.\n\nSecond paragraph.\n",
+    );
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+    let base = f32::from(
+        cx.debug_bounds("md-column")
+            .expect("column probed")
+            .size
+            .height,
+    );
+    assert!(base > 0.0, "the built-in column must have height: {base}");
+
+    // The production apply contract (repaint_theme): slot swap,
+    // `Theme::change` refresh, editor overlay, notify.
+    let apply = |app: &Entity<SlateApp>, cx: &mut VisualTestContext, theme| {
+        cx.update(|_, app_cx| {
+            theme::set_active_user_theme(theme);
+            Theme::change(ThemeMode::Light, None, app_cx);
+            editor_theme::apply_active_editor_theme(app_cx);
+            app.update(app_cx, |shell, shell_cx| {
+                shell.preview_view.update(shell_cx, |_, cx| cx.notify());
+                shell_cx.notify();
+            });
+        });
+    };
+
+    let big = theme::Theme::from_toml(
+        "schema = 2\nid = \"big\"\nname = \"Big\"\n[typography]\nbody_size_px = 24.0\nline_height = 2.0\n[light]\n",
+    )
+    .expect("valid schema-2 theme");
+    apply(&app, cx, Some(big));
+    draw_frame(&app, cx);
+    let scaled = f32::from(
+        cx.debug_bounds("md-column")
+            .expect("column probed")
+            .size
+            .height,
+    );
+    assert!(
+        scaled > base * 1.2,
+        "the column must grow with body_size_px/line_height: {base} -> {scaled}"
+    );
+
+    // Back to the built-in: the identical built-in layout.
+    apply(&app, cx, None);
+    draw_frame(&app, cx);
+    let restored = f32::from(
+        cx.debug_bounds("md-column")
+            .expect("column probed")
+            .size
+            .height,
+    );
+    assert!(
+        (restored - base).abs() < 0.5,
+        "omitting [typography] must restore the built-in layout: {base} -> {restored}"
+    );
+
+    // A schema-2 theme without `[typography]` renders identically too.
+    let plain = theme::Theme::from_toml("schema = 2\nid = \"plain\"\nname = \"Plain\"\n[light]\n")
+        .expect("valid schema-2 theme");
+    apply(&app, cx, Some(plain));
+    draw_frame(&app, cx);
+    let plain_height = f32::from(
+        cx.debug_bounds("md-column")
+            .expect("column probed")
+            .size
+            .height,
+    );
+    assert!(
+        (plain_height - base).abs() < 0.5,
+        "a theme without [typography] must render the built-in layout: {base} -> {plain_height}"
+    );
+    cleanup_temp_md(&file);
+}
+
+/// Issue #146: the editor's mono size follows an explicit
+/// `body_size_px` through `apply_active_editor_theme` (the editor
+/// renders the global theme's mono per frame), and an omitted size —
+/// or an omitted `[typography]` — restores the gpui-component default,
+/// so a theme without typography edits exactly as before. The family
+/// probe keeps the component default when the theme's `mono_font` is
+/// not installed (under `NoopTextSystem` no family ever is).
+#[gpui::test]
+fn editor_theme_reflects_the_typography_size(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (_app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+
+    let baseline = cx.update(|_, app_cx| {
+        let theme = Theme::global(app_cx);
+        (theme.mono_font_size, theme.mono_font_family.to_string())
+    });
+
+    let apply = |cx: &mut VisualTestContext, theme| {
+        cx.update(|_, app_cx| {
+            theme::set_active_user_theme(theme);
+            Theme::change(ThemeMode::Light, None, app_cx);
+            editor_theme::apply_active_editor_theme(app_cx);
+        });
+    };
+
+    let sized = theme::Theme::from_toml(
+        "schema = 2\nid = \"sized\"\nname = \"Sized\"\n[typography]\nbody_size_px = 22.0\nmono_font = \"ZzMono-Zz\"\n[light]\n",
+    )
+    .expect("valid schema-2 theme");
+    apply(cx, Some(sized));
+    let (scaled_size, scaled_family) = cx.update(|_, app_cx| {
+        let theme = Theme::global(app_cx);
+        (theme.mono_font_size, theme.mono_font_family.to_string())
+    });
+    assert_eq!(
+        scaled_size,
+        px(22.0),
+        "an explicit body_size_px must scale the editor mono"
+    );
+    // The noop text system reports every family missing, so the probe
+    // keeps the component default (resolved, never the missing name).
+    assert_eq!(scaled_family, baseline.1);
+
+    // An omitted `[typography]` restores the component default.
+    let plain = theme::Theme::from_toml("schema = 2\nid = \"plain2\"\nname = \"Plain\"\n[light]\n")
+        .expect("valid schema-2 theme");
+    apply(cx, Some(plain));
+    let restored = cx.update(|_, app_cx| {
+        let theme = Theme::global(app_cx);
+        (theme.mono_font_size, theme.mono_font_family.to_string())
+    });
+    assert_eq!(
+        restored.0, baseline.0,
+        "an omitted size must restore the default"
+    );
+    assert_eq!(restored.1, baseline.1);
+}
+
+/// Issue #146: a theme naming families the machine lacks degrades
+/// cleanly — the built-in defaults serve (no panic, the column still
+/// renders) and the shared bottom-right toast names the font that fell
+/// back, once per theme change.
+#[gpui::test]
+fn missing_theme_font_surfaces_a_fallback_notice(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("fonts.md", "# Title\n\nBody text.\n");
+    open_file(&app, cx, &file);
+
+    let themed = theme::Theme::from_toml(
+        "schema = 2\nid = \"themed\"\nname = \"Themed\"\n[typography]\nbody_font = \"ZzNoSuch-Zz\"\nheading_font = \"ZzNope-Zz\"\nmono_font = \"ZzMono-Zz\"\n[light]\n",
+    )
+    .expect("valid schema-2 theme");
+    cx.update(|_, app_cx| {
+        theme::set_active_user_theme(Some(themed));
+        Theme::change(ThemeMode::Light, None, app_cx);
+        editor_theme::apply_active_editor_theme(app_cx);
+        app.update(app_cx, |shell, shell_cx| {
+            shell.preview_view.update(shell_cx, |_, cx| cx.notify());
+            shell_cx.notify();
+        });
+    });
+    draw_frame(&app, cx);
+
+    // No panic, and the column still renders on the fallback fonts...
+    assert!(
+        cx.debug_bounds("md-column").is_some(),
+        "the preview must still render with the fallback fonts"
+    );
+    // ...and the notice names the first missing font.
+    let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
+    let message = toast.as_deref().unwrap_or_default().to_string();
+    assert!(
+        message.contains("ZzNoSuch-Zz"),
+        "the toast must name the missing font, got: {message:?}"
+    );
+    assert!(
+        message.contains("not installed"),
+        "the toast must explain the fallback, got: {message:?}"
+    );
+    cleanup_temp_md(&file);
+}
+
 /// Issue #92 item 2 (test 1): hovering a row previews the theme at
 /// once — the slot and the resolved colors follow the hovered theme —
 /// while `theme-state.toml` keeps the committed id (no write) and the

@@ -36,7 +36,12 @@ impl SlateApp {
         // Issue #80: the resolved preview block of the active variant,
         // read from the live theme mode every frame (same source and
         // repaint contract as `PreviewView::render`).
-        let palette = markdown_render::Palette::for_variant(active_variant(cx));
+        let variant = active_variant(cx);
+        let palette = markdown_render::Palette::for_variant(variant);
+        // Issue #146: the theme's resolved typography — the same
+        // per-frame theme read as the palette, passed to every block
+        // render below.
+        let typo = crate::theme::active_typography(variant);
         // Issue #4/#5/#71: the parse cache and the render engines live
         // in the preview view; pump them from here exactly like the
         // Split Edit pane does, and notify this view when a render
@@ -78,6 +83,7 @@ impl SlateApp {
             return markdown_render::preview(
                 &blocks,
                 &palette,
+                &typo,
                 self.reading_width,
                 &diagrams,
                 &surf,
@@ -89,12 +95,13 @@ impl SlateApp {
         }
         markdown_render::begin_render();
         let entity = self.entity.clone();
-        let mut column = markdown_render::measure_column(&palette, self.reading_width, cx);
+        let mut column = markdown_render::measure_column(&palette, &typo, self.reading_width, cx);
         for (i, block) in blocks.iter().enumerate() {
             column = column.child(self.rendered_block_row(
                 i,
                 block,
                 &palette,
+                &typo,
                 &entity,
                 &diagrams,
                 &surf,
@@ -210,6 +217,7 @@ impl SlateApp {
         i: usize,
         block: &Block,
         palette: &markdown_render::Palette,
+        typo: &crate::theme::ResolvedTypography,
         entity: &Entity<Self>,
         diagrams: &plantuml::Diagrams,
         surfaces: &surfaces::Surfaces,
@@ -288,6 +296,7 @@ impl SlateApp {
                     .child(markdown_render::render_block(
                         block,
                         palette,
+                        typo,
                         self.reading_width,
                         diagrams,
                         surfaces,

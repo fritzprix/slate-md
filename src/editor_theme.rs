@@ -30,10 +30,18 @@
 //! `base16-ocean` pair selected by the variant
 //! (`src/markdown_render/code.rs:144-152`) and reads none of the surfaces
 //! this module writes.
+//!
+//! Issue #146: [`apply_active_editor_theme`] also carries the active
+//! theme's resolved `[typography]` to the editor — the mono family
+//! (probed; a missing one keeps the component default) and the mono
+//! size (the explicit `body_size_px`; an omitted one keeps the
+//! component default). The preview side reads the same resolution in
+//! `crate::markdown_render`; both probe every family before naming it,
+//! because gpui panics on a missing family.
 
 use std::sync::Arc;
 
-use gpui::{App, Hsla};
+use gpui::{App, Hsla, px};
 use gpui_component::Theme;
 use gpui_component::highlighter::SyntaxColors;
 use gpui_component::input::GutterStyle;
@@ -68,10 +76,48 @@ pub(crate) fn active_variant(cx: &App) -> VariantKind {
 /// fills with the selected user theme (an empty slot serves the
 /// built-in), so the editor and syntax colors follow the theme picker
 /// without any further change in this module.
+///
+/// Issue #146: the same call carries the theme's `[typography]` to the
+/// editor — the mono family (probed; a missing one keeps the component
+/// default) and the mono size (the explicit `body_size_px`; an omitted
+/// one keeps the component default). The editor renders both per frame
+/// (gpui-component `src/input/editor.rs:168-169`), so the repaint this
+/// `update` ends with lands the new typography without a separate
+/// notify.
 pub(crate) fn apply_active_editor_theme(cx: &mut App) {
     let kind = active_variant(cx);
-    let resolved = crate::theme::active_theme(kind).resolve(kind);
-    Theme::update(cx, |theme| apply_to_theme(theme, &resolved));
+    let active = crate::theme::active_theme(kind);
+    let resolved = active.resolve(kind);
+    // Issue #146: the editor's mono family and size follow the theme's
+    // resolved `[typography]`. The family is probed before it is named
+    // (gpui panics on a missing family); an absent or missing one
+    // restores the gpui-component default, which the component then
+    // re-resolves to an installed alternative inside the same `edit`
+    // (its `resolve_default_mono_font` only ever replaces the platform
+    // default), so every path ends on a family the machine has.
+    let typo = active.resolve_typography();
+    let component_default = gpui_component::Theme::default();
+    let mono = if !typo.mono_font.is_empty()
+        && crate::markdown_render::family_is_installed(cx, &typo.mono_font)
+    {
+        typo.mono_font.clone()
+    } else {
+        component_default.mono_font_family.to_string()
+    };
+    // The size rides the *explicit* `body_size_px` only: an omitted key
+    // keeps the component default (13px), so a theme without
+    // `[typography]` renders the editor exactly as before.
+    let mono_size = active
+        .typography
+        .as_ref()
+        .and_then(|typography| typography.body_size_px)
+        .map(px)
+        .unwrap_or(component_default.mono_font_size);
+    Theme::update(cx, |theme| {
+        apply_to_theme(theme, &resolved);
+        theme.mono_font_family = mono.into();
+        theme.mono_font_size = mono_size;
+    });
 }
 
 /// The per-editor gutter override carrying the variant's `line_number` /

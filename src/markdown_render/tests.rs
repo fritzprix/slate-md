@@ -127,3 +127,37 @@ fn palette_from_resolved_falls_back_on_unparsable_color() {
     assert_eq!(palette.bg, Palette::dark().bg);
     assert!(palette.dark);
 }
+
+// ----- issue #146: the theme typography scaling -----
+
+#[test]
+fn scaled_px_is_the_identity_at_the_builtin_body_size() {
+    // An omitted `[typography]` resolves to the built-in 16px/1.85 —
+    // the heading ladder and the body leading must not move.
+    use super::{body_line_height_px, scaled_px};
+    use crate::theme::ResolvedTypography;
+
+    let typo = ResolvedTypography::default();
+    assert_eq!(scaled_px(30.0, &typo), 30.0);
+    assert_eq!(scaled_px(22.0, &typo), 22.0);
+    assert_eq!(scaled_px(13.0, &typo), 13.0);
+    assert_eq!(body_line_height_px(&typo), 29.6);
+}
+
+#[test]
+fn scaled_px_scales_the_heading_ladder_proportionally() {
+    // `body_size_px` scales the ladder proportionally (24/16 = 1.5) and
+    // the body line height is the size × multiplier.
+    use super::{body_line_height_px, scaled_px};
+    use crate::theme::ResolvedTypography;
+
+    let typo = ResolvedTypography {
+        body_size_px: 24.0,
+        line_height: 2.0,
+        ..ResolvedTypography::default()
+    };
+    assert_eq!(scaled_px(30.0, &typo), 45.0);
+    assert_eq!(scaled_px(16.0, &typo), 24.0);
+    assert_eq!(scaled_px(13.0, &typo), 19.5);
+    assert_eq!(body_line_height_px(&typo), 48.0);
+}

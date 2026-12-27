@@ -175,10 +175,10 @@ pub(crate) const SIDE_PAD: f32 = 16.0;
 /// Vertical page padding (mockup `.page` 40px).
 pub(crate) const V_PAD: f32 = 40.0;
 
-/// Body text: 16px with 1.85 line height (mockup).
+/// Body text: 16px with 1.85 line height (mockup) — the built-in
+/// default `body_size_px`; issue #146's [`body_line_height_px`] derives
+/// the matching 29.6px leading from it.
 pub(crate) const BASE_SIZE: f32 = 16.0;
-
-pub(crate) const BASE_LH: f32 = 29.6;
 
 /// Monospace runs: 13.5px (mockup code size).
 pub(crate) const MONO_SIZE: f32 = 13.5;
@@ -205,12 +205,39 @@ pub(crate) const SERIF_CANDIDATES: &[&str] = &[
     "FreeSerif",
 ];
 
+// ----- issue #146: theme typography scaling -----
+
+/// Scales a mockup-ladder pixel size by the theme's resolved body
+/// size. The built-in default (16px, [`BASE_SIZE`]) is the identity,
+/// so an omitted `[typography]` keeps the heading ladder exactly as
+/// the mockup defines it.
+pub(crate) fn scaled_px(size: f32, typo: &ResolvedTypography) -> f32 {
+    size * typo.body_size_px / BASE_SIZE
+}
+
+/// The body line height in pixels — the theme's size × multiplier.
+/// The built-in defaults (16 × 1.85 = 29.6px) reproduce the mockup
+/// body's leading exactly, so an omitted `[typography]` renders it
+/// unchanged.
+pub(crate) fn body_line_height_px(typo: &ResolvedTypography) -> f32 {
+    typo.body_size_px * typo.line_height
+}
+
 // ----- shared render context -----
 
 /// Everything the block/inline builders need besides the model itself.
 pub(crate) struct Ctx<'a> {
     pub(crate) pal: &'a Palette,
     pub(crate) mono: &'a SharedString,
+    /// Issue #146: the active theme's resolved `[typography]` — the
+    /// body size / line-height drive the column, and the heading
+    /// ladder scales with it ([`scaled_px`]).
+    pub(crate) typo: &'a ResolvedTypography,
+    /// Issue #146: the probed heading font family — the theme's
+    /// `heading_font`, else its `body_font`, each only when installed;
+    /// `None` inherits the column's resolved body font (gpui panics on
+    /// a missing family, so nothing here is ever unprobed).
+    pub(crate) heading_font: &'a Option<SharedString>,
     /// Issue #97: the active reading width preset — the figure card's
     /// cap follows it instead of the hard-coded 544px measure.
     pub(crate) width: ReadingWidth,

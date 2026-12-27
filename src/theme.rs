@@ -427,8 +427,8 @@ pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.1..=2.2;
 /// 16px (`markdown_render::palette::BASE_SIZE`).
 pub const DEFAULT_BODY_SIZE_PX: f32 = 16.0;
 
-/// Built-in default line-height multiplier — `BASE_LH / BASE_SIZE`
-/// (29.6 / 16.0 = 1.85, the mockup's 16px/1.85 body).
+/// Built-in default line-height multiplier — the mockup body's 29.6px
+/// leading over its 16px size (29.6 / 16.0 = 1.85).
 pub const DEFAULT_LINE_HEIGHT: f32 = 1.85;
 
 /// Fully populated typography for a theme (issue #144, REQ-002): the
@@ -1197,6 +1197,16 @@ pub fn active_theme(kind: VariantKind) -> Theme {
 /// what `theme-state.toml` persists (issue #82's field, fed by #91).
 pub fn active_theme_id(kind: VariantKind) -> String {
     active_theme(kind).id
+}
+
+/// Issue #146: the typography the render paths serve for `kind` —
+/// [`active_theme`]'s resolved `[typography]` ([`Theme::
+/// resolve_typography`]). Typography is variant-independent (design
+/// §3.2: one table serves both moods), so `kind` only selects which
+/// theme object is served: the built-in (pure defaults) until a user
+/// theme is selected, whose own `[typography]` keys then apply.
+pub fn active_typography(kind: VariantKind) -> ResolvedTypography {
+    active_theme(kind).resolve_typography()
 }
 
 /// `Palette::light()` (`src/markdown_render/palette.rs:39-55`), hex form.
