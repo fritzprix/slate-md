@@ -13,12 +13,17 @@
 //! still hits its entries when the user flips back — until eviction
 //! retires them (design `render-theming-pdf` §5.1).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Hard entry cap (design §5.1: 256 entries).
 pub(crate) const CACHE_MAX_ENTRIES: usize = 256;
 /// Hard value-bytes cap (design §5.1: 64 MiB).
 pub(crate) const CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Issue #187: the image cache stores *uncompressed* RGBA8 pixels —
+/// a single 4096×4096 image is already 64 MiB — so it carries its own,
+/// larger value-bytes budget instead of the compressed-PNG budget
+/// above, and pins the open document's keys against eviction.
+pub(crate) const IMAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// A bounded least-recently-used cache keyed by render cache keys.
 /// Values are cloned on access — `Arc<[u8]>` and `String` are the only
@@ -32,6 +37,9 @@ pub(crate) struct LruCache<V> {
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    /// Issue #187: keys the engine considers live for the open
+    /// document; eviction picks unpinned victims first.
+    pinned: HashSet<[u8; 32]>,
 }
 
 impl<V: Clone> LruCache<V> {
@@ -43,6 +51,7 @@ impl<V: Clone> LruCache<V> {
             total_bytes: 0,
             max_entries,
             max_bytes,
+            pinned: HashSet::new(),
         }
     }
 
@@ -50,6 +59,16 @@ impl<V: Clone> LruCache<V> {
     /// [`CACHE_MAX_BYTES`] bytes (design §5.1).
     pub(crate) fn new_default() -> Self {
         Self::new(CACHE_MAX_ENTRIES, CACHE_MAX_BYTES)
+    }
+
+    /// Issue #187: replace the pinned-key set (the engine refreshes
+    /// it from the open document on every `ensure_requests`). Eviction
+    /// still honours both budgets; pinned entries only leave when
+    /// nothing unpinned remains, which is what keeps an over-budget
+    /// document's layout stable via the dimensions map instead of
+    /// thrashing the whole document.
+    pub(crate) fn set_pinned(&mut self, keys: &HashSet<[u8; 32]>) {
+        self.pinned = keys.clone();
     }
 
     /// Look a value up without touching its recency.
@@ -84,9 +103,14 @@ impl<V: Clone> LruCache<V> {
 
     fn evict_to_budget(&mut self) {
         while self.map.len() > self.max_entries || self.total_bytes > self.max_bytes {
-            // Pop the least recently used key; a duplicate left by a
-            // replace is skipped without touching the byte budget.
-            let Some(key) = self.order.pop_front() else {
+            // Unpinned victims first (LRU order); a pinned entry
+            // leaves only when nothing unpinned remains (issue #187).
+            let position = self
+                .order
+                .iter()
+                .position(|k| !self.pinned.contains(k))
+                .unwrap_or(0);
+            let Some(key) = self.order.remove(position) else {
                 break;
             };
             if let Some((_, bytes)) = self.map.remove(&key) {
