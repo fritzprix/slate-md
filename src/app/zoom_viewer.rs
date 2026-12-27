@@ -182,6 +182,9 @@ impl SlateApp {
         // Issue #71: the parse cache and the engine snapshots live in
         // the preview view; one update takes the fresh blocks and both
         // snapshots together.
+        // Issue #170: the remote-images setting rides the snapshot —
+        // the same value the render path reads per frame.
+        let remote_images = self.remote_images;
         let (blocks, diagrams, surfaces) = self.preview_view.update(cx, |pv, cx| {
             let blocks = pv.preview_blocks(cx);
             // Issue #131: fresh engine snapshots under the frame's
@@ -192,7 +195,8 @@ impl SlateApp {
             (
                 blocks,
                 pv.plantuml.snapshot(&theme),
-                pv.surfaces.snapshot(&theme, base_dir.as_deref()),
+                pv.surfaces
+                    .snapshot(&theme, base_dir.as_deref(), remote_images),
             )
         });
         let block = blocks.get(i)?;

@@ -38,16 +38,26 @@ pub struct UiState {
     /// resetting the reading width (regression-tested below).
     #[serde(default)]
     pub pdf: PdfOptions,
+    /// Issue #170 (REQ-004): whether `https://` image sources fetch
+    /// through the render worker (default `false` — offline-first,
+    /// ADR-01). `#[serde(default)]` keeps files written before
+    /// issue #170 loadable with the offline-first default
+    /// (regression-tested below).
+    #[serde(default)]
+    pub remote_images: bool,
 }
 
 impl Default for UiState {
     /// The state a missing or invalid file leaves the caller with:
-    /// the `Wide` default (issue #97) and the PDF options'
-    /// `{ LightPrint, A4, Normal, false }` default (issue #134).
+    /// the `Wide` default (issue #97), the PDF options'
+    /// `{ LightPrint, A4, Normal, false }` default (issue #134),
+    /// and the remote-images setting's `false` default (issue #170,
+    /// ADR-01 — no network without the toggle).
     fn default() -> Self {
         Self {
             reading_width: ReadingWidth::default(),
             pdf: PdfOptions::default(),
+            remote_images: false,
         }
     }
 }
@@ -97,6 +107,7 @@ mod tests {
         let state = UiState {
             reading_width: ReadingWidth::Compact,
             pdf: PdfOptions::default(),
+            remote_images: false,
         };
         state.save(&dir).unwrap();
         assert_eq!(UiState::load(&dir), Some(state));
@@ -173,6 +184,42 @@ mod tests {
         let state = UiState::load(&dir).expect("legacy file loads");
         assert_eq!(state.reading_width, ReadingWidth::Comfortable);
         assert_eq!(state.pdf, PdfOptions::default());
+        // Issue #170: a file predating the remote-images key keeps
+        // the offline-first `false` default — the same
+        // `#[serde(default)]` mechanism as the PDF options above.
+        assert!(!state.remote_images);
+    }
+
+    /// Issue #170 (REQ-004): the remote-images setting defaults off
+    /// (ADR-01), survives a save/load round trip, and pins the wire
+    /// format — a top-level `remote_images = true/false` boolean
+    /// next to `reading_width`.
+    #[test]
+    fn remote_images_defaults_off_and_round_trips() {
+        let dir = tmp_dir("remote-images");
+        assert!(!UiState::default().remote_images);
+
+        let state = UiState {
+            reading_width: ReadingWidth::Wide,
+            pdf: PdfOptions::default(),
+            remote_images: true,
+        };
+        state.save(&dir).unwrap();
+        assert_eq!(UiState::load(&dir), Some(state));
+        let raw = fs::read_to_string(dir.join(UI_STATE_FILE)).unwrap();
+        assert!(
+            raw.contains("remote_images = true"),
+            "the wire format pins the key: {raw}"
+        );
+
+        // Flipping back off round-trips too (the toggle's contract).
+        let off = UiState {
+            reading_width: ReadingWidth::Wide,
+            pdf: PdfOptions::default(),
+            remote_images: false,
+        };
+        off.save(&dir).unwrap();
+        assert_eq!(UiState::load(&dir), Some(off));
     }
 
     /// Issue #134: the PDF options persist next to the reading width —
@@ -190,6 +237,7 @@ mod tests {
                 margins: crate::pdf_options::PdfMargins::Narrow,
                 header_footer: true,
             },
+            remote_images: false,
         };
         state.save(&dir).unwrap();
         assert_eq!(UiState::load(&dir), Some(state));

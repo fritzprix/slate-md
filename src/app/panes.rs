@@ -47,6 +47,10 @@ impl SlateApp {
         // Split Edit pane does, and notify this view when a render
         // landed (the Full Rendered pane belongs to the shell).
         let mut engines_done = false;
+        // Issue #170: the remote-images setting is read off the shell
+        // before the view update borrows it (the same value the
+        // Split Edit pane's render reads per frame).
+        let remote_images = self.remote_images;
         let (blocks, diagrams, surf) = self.preview_view.update(cx, |pv, cx| {
             let blocks = pv.preview_blocks(cx);
             // Issue #131: the theme follows the same resolved palette
@@ -57,7 +61,7 @@ impl SlateApp {
             let done = pv.plantuml.take_done();
             let base_dir = pv.document_base_dir(cx);
             pv.surfaces
-                .ensure_requests(&blocks, &theme, base_dir.as_deref());
+                .ensure_requests(&blocks, &theme, base_dir.as_deref(), remote_images);
             pv.surfaces.poll();
             let done2 = pv.surfaces.take_done();
             engines_done = done || done2;
@@ -70,7 +74,8 @@ impl SlateApp {
             (
                 blocks,
                 pv.plantuml.snapshot(&theme),
-                pv.surfaces.snapshot(&theme, base_dir.as_deref()),
+                pv.surfaces
+                    .snapshot(&theme, base_dir.as_deref(), remote_images),
             )
         });
         if engines_done {

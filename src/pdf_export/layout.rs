@@ -278,6 +278,9 @@ fn collect_inlines(
     cache: &mut DiagramCache,
     resolve: &mut dyn FnMut(DiagramKind, &str) -> DiagramOutcome,
     base_dir: Option<&Path>,
+    // Issue #170 (REQ-004): the `remote_images` setting — rides the
+    // recursion to the image decode exactly like `base_dir`.
+    remote_images: bool,
 ) {
     let text_seg = |text: String, key: StyleKey, size: f32, color: u32, chip: bool| Seg {
         text,
@@ -333,21 +336,45 @@ fn collect_inlines(
                 let mut inner = style;
                 inner.italic = true;
                 collect_inlines(
-                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                    children,
+                    inner,
+                    palette,
+                    base_ink,
+                    out,
+                    cache,
+                    resolve,
+                    base_dir,
+                    remote_images,
                 );
             }
             Inline::Strong(children) => {
                 let mut inner = style;
                 inner.bold = true;
                 collect_inlines(
-                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                    children,
+                    inner,
+                    palette,
+                    base_ink,
+                    out,
+                    cache,
+                    resolve,
+                    base_dir,
+                    remote_images,
                 );
             }
             Inline::Strikethrough(children) => {
                 let mut inner = style;
                 inner.strike = true;
                 collect_inlines(
-                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                    children,
+                    inner,
+                    palette,
+                    base_ink,
+                    out,
+                    cache,
+                    resolve,
+                    base_dir,
+                    remote_images,
                 );
             }
             Inline::Link { children, .. } => {
@@ -355,7 +382,15 @@ fn collect_inlines(
                 // printed page retains the affordance.
                 let before = out.len();
                 collect_inlines(
-                    children, style, palette, base_ink, out, cache, resolve, base_dir,
+                    children,
+                    style,
+                    palette,
+                    base_ink,
+                    out,
+                    cache,
+                    resolve,
+                    base_dir,
+                    remote_images,
                 );
                 for seg in &mut out[before..] {
                     seg.color = palette.accent;
@@ -365,7 +400,10 @@ fn collect_inlines(
             Inline::Image { dest, alt } => {
                 // Issue #169: embed a decoded local/`data:` image; any
                 // failure keeps the muted chip plus the REQ-006 reason.
-                match decode_document_image(dest, base_dir) {
+                // Issue #170: remote sources join the set when the
+                // `remote_images` setting is on (the fetch runs on the
+                // export worker).
+                match decode_document_image(dest, base_dir, remote_images) {
                     Ok(decoded) => out.push(Seg {
                         image: Some(decoded),
                         document_image: true,
@@ -653,9 +691,15 @@ fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
 }
 
 /// Fits an inline image into the remaining line width and a sane
-/// height band; a too-wide image shrinks, never splits.
-fn decode_document_image(dest: &str, base_dir: Option<&Path>) -> Result<Arc<DecodedPng>, String> {
-    let rgba = crate::image_surface::load_and_decode(dest, base_dir)
+/// height band; a too-wide image shrinks, never splits. Issue #170:
+/// `remote_images` gates the remote fetch (REQ-004) — the same
+/// setting the preview engine applies.
+fn decode_document_image(
+    dest: &str,
+    base_dir: Option<&Path>,
+    remote_images: bool,
+) -> Result<Arc<DecodedPng>, String> {
+    let rgba = crate::image_surface::load_and_decode(dest, base_dir, remote_images)
         .map_err(|reason| reason.user_message().to_string())?;
     let (width, height, color, alpha) = crate::image_surface::rgba_to_pdf_planes(&rgba);
     Ok(Arc::new(DecodedPng {
@@ -744,6 +788,10 @@ struct Paginator<'a> {
     header_footer: bool,
     title: String,
     base_dir: Option<PathBuf>,
+    /// Issue #170 (REQ-004): the `remote_images` setting at export
+    /// time — rides every [`collect_inlines`] call to the image
+    /// decode, exactly like `base_dir` rides the local resolution.
+    remote_images: bool,
     /// The background region currently open, if any. [`Paginator::ensure`]
     /// closes and re-opens it across every page break automatically.
     seg_anchor: Option<Anchor>,
@@ -757,6 +805,7 @@ impl<'a> Paginator<'a> {
         header_footer: bool,
         title: &str,
         base_dir: Option<&Path>,
+        remote_images: bool,
     ) -> Self {
         let (page_w, page_h) = page;
         let [mt, mr, mb, ml] = margins;
@@ -775,6 +824,7 @@ impl<'a> Paginator<'a> {
             header_footer,
             title: title.to_string(),
             base_dir: base_dir.map(Path::to_path_buf),
+            remote_images,
             seg_anchor: None,
         }
     }
@@ -983,6 +1033,7 @@ impl<'a> Paginator<'a> {
             &mut self.cache,
             resolve,
             self.base_dir.as_deref(),
+            self.remote_images,
         );
         segs
     }
@@ -1534,8 +1585,20 @@ pub(crate) fn layout(
     title: &str,
     resolve: &mut dyn FnMut(DiagramKind, &str) -> DiagramOutcome,
     base_dir: Option<&Path>,
+    // Issue #170 (REQ-004): the `remote_images` setting — remote
+    // image sources fetch only while it is on (the fetch runs on
+    // the export worker thread).
+    remote_images: bool,
 ) -> Vec<Vec<Op>> {
-    let mut paginator = Paginator::new(palette, page, margins, header_footer, title, base_dir);
+    let mut paginator = Paginator::new(
+        palette,
+        page,
+        margins,
+        header_footer,
+        title,
+        base_dir,
+        remote_images,
+    );
     paginator.run(blocks, resolve);
     paginator.pages
 }
@@ -1653,6 +1716,7 @@ mod tests {
             &mut cache,
             &mut resolve,
             None,
+            false,
         );
         assert_eq!(out.len(), 1);
         assert!(out[0].strike, "strikethrough flag lost");
@@ -1668,6 +1732,7 @@ mod tests {
             &mut cache,
             &mut resolve,
             None,
+            false,
         );
         assert!(!out2[0].underline && !out2[0].strike);
     }

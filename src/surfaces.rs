@@ -133,6 +133,13 @@ pub struct Surfaces {
     /// Issue #169: document directory used to resolve relative image
     /// paths; `None` means an unsaved buffer (resolve against CWD).
     base_dir: Option<PathBuf>,
+    /// Issue #170: the `remote_images` setting this snapshot was
+    /// taken under. [`Self::image_view`] fails remote destinations
+    /// immediately while it is off (REQ-004: no fetch, chip +
+    /// reason) — and because no failure entry is recorded for the
+    /// gated case, flipping the setting on retries without a cache
+    /// clear (the no-resubmit rule only masks recorded failures).
+    remote_images: bool,
     images: HashMap<[u8; 32], DecodedSurfaceImage>,
     image_failed: HashMap<[u8; 32], String>,
 }
@@ -156,6 +163,19 @@ impl Surfaces {
     /// Resolve one inline image destination for this frame. Unknown
     /// sources read as [`ImageView::Pending`].
     pub fn image_view(&self, dest: &str) -> ImageView {
+        // Issue #170 (REQ-004): with the setting off, remote
+        // destinations degrade immediately — the worker never
+        // submits a fetch, so nothing is in flight or recorded. The
+        // gate precedes the cache lookups: the setting governs
+        // rendering, not just fetching, so a decode cached under an
+        // earlier "on" frame does not leak through a flip to "off".
+        if !self.remote_images && image_surface::is_remote(dest) {
+            return ImageView::Failed(
+                image_surface::ImageReason::RemoteDisabled
+                    .user_message()
+                    .to_string(),
+            );
+        }
         match image_surface::cache_key(dest, self.base_dir.as_deref()) {
             Err(reason) => ImageView::Failed(reason.user_message().to_string()),
             Ok(key) => {
@@ -186,6 +206,12 @@ enum Job {
         key: [u8; 32],
         dest: String,
         base_dir: Option<PathBuf>,
+        /// Issue #170: the `remote_images` setting at submission
+        /// time — the worker's fetch gate (REQ-004). A remote
+        /// destination is only ever submitted while the setting is
+        /// on; the flag rides the job so a mid-flight settings flip
+        /// cannot change an in-flight job's behavior.
+        remote_images: bool,
     },
     Shutdown,
 }
@@ -524,21 +550,24 @@ fn worker_loop(jobs: Receiver<Job>, results: Sender<Outcome>) {
                 key,
                 dest,
                 base_dir,
+                remote_images,
             } => {
-                let outcome = match image_surface::load_and_decode(&dest, base_dir.as_deref()) {
-                    Ok(rgba) => Outcome::ImageReady {
-                        key,
-                        image: DecodedSurfaceImage {
-                            width: rgba.width(),
-                            height: rgba.height(),
-                            rgba: Arc::new(rgba),
+                let outcome =
+                    match image_surface::load_and_decode(&dest, base_dir.as_deref(), remote_images)
+                    {
+                        Ok(rgba) => Outcome::ImageReady {
+                            key,
+                            image: DecodedSurfaceImage {
+                                width: rgba.width(),
+                                height: rgba.height(),
+                                rgba: Arc::new(rgba),
+                            },
                         },
-                    },
-                    Err(reason) => Outcome::ImageFailed {
-                        key,
-                        error: reason.user_message().to_string(),
-                    },
-                };
+                        Err(reason) => Outcome::ImageFailed {
+                            key,
+                            error: reason.user_message().to_string(),
+                        },
+                    };
                 let _ = results.send(outcome);
             }
         }
@@ -590,12 +619,18 @@ impl SurfaceEngine {
     /// nesting) that is neither cached, failed, nor already in flight.
     /// Idempotent; the app calls this before each frame's snapshot.
     /// Issue #131: `theme` keys the cache and rides the jobs; a cache
-    /// hit refreshes the entry's LRU position.
+    /// hit refreshes the entry's LRU position. Issue #170:
+    /// `remote_images` gates remote image destinations — with the
+    /// setting off they are never submitted (the snapshot degrades
+    /// them immediately instead, and the absence of a recorded
+    /// failure keeps a later flip-on from being masked by the
+    /// no-resubmit rule).
     pub fn ensure_requests(
         &mut self,
         blocks: &[Block],
         theme: &DiagramTheme,
         base_dir: Option<&Path>,
+        remote_images: bool,
     ) {
         let mut requests = Vec::new();
         collect_surfaces(blocks, &mut requests);
@@ -631,6 +666,12 @@ impl SurfaceEngine {
         let image_jobs: Vec<([u8; 32], String)> = image_dests
             .into_iter()
             .filter_map(|dest| {
+                // Issue #170 (REQ-004): a remote destination with
+                // the setting off is never submitted — no socket,
+                // no worker job, no recorded failure.
+                if !remote_images && image_surface::is_remote(&dest) {
+                    return None;
+                }
                 let key = match image_surface::cache_key(&dest, base_dir) {
                     Ok(key) => key,
                     Err(_) => return None,
@@ -668,6 +709,7 @@ impl SurfaceEngine {
                 key,
                 dest,
                 base_dir: base_dir_owned.clone(),
+                remote_images,
             });
         }
     }
@@ -752,8 +794,15 @@ impl SurfaceEngine {
 
     /// Immutable renderer snapshot for this frame, keyed under the
     /// given theme (issue #131): [`Surfaces::view`] recomputes the
-    /// same keys the engine's caches hold.
-    pub fn snapshot(&self, theme: &DiagramTheme, base_dir: Option<&Path>) -> Surfaces {
+    /// same keys the engine's caches hold. Issue #170: `remote_images`
+    /// rides the snapshot so [`Surfaces::image_view`] can gate remote
+    /// destinations without an engine round-trip.
+    pub fn snapshot(
+        &self,
+        theme: &DiagramTheme,
+        base_dir: Option<&Path>,
+        remote_images: bool,
+    ) -> Surfaces {
         Surfaces {
             theme_hash: theme.hash_tag(),
             entries: self
@@ -771,6 +820,7 @@ impl SurfaceEngine {
                 .map(|(key, message)| (*key, message.clone()))
                 .collect(),
             base_dir: base_dir.map(Path::to_path_buf),
+            remote_images,
             images: self
                 .image_cache
                 .lock()
@@ -1042,9 +1092,9 @@ mod tests {
 
     fn settle_with(engine: &mut SurfaceEngine, blocks: &[Block], theme: &DiagramTheme) -> Surfaces {
         for _ in 0..SETTLE_ITERATIONS {
-            engine.ensure_requests(blocks, theme, None);
+            engine.ensure_requests(blocks, theme, None, false);
             engine.poll();
-            let snap = engine.snapshot(theme, None);
+            let snap = engine.snapshot(theme, None, false);
             let mut requests = Vec::new();
             collect_surfaces(blocks, &mut requests);
             let mut image_dests = Vec::new();
@@ -1207,7 +1257,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done(); // clear the completion that settled it
-        engine.ensure_requests(&blocks, &light_theme(), None);
+        engine.ensure_requests(&blocks, &light_theme(), None, false);
         engine.poll();
         assert!(!engine.take_done(), "cached source re-submitted");
     }
@@ -1219,7 +1269,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done();
-        engine.ensure_requests(&blocks, &light_theme(), None);
+        engine.ensure_requests(&blocks, &light_theme(), None, false);
         engine.poll();
         assert!(!engine.take_done(), "failed source re-submitted");
     }
@@ -1326,13 +1376,13 @@ mod tests {
         // Round trip: the light render is served from cache — no new
         // work, identical bytes.
         engine.take_done();
-        engine.ensure_requests(&blocks, &light, None);
+        engine.ensure_requests(&blocks, &light, None, false);
         engine.poll();
         assert!(
             !engine.take_done(),
             "light renders must be served from cache after the round trip"
         );
-        let snap = engine.snapshot(&light, None);
+        let snap = engine.snapshot(&light, None, false);
         assert_eq!(
             snap.view(SurfaceKind::Mermaid, mermaid_src),
             RenderView::Image(light_mermaid)
@@ -1498,12 +1548,13 @@ mod tests {
         engine: &mut SurfaceEngine,
         blocks: &[Block],
         base_dir: Option<&std::path::Path>,
+        remote_images: bool,
     ) -> Surfaces {
         let theme = light_theme();
         for _ in 0..SETTLE_ITERATIONS {
-            engine.ensure_requests(blocks, &theme, base_dir);
+            engine.ensure_requests(blocks, &theme, base_dir, remote_images);
             engine.poll();
-            let snap = engine.snapshot(&theme, base_dir);
+            let snap = engine.snapshot(&theme, base_dir, remote_images);
             let mut dests = Vec::new();
             collect_images(blocks, &mut dests);
             if dests
@@ -1531,7 +1582,7 @@ mod tests {
         write_temp_png(&dir, "pic.png", 8, 4, 255);
         let blocks = parse("![dot](pic.png)\n");
         let mut engine = SurfaceEngine::new();
-        let snap = settle_images(&mut engine, &blocks, Some(&dir));
+        let snap = settle_images(&mut engine, &blocks, Some(&dir), false);
         match snap.image_view("pic.png") {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (8, 4));
@@ -1581,7 +1632,7 @@ mod tests {
         let dest = format!("data:image/png;base64,{b64}");
         let blocks = parse(&format!("![embed]({dest})\n"));
         let mut engine = SurfaceEngine::new();
-        let snap = settle_images(&mut engine, &blocks, None);
+        let snap = settle_images(&mut engine, &blocks, None, false);
         match snap.image_view(&dest) {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (2, 2));
@@ -1596,7 +1647,7 @@ mod tests {
     fn missing_image_degrades_with_file_not_found() {
         let blocks = parse("![gone](missing-image-169.png)\n");
         let mut engine = SurfaceEngine::new();
-        let snap = settle_images(&mut engine, &blocks, None);
+        let snap = settle_images(&mut engine, &blocks, None, false);
         match snap.image_view("missing-image-169.png") {
             ImageView::Failed(msg) => assert_eq!(msg, "file not found"),
             other => panic!(
@@ -1606,16 +1657,138 @@ mod tests {
         }
     }
 
+    /// Issue #170 (REQ-004): the setting defaults off — a remote
+    /// destination degrades to chip + reason. The snapshot gate
+    /// answers before any worker submission (no failure entry is
+    /// recorded), so flipping the setting on retries without a cache
+    /// clear; M1's worker-recorded degradation becomes immediate and
+    /// retry-safe.
     #[test]
     fn remote_image_degrades_with_remote_disabled() {
         let dest = "https://example.invalid/pic.png";
         let blocks = parse(&format!("![remote]({dest})\n"));
         let mut engine = SurfaceEngine::new();
-        let snap = settle_images(&mut engine, &blocks, None);
+        let snap = settle_images(&mut engine, &blocks, None, false);
         match snap.image_view(dest) {
             ImageView::Failed(msg) => assert_eq!(msg, "remote images disabled"),
-            ImageView::Ready(_) => panic!("remote image must not render in M1"),
+            ImageView::Ready(_) => panic!("remote image must not render while off"),
             ImageView::Pending => panic!("remote image should settle as failed"),
         }
+    }
+
+    // ----- issue #170: M2 formats through the engine (REQ-009) -----
+
+    /// A unique-per-test fixture directory (the
+    /// `local_png_decodes_on_the_worker` pattern).
+    fn temp_fixture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "slate-md-surf-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Issue #170 (REQ-009): one headless render per format — SVG
+    /// rasterizes through usvg on the worker at its natural size
+    /// (ADR-02), with the bundled font database available for text.
+    #[test]
+    fn svg_renders_through_the_engine() {
+        let dir = temp_fixture_dir("svg");
+        std::fs::write(
+            dir.join("pic.svg"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"6\" height=\"4\"><rect width=\"6\" height=\"4\" fill=\"#ff0000\"/></svg>",
+        )
+        .unwrap();
+        let blocks = parse("![dot](pic.svg)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, Some(&dir), false);
+        match snap.image_view("pic.svg") {
+            ImageView::Ready(image) => {
+                assert_eq!((image.width, image.height), (6, 4));
+                let pixel = image.rgba.get_pixel(0, 0).0;
+                assert_eq!(&pixel[..3], &[255, 0, 0], "fill color");
+            }
+            ImageView::Failed(msg) => panic!("image failed: {msg}"),
+            ImageView::Pending => panic!("image pending"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #170 (REQ-009): WebP decodes through the `image` crate's
+    /// pure-Rust codec on the worker.
+    #[test]
+    fn webp_renders_through_the_engine() {
+        let dir = temp_fixture_dir("webp");
+        let mut img = image::RgbaImage::new(3, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([10, 200, 90, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(img.as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        std::fs::write(dir.join("pic.webp"), &bytes).unwrap();
+        let blocks = parse("![dot](pic.webp)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, Some(&dir), false);
+        match snap.image_view("pic.webp") {
+            ImageView::Ready(image) => {
+                assert_eq!((image.width, image.height), (3, 2));
+                assert_eq!(image.rgba.get_pixel(0, 0).0, [10, 200, 90, 255]);
+            }
+            ImageView::Failed(msg) => panic!("image failed: {msg}"),
+            ImageView::Pending => panic!("image pending"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #170 (REQ-009): an animated GIF shows its **first
+    /// frame** (ADR-03) — the engine test asserts frame 0's
+    /// dimensions and color, never frame 1's.
+    #[test]
+    fn gif_first_frame_renders_through_the_engine() {
+        let dir = temp_fixture_dir("gif");
+        use image::codecs::gif::{GifEncoder, Repeat};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(Repeat::Finite(1)).unwrap();
+            // Frame 0: 6×4 red. Frame 1: 6×4 blue — a playback or
+            // ordering leak would surface as the blue pixel.
+            let mut frame0 = vec![0u8; 6 * 4 * 4];
+            for px in frame0.chunks_exact_mut(4) {
+                px.copy_from_slice(&[255, 0, 0, 255]);
+            }
+            let mut frame1 = vec![0u8; 6 * 4 * 4];
+            for px in frame1.chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 255, 255]);
+            }
+            encoder
+                .encode(&frame0, 6, 4, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            encoder
+                .encode(&frame1, 6, 4, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        std::fs::write(dir.join("pic.gif"), &bytes).unwrap();
+        let blocks = parse("![dot](pic.gif)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, Some(&dir), false);
+        match snap.image_view("pic.gif") {
+            ImageView::Ready(image) => {
+                assert_eq!((image.width, image.height), (6, 4), "frame-0 dims");
+                let pixel = image.rgba.get_pixel(0, 0).0;
+                assert_eq!(&pixel[..3], &[255, 0, 0], "frame-0 color");
+            }
+            ImageView::Failed(msg) => panic!("image failed: {msg}"),
+            ImageView::Pending => panic!("image pending"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

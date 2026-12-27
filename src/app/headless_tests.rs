@@ -1621,14 +1621,23 @@ fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &
     for attempt in 0..SETTLE_LIMIT_ATTEMPTS {
         let view = cx.update(|_, app_cx| {
             app.update(app_cx, |shell, shell_cx| {
+                // Issue #170: the remote-images setting rides the
+                // production-mirroring pump (this helper is math-only,
+                // so the value never gates a job here — it keeps the
+                // pump identical to the frame path).
+                let remote_images = shell.remote_images;
                 shell.preview_view.update(shell_cx, |pv, pv_cx| {
                     let theme = pv.diagram_theme(pv_cx);
                     let base_dir = pv.document_base_dir(pv_cx);
-                    pv.surfaces
-                        .ensure_requests(&blocks, &theme, base_dir.as_deref());
+                    pv.surfaces.ensure_requests(
+                        &blocks,
+                        &theme,
+                        base_dir.as_deref(),
+                        remote_images,
+                    );
                     pv.surfaces.poll();
                     pv.surfaces
-                        .snapshot(&theme, base_dir.as_deref())
+                        .snapshot(&theme, base_dir.as_deref(), remote_images)
                         .view(SurfaceKind::MathDisplay, source)
                 })
             })
@@ -2361,6 +2370,76 @@ fn reading_width_setter_persists_to_temp_config_dir(cx: &mut TestAppContext) {
         Some("slate-md")
     );
 }
+
+/// Issue #170 (REQ-004 acceptance): the setting starts off
+/// (offline-first, ADR-01) and the Settings panel's Remote images
+/// rows flip it through the `set_remote_images` contract — the value
+/// updates at once and persists to `ui-state.toml` in the
+/// test-override config dir (the
+/// `reading_width_setter_persists_to_temp_config_dir` pattern).
+#[gpui::test]
+fn settings_remote_images_toggle_persists(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    assert!(
+        !cx.update(|_, app_cx| app.read(app_cx).remote_images),
+        "the default must be offline-first"
+    );
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-remote-enabled");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.update(|_, app_cx| app.read(app_cx).remote_images),
+        "the Enabled row must flip the setting"
+    );
+
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = UiState::load(&dir).expect("ui-state.toml saved");
+    assert!(state.remote_images, "the toggle must persist");
+
+    // The Disabled row flips back — and persists again.
+    click_probe(cx, "settings-remote-disabled");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!cx.update(|_, app_cx| app.read(app_cx).remote_images));
+    let state = UiState::load(&dir).expect("ui-state.toml saved");
+    assert!(!state.remote_images);
+}
+
+/// Issue #170 (REQ-004 acceptance): the setting restores at startup —
+/// a persisted `remote_images = true` loads into the shell (the
+/// reading-width restore pattern,
+/// `startup_restores_persisted_reading_width`). Startup never
+/// rewrites the file.
+#[gpui::test]
+fn startup_restores_persisted_remote_images(cx: &mut TestAppContext) {
+    let isolation = ConfigIsolation::install();
+    let dir = recent::config_dir().expect("config dir under test override");
+    fs::write(
+        dir.join(UI_STATE_FILE),
+        "reading_width = \"wide\"\nremote_images = true\n",
+    )
+    .unwrap();
+
+    seed_in(cx);
+
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    assert!(
+        cx.update(|_, app_cx| app.read(app_cx).remote_images),
+        "the persisted value must load into the shell"
+    );
+    assert_eq!(
+        UiState::load(&dir).map(|state| state.remote_images),
+        Some(true),
+        "startup must not rewrite state"
+    );
+    drop(isolation);
+}
 // ----- issue #98: diagram zoom viewer ------------------------------------
 //
 // Probe mechanics: the overlay tags the modal, the scroll body and the
@@ -2503,12 +2582,13 @@ fn math_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let image = cx.update(|_, app_cx| {
             app.update(app_cx, |shell, shell_cx| {
+                let remote_images = shell.remote_images;
                 shell.preview_view.update(shell_cx, |pv, pv_cx| {
                     let theme = pv.diagram_theme(pv_cx);
                     let base_dir = pv.document_base_dir(pv_cx);
                     matches!(
                         pv.surfaces
-                            .snapshot(&theme, base_dir.as_deref())
+                            .snapshot(&theme, base_dir.as_deref(), remote_images)
                             .view(SurfaceKind::MathDisplay, source),
                         RenderView::Image(_)
                     )

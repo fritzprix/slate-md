@@ -1,29 +1,40 @@
 //! Inline image classification, path resolution, caps, cache keys, and
-//! decode (issue #169, M1 of `docs/features/image-display`).
+//! decode (issue #169, M1; issue #170, M2 format + source extensions of
+//! `docs/features/image-display`).
 //!
 //! Classification and path resolution are pure: no GPUI, no network.
-//! File I/O and PNG/JPEG decode run on the surface worker (preview) or
-//! the PDF export worker, never on the UI thread. Remote `https://`
-//! sources degrade with [`ImageReason::RemoteDisabled`] in this
-//! milestone; the `remote_images` setting is M2.
+//! File I/O, PNG/JPEG/WebP/GIF decode, SVG rasterization (usvg), and
+//! the remote `https://` fetch run on the surface worker (preview) or
+//! the PDF export worker, never on the UI thread. Remote sources fetch
+//! only when the `remote_images` setting is on (REQ-004, ADR-01
+//! default off) with the D-07 guardrails — 10 s timeout, 10 MB body
+//! cap, at most 3 redirects, no auth/cookies. Every failure degrades
+//! with an [`ImageReason`] (REQ-006).
 
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, RgbaImage};
 use sha2::{Digest, Sha256};
 
-/// Per-image byte cap (SPEC REQ-005 / M2 remote body cap). A source
-/// larger than this degrades with [`ImageReason::TooLarge`] before
-/// decode.
+/// Per-image byte cap (SPEC REQ-005). The remote body cap is the same
+/// 10 MB (REQ-004 / D-07). A source larger than this degrades with
+/// [`ImageReason::TooLarge`] before decode.
 pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Pixel cap: oversized rasters are downscaled so `width * height`
 /// stays at or under this budget (SPEC REQ-005).
 pub(crate) const MAX_PIXELS: u64 = 16_777_216;
+
+/// Issue #170 (REQ-004 / D-07): the remote fetch guardrails — a
+/// 10 s timeout per request and at most 3 redirect hops. The timeout
+/// bounds worst-case worker occupancy (D-07); the redirect cap keeps
+/// a redirect loop from pinning the worker.
+pub(crate) const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_REDIRECTS: usize = 3;
 
 /// Closed set of decode/resolve failures. Each variant maps onto one
 /// of the five REQ-006 user-facing strings.
@@ -36,14 +47,17 @@ pub(crate) enum ImageReason {
         pixels: u64,
     },
     RemoteDisabled,
-    // M2 remote fetch constructs these; M1 keeps the closed mapping.
-    #[allow(dead_code)]
+    // Issue #170: the remote fetch constructs these (M2); the M1
+    // comment kept them out of the build until then.
     FetchTimeout,
-    #[allow(dead_code)]
+    /// Issue #170: a remote fetch that did not produce a decodable
+    /// 2xx body. `code` is the HTTP status; `0` marks a transport
+    /// failure that never reached an HTTP response (DNS, TLS,
+    /// connection refused) — every variant shows "fetch failed"
+    /// (REQ-006's closed set has no separate network string).
     FetchHttp {
         code: u16,
     },
-    #[allow(dead_code)]
     RedirectLimit,
     Io {
         msg: String,
@@ -158,7 +172,16 @@ fn classify_data(rest: &str) -> Result<ImageSource, ImageReason> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" {
+    // Issue #170 (M2): the mime whitelist tracks the decode set —
+    // PNG/JPEG (M1) plus WebP, GIF, and SVG (the `data:` branch of
+    // [`decode_bytes`]'s format handling).
+    if mime != "image/png"
+        && mime != "image/jpeg"
+        && mime != "image/jpg"
+        && mime != "image/webp"
+        && mime != "image/gif"
+        && mime != "image/svg+xml"
+    {
         return Err(ImageReason::UnsupportedFormat);
     }
     let bytes = decode_base64(payload).map_err(|_| ImageReason::UnsupportedFormat)?;
@@ -262,20 +285,68 @@ pub(crate) fn cache_key(dest: &str, base_dir: Option<&Path>) -> Result<[u8; 32],
     Ok(hasher.finalize().into())
 }
 
+/// Issue #170: `true` when `dest` is an `http://`/`https://` source —
+/// the destinations the `remote_images` setting gates (REQ-004). The
+/// surface engine uses it to skip the worker submission and to fail
+/// the snapshot immediately when the setting is off.
+pub(crate) fn is_remote(dest: &str) -> bool {
+    matches!(classify(dest), Ok(ImageSource::Remote { .. }))
+}
+
 fn path_key_bytes(path: &Path) -> Vec<u8> {
     // Windows separators and UNC paths normalize before cache keying
     // (SPEC constraints).
     path.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
+/// Issue #170: the injected-remote-transport seam (REQ-004's "or
+/// injected transport" acceptance criterion). Production is
+/// [`ureq_fetch`]; tests pass canned closures through
+/// [`load_and_decode_with_remote`]. The guardrails (timeout / body
+/// cap / redirect cap) are the transport's job — an injected closure
+/// simulates a breach by returning the matching [`ImageReason`].
+pub(crate) type RemoteFetch<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, ImageReason>;
+
 /// Load and decode one image source to RGBA8, applying byte and pixel
-/// caps. Never panics: every failure is an [`ImageReason`].
+/// caps. Never panics: every failure is an [`ImageReason`]. The remote
+/// branch fetches through the production ureq transport when
+/// `remote_images` is on (REQ-004); the setting off degrades with
+/// [`ImageReason::RemoteDisabled`] before any socket opens.
 pub(crate) fn load_and_decode(
     dest: &str,
     base_dir: Option<&Path>,
+    remote_images: bool,
+) -> Result<RgbaImage, ImageReason> {
+    load_and_decode_with_remote(dest, base_dir, remote_images, &ureq_fetch)
+}
+
+/// [`load_and_decode`] with an injected remote transport. The fetch
+/// runs here — on the caller's thread, which in production is the
+/// surface or PDF-export worker, never the UI thread (REQ-005).
+pub(crate) fn load_and_decode_with_remote(
+    dest: &str,
+    base_dir: Option<&Path>,
+    remote_images: bool,
+    fetch: RemoteFetch<'_>,
 ) -> Result<RgbaImage, ImageReason> {
     match classify(dest)? {
-        ImageSource::Remote { .. } => Err(ImageReason::RemoteDisabled),
+        ImageSource::Remote { url } => {
+            if !remote_images {
+                return Err(ImageReason::RemoteDisabled);
+            }
+            let bytes = fetch(&url)?;
+            // The production transport already streams with the cap;
+            // the check keeps an injected oversized body from
+            // reaching the decoder (SPEC: remote bodies are
+            // size-checked before full decode).
+            if bytes.len() > MAX_BYTES {
+                return Err(ImageReason::TooLarge {
+                    bytes: bytes.len(),
+                    pixels: 0,
+                });
+            }
+            decode_bytes(&bytes)
+        }
         ImageSource::Data { bytes, .. } => decode_bytes(&bytes),
         ImageSource::Local { path } => {
             let resolved = resolve_local(&path, base_dir);
@@ -304,7 +375,138 @@ pub(crate) fn load_and_decode(
     }
 }
 
-/// Decode PNG or JPEG bytes to RGBA8 and downscale past the pixel cap.
+/// Issue #170 (REQ-004 / D-07): the production remote transport — the
+/// only code in this module that opens a socket. Guardrails: a
+/// 10 s timeout, a 10 MB streaming body cap, at most
+/// [`MAX_REDIRECTS`] redirect hops with every resolved target
+/// re-validated by [`target_is_fetchable`], and no auth/cookies (a
+/// fresh anonymous agent; ureq sends no cookies, and the initial URL
+/// and every hop are rejected when they carry credentials — issue
+/// #170 G2). The `redirects(0)` + manual-follow discipline mirrors
+/// [`crate::theme_github`]'s transport so each hop is re-checked
+/// instead of followed blindly.
+fn ureq_fetch(url: &str) -> Result<Vec<u8>, ImageReason> {
+    // G2: the initial URL is held to the same guardrail as every
+    // redirect hop; the check runs before the agent exists, so a
+    // credential-bearing target never opens a socket. `code: 0` —
+    // "fetch failed": the request never reached an HTTP response.
+    let initial = url::Url::parse(url).map_err(|_| ImageReason::FetchHttp { code: 0 })?;
+    if !target_is_fetchable(&initial) {
+        return Err(ImageReason::FetchHttp { code: 0 });
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(REMOTE_TIMEOUT)
+        .redirects(0)
+        .build();
+    let mut current = url.to_string();
+    let mut hops = 0usize;
+    loop {
+        let response = match agent.get(&current).call() {
+            Ok(response) => response,
+            // 4xx/5xx arrive as errors with the response attached;
+            // the status classification below stays the single point.
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
+                return Err(classify_transport_error(&transport));
+            }
+        };
+        match response.status() {
+            200..=299 => return read_capped(response.into_reader()),
+            300..=399 => {
+                let location = response
+                    .header("location")
+                    .map(str::trim)
+                    .filter(|location| !location.is_empty());
+                let Some(location) = location else {
+                    // A 3xx with no usable Location is not followable;
+                    // report the status that triggered it.
+                    return Err(ImageReason::FetchHttp {
+                        code: response.status(),
+                    });
+                };
+                hops += 1;
+                if hops > MAX_REDIRECTS {
+                    return Err(ImageReason::RedirectLimit);
+                }
+                current = resolve_redirect(&current, location, response.status())?;
+            }
+            status => return Err(ImageReason::FetchHttp { code: status }),
+        }
+    }
+}
+
+/// Fetch-target guardrail shared by the initial URL and every
+/// redirect hop: http(s) scheme only, and no embedded credentials.
+/// `url::Url` exposes userinfo via `username`/`password`; either one
+/// present means ureq would carry credentials on the wire, which the
+/// "no auth/cookies" rule (REQ-004) forbids (issue #170 G2).
+fn target_is_fetchable(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// Resolve one redirect `Location` against the current URL and
+/// re-validate the target with [`target_is_fetchable`]: a redirect
+/// must not escape the scheme whitelist (no `file://`, `data:`) nor
+/// carry credentials through a 302. An unfetchable target reports the
+/// status that triggered it — "fetch failed" (REQ-006).
+fn resolve_redirect(current: &str, location: &str, status: u16) -> Result<String, ImageReason> {
+    let unfetchable = || ImageReason::FetchHttp { code: status };
+    let base = url::Url::parse(current).map_err(|_| unfetchable())?;
+    let next = base.join(location).map_err(|_| unfetchable())?;
+    if !target_is_fetchable(&next) {
+        return Err(unfetchable());
+    }
+    Ok(next.to_string())
+}
+
+/// Map a ureq transport failure onto the closed reason set: ureq
+/// surfaces timeouts as an `io::ErrorKind::TimedOut` source (the
+/// 10 s guardrail, REQ-004); everything else never reached an HTTP
+/// response and maps to `FetchHttp { code: 0 }` — "fetch failed"
+/// (REQ-006). The same discrimination [`crate::theme_github`]'s
+/// transport applies for its own vocabulary.
+fn classify_transport_error(transport: &ureq::Transport) -> ImageReason {
+    let timed_out = std::error::Error::source(transport)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut);
+    if timed_out {
+        ImageReason::FetchTimeout
+    } else {
+        ImageReason::FetchHttp { code: 0 }
+    }
+}
+
+/// Stream the response body to the end, aborting as soon as one byte
+/// past [`MAX_BYTES`] arrives (REQ-004's body cap — no unbounded
+/// buffering; the `theme_github` `read_capped` pattern). A read
+/// timeout degrades as [`ImageReason::FetchTimeout`].
+fn read_capped(mut reader: impl Read) -> Result<Vec<u8>, ImageReason> {
+    let mut body = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_BYTES.saturating_add(1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                ImageReason::FetchTimeout
+            } else {
+                ImageReason::FetchHttp { code: 0 }
+            }
+        })?;
+    if body.len() > MAX_BYTES {
+        return Err(ImageReason::TooLarge {
+            bytes: body.len(),
+            pixels: 0,
+        });
+    }
+    Ok(body)
+}
+
+/// Decode PNG, JPEG, WebP, or GIF (first frame — ADR-03, no playback)
+/// bytes, or rasterize SVG (ADR-02, via usvg), to RGBA8; downscale
+/// past the pixel cap. Issue #170 extends M1's PNG/JPEG set.
 pub(crate) fn decode_bytes(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
     if bytes.len() > MAX_BYTES {
         return Err(ImageReason::TooLarge {
@@ -312,13 +514,25 @@ pub(crate) fn decode_bytes(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
             pixels: 0,
         });
     }
+    // Issue #170 (ADR-02): SVG is text, so the `image` crate's
+    // magic-byte probe never sees it — sniff and rasterize first.
+    if let Some(svg) = svg_candidate(bytes) {
+        return decode_svg(svg);
+    }
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| ImageReason::Io { msg: e.to_string() })?;
     let format = reader.format().ok_or(ImageReason::UnsupportedFormat)?;
-    if format != ImageFormat::Png && format != ImageFormat::Jpeg {
+    if format != ImageFormat::Png
+        && format != ImageFormat::Jpeg
+        && format != ImageFormat::WebP
+        && format != ImageFormat::Gif
+    {
         return Err(ImageReason::UnsupportedFormat);
     }
+    // GIF: `decode` yields frame 0 only (the gif decoder's
+    // `next_frame_info` first call — ADR-03); the remaining frames
+    // stay behind `into_animation` (OQ-01, deferred).
     let decoded = reader
         .decode()
         .map_err(|_| ImageReason::UnsupportedFormat)?;
@@ -326,6 +540,79 @@ pub(crate) fn decode_bytes(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
     let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
     if pixels > MAX_PIXELS {
         rgba = downscale_to_pixel_cap(rgba);
+    }
+    Ok(rgba)
+}
+
+/// Issue #170 (ADR-02): SVG sniffing. A source whose first
+/// non-whitespace byte (after an optional UTF-8 BOM) is `<svg` or an
+/// `<?xml` declaration is handed to usvg — the parser of record for
+/// this tree. A non-SVG XML document fails usvg's parse and degrades
+/// as [`ImageReason::UnsupportedFormat`]; raster magic bytes never
+/// collide with `<`/`?`.
+fn svg_candidate(bytes: &[u8]) -> Option<&[u8]> {
+    let mut start = 0;
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        start = 3;
+    }
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let head = &bytes[start..];
+    if head.starts_with(b"<svg") || head.starts_with(b"<?xml") {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+/// Issue #170 (ADR-02): rasterize SVG through usvg + tiny-skia — the
+/// same in-tree stack [`crate::plantuml::native`] uses for PlantUML
+/// output, including the memoized shared Cousine font database
+/// ([`crate::plantuml::native::shared_font_db`]) so SVG text renders
+/// offline without a per-decode OS font rescan. The pixmap renders at
+/// the SVG's natural size, downscaled through the render transform
+/// past the pixel cap (a pathological 100k×100k viewBox never
+/// allocates first), then the premultiplied pixels are demultiplied
+/// onto the straight-alpha `RgbaImage` contract every other format
+/// already honors (D-09: transparency as-is, no matte).
+fn decode_svg(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ImageReason::UnsupportedFormat)?;
+    let mut opts = resvg::usvg::Options::default();
+    // Issue #170 (G1): the memoized shared database — one OS font
+    // scan per process, not one per SVG decode.
+    opts.fontdb = crate::plantuml::native::shared_font_db();
+    let tree =
+        resvg::usvg::Tree::from_str(text, &opts).map_err(|_| ImageReason::UnsupportedFormat)?;
+    let size = tree.size();
+    let width = size.width().ceil().max(1.0) as u32;
+    let height = size.height().ceil().max(1.0) as u32;
+    let pixels = u64::from(width) * u64::from(height);
+    let (scale, target_w, target_h) = if pixels > MAX_PIXELS {
+        let s = (MAX_PIXELS as f64 / pixels as f64).sqrt() as f32;
+        let tw = ((f64::from(width) * f64::from(s)).floor() as u32).max(1);
+        let th = ((f64::from(height) * f64::from(s)).floor() as u32).max(1);
+        (s, tw, th)
+    } else {
+        (1.0, width, height)
+    };
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h).ok_or(ImageReason::Io {
+        msg: "svg pixmap allocation failed".into(),
+    })?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = RgbaImage::new(target_w, target_h);
+    for (src, dst) in pixmap.pixels().iter().zip(rgba.pixels_mut()) {
+        let straight = src.demultiply();
+        dst.0 = [
+            straight.red(),
+            straight.green(),
+            straight.blue(),
+            straight.alpha(),
+        ];
     }
     Ok(rgba)
 }
@@ -463,7 +750,7 @@ mod tests {
     #[test]
     fn missing_path_decodes_as_not_found() {
         let dir = temp_dir();
-        let err = load_and_decode("no-such-image.png", Some(&dir)).unwrap_err();
+        let err = load_and_decode("no-such-image.png", Some(&dir), false).unwrap_err();
         assert_eq!(err, ImageReason::NotFound);
         assert_eq!(err.user_message(), "file not found");
         let _ = fs::remove_dir_all(&dir);
@@ -476,7 +763,7 @@ mod tests {
         // One byte over the cap: the capped read stays at MAX_BYTES + 1
         // and the file degrades with TooLarge before decode (REQ-005).
         fs::write(&path, vec![0u8; MAX_BYTES + 1]).expect("write big file");
-        let err = load_and_decode("big.png", Some(&dir)).unwrap_err();
+        let err = load_and_decode("big.png", Some(&dir), false).unwrap_err();
         assert_eq!(
             err,
             ImageReason::TooLarge {
@@ -544,10 +831,238 @@ mod tests {
         assert_eq!(ImageReason::FetchTimeout.user_message(), "fetch failed");
     }
 
+    /// Issue #170 (REQ-004): the setting defaults off — a remote
+    /// source degrades with [`ImageReason::RemoteDisabled`] (the M1
+    /// contract, now gated by the persisted `remote_images` value
+    /// instead of a milestone boundary).
     #[test]
-    fn remote_https_is_disabled_in_m1() {
-        let err = load_and_decode("https://example.com/a.png", None).unwrap_err();
+    fn remote_https_is_disabled_when_the_setting_is_off() {
+        let err = load_and_decode("https://example.com/a.png", None, false).unwrap_err();
         assert_eq!(err, ImageReason::RemoteDisabled);
+        assert_eq!(err.user_message(), "remote images disabled");
+    }
+
+    // ----- issue #170: remote fetch behind the setting (REQ-004) -----
+
+    /// A solid-color PNG as bytes — the transport tests need a
+    /// decodable body without touching the filesystem.
+    fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut img = RgbaImage::new(w, h);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba(rgba);
+        }
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("encode png");
+        bytes
+    }
+
+    /// Setting off → [`ImageReason::RemoteDisabled`] and the
+    /// transport is never called: offline-first means no socket
+    /// opens without the toggle (ADR-01, SPEC constraints).
+    #[test]
+    fn remote_off_disables_before_the_transport() {
+        let calls = std::cell::Cell::new(0);
+        let fetch = |url: &str| -> Result<Vec<u8>, ImageReason> {
+            calls.set(calls.get() + 1);
+            assert!(url.starts_with("https://"), "the URL rides the job");
+            Ok(solid_png(1, 1, [255, 0, 0, 255]))
+        };
+        let err = load_and_decode_with_remote("https://example.com/a.png", None, false, &fetch)
+            .unwrap_err();
+        assert_eq!(err, ImageReason::RemoteDisabled);
+        assert_eq!(calls.get(), 0, "the transport must not run while off");
+    }
+
+    /// Setting on → the injected body decodes to the rendered image
+    /// (the acceptance criterion's "injected transport → renders").
+    #[test]
+    fn remote_on_renders_through_the_injected_transport() {
+        let fetch =
+            |_url: &str| -> Result<Vec<u8>, ImageReason> { Ok(solid_png(2, 3, [9, 8, 7, 255])) };
+        let rgba = load_and_decode_with_remote("https://example.com/a.png", None, true, &fetch)
+            .expect("remote render");
+        assert_eq!(rgba.dimensions(), (2, 3));
+        assert_eq!(rgba.get_pixel(0, 0).0, [9, 8, 7, 255]);
+    }
+
+    /// Each guardrail breach maps onto its documented reason: the
+    /// timeout, the HTTP status, and the redirect limit all surface
+    /// as "fetch failed" (the closed five-string set, REQ-006).
+    #[test]
+    fn remote_guardrail_breaches_map_to_reasons() {
+        let breaches = [
+            ImageReason::FetchTimeout,
+            ImageReason::FetchHttp { code: 404 },
+            // `code: 0` — a transport failure that never reached an
+            // HTTP response (DNS, TLS, connection refused).
+            ImageReason::FetchHttp { code: 0 },
+            ImageReason::RedirectLimit,
+        ];
+        for reason in breaches {
+            let fetch = |_url: &str| -> Result<Vec<u8>, ImageReason> { Err(reason.clone()) };
+            let err = load_and_decode_with_remote("https://example.com/a.png", None, true, &fetch)
+                .unwrap_err();
+            assert_eq!(err, reason);
+            assert_eq!(err.user_message(), "fetch failed");
+        }
+    }
+
+    /// An oversized remote body degrades with "too large" before the
+    /// decoder ever sees it (SPEC: remote bodies are size-checked
+    /// before full decode; the production transport streams with the
+    /// same cap).
+    #[test]
+    fn remote_oversized_body_degrades_as_too_large() {
+        let fetch =
+            move |_url: &str| -> Result<Vec<u8>, ImageReason> { Ok(vec![0u8; MAX_BYTES + 1]) };
+        let err = load_and_decode_with_remote("https://example.com/a.png", None, true, &fetch)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ImageReason::TooLarge {
+                bytes: MAX_BYTES + 1,
+                pixels: 0
+            }
+        );
+        assert_eq!(err.user_message(), "too large");
+    }
+
+    /// A redirect hop must not carry credentials (issue #170 G2): a
+    /// `Location` with userinfo — username, password, or both — is
+    /// rejected as "fetch failed" instead of being followed.
+    #[test]
+    fn redirect_to_credential_url_is_rejected() {
+        for location in [
+            "https://user:pass@other.example.com/b.png",
+            "https://user@other.example.com/b.png",
+            "https://:pass@other.example.com/b.png",
+        ] {
+            let err = resolve_redirect("https://example.com/a.png", location, 302).unwrap_err();
+            assert_eq!(err, ImageReason::FetchHttp { code: 302 });
+            assert_eq!(err.user_message(), "fetch failed");
+        }
+    }
+
+    /// A clean relative hop still resolves — the guard rejects only
+    /// scheme escapes and embedded credentials.
+    #[test]
+    fn clean_redirect_hop_still_resolves() {
+        let next =
+            resolve_redirect("https://example.com/a.png", "/b.png", 302).expect("relative hop");
+        assert_eq!(next, "https://example.com/b.png");
+    }
+
+    /// The initial URL is held to the same no-credentials rule (issue
+    /// #170 G2): the shared guard rejects userinfo, and the production
+    /// transport refuses a credential-bearing target before any
+    /// socket opens.
+    #[test]
+    fn initial_url_credential_guard() {
+        let cred = url::Url::parse("https://user:pass@example.com/a.png").expect("parses");
+        assert!(!target_is_fetchable(&cred));
+        let clean = url::Url::parse("https://example.com/a.png").expect("parses");
+        assert!(target_is_fetchable(&clean));
+        // End-to-end: `ureq_fetch` maps the rejection to "fetch
+        // failed" before building the agent.
+        let err = ureq_fetch("https://user:pass@example.com/a.png").unwrap_err();
+        assert_eq!(err, ImageReason::FetchHttp { code: 0 });
+        assert_eq!(err.user_message(), "fetch failed");
+    }
+
+    // ----- issue #170: M2 formats (REQ-009) -----
+
+    /// SVG rasterizes through usvg at its natural size (ADR-02): a
+    /// 6×4 red rect decodes to (6, 4) carrying the fill color.
+    #[test]
+    fn svg_decodes_at_natural_size() {
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"6\" height=\"4\"><rect width=\"6\" height=\"4\" fill=\"#ff0000\"/></svg>";
+        let rgba = decode_bytes(svg).expect("svg decode");
+        assert_eq!(rgba.dimensions(), (6, 4));
+        let pixel = rgba.get_pixel(0, 0).0;
+        assert_eq!(&pixel[..3], &[255, 0, 0], "fill color");
+        assert_eq!(pixel[3], 255);
+    }
+
+    /// An SVG past the pixel cap renders downscaled through the
+    /// render transform — the cap holds without ever allocating the
+    /// oversized pixmap first (the worker's memory bound).
+    #[test]
+    fn oversized_svg_downscales_to_the_pixel_cap() {
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8000\" height=\"8000\"><rect width=\"8000\" height=\"8000\" fill=\"#00ff00\"/></svg>";
+        let rgba = decode_bytes(svg).expect("svg decode");
+        let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
+        assert!(pixels <= MAX_PIXELS, "cap breached: {pixels}");
+        assert!(rgba.width() < 8000 && rgba.height() < 8000);
+    }
+
+    /// WebP decodes through the `image` crate's pure-Rust codec
+    /// (issue #170): the lossless encoder round-trips exact colors.
+    #[test]
+    fn webp_decodes_lossless() {
+        let mut img = RgbaImage::new(3, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([10, 200, 90, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(img.as_raw(), 3, 2, image::ExtendedColorType::Rgba8)
+            .expect("encode webp");
+        assert_eq!(&bytes[..4], b"RIFF", "the magic probe sees RIFF/WEBP");
+        let rgba = decode_bytes(&bytes).expect("webp decode");
+        assert_eq!(rgba.dimensions(), (3, 2));
+        assert_eq!(rgba.get_pixel(1, 1).0, [10, 200, 90, 255]);
+    }
+
+    /// GIF renders its **first frame** (ADR-03): a two-frame
+    /// animation decodes to frame 0's dimensions and color — never
+    /// the later frame, never a playback artifact (OQ-01 deferred).
+    #[test]
+    fn gif_renders_first_frame_only() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(Repeat::Finite(1)).expect("repeat");
+            // Frame 0: 6×4 red. Frame 1: 6×4 blue — if playback or
+            // frame ordering leaked, the color assertion would fail.
+            let mut frame0 = vec![0u8; 6 * 4 * 4];
+            for px in frame0.chunks_exact_mut(4) {
+                px.copy_from_slice(&[255, 0, 0, 255]);
+            }
+            let mut frame1 = vec![0u8; 6 * 4 * 4];
+            for px in frame1.chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 255, 255]);
+            }
+            encoder
+                .encode(&frame0, 6, 4, image::ExtendedColorType::Rgba8)
+                .expect("frame 0");
+            encoder
+                .encode(&frame1, 6, 4, image::ExtendedColorType::Rgba8)
+                .expect("frame 1");
+        }
+        assert_eq!(&bytes[..6], b"GIF89a");
+        let rgba = decode_bytes(&bytes).expect("gif decode");
+        assert_eq!(rgba.dimensions(), (6, 4), "frame-0 dimensions");
+        let pixel = rgba.get_pixel(0, 0).0;
+        assert_eq!(&pixel[..3], &[255, 0, 0], "frame-0 color, not frame 1");
+    }
+
+    /// Issue #170: the `data:` mime whitelist tracks the decode set —
+    /// an `image/svg+xml` data URI classifies and decodes, while an
+    /// unknown mime still degrades as unsupported.
+    #[test]
+    fn data_uri_svg_classifies() {
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\"/>";
+        let b64 = encode_base64_for_test(svg);
+        let dest = format!("data:image/svg+xml;base64,{b64}");
+        let rgba = load_and_decode(&dest, None, false).expect("svg data uri");
+        assert_eq!(rgba.dimensions(), (2, 2));
+        let bad = format!("data:image/tiff;base64,{b64}");
+        assert_eq!(
+            load_and_decode(&bad, None, false).unwrap_err(),
+            ImageReason::UnsupportedFormat
+        );
     }
 
     #[test]
@@ -563,7 +1078,7 @@ mod tests {
         };
         let b64 = encode_base64_for_test(&png);
         let dest = format!("data:image/png;base64,{b64}");
-        let rgba = load_and_decode(&dest, None).expect("data uri");
+        let rgba = load_and_decode(&dest, None, false).expect("data uri");
         assert_eq!(rgba.dimensions(), (1, 1));
         assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
     }
@@ -573,7 +1088,7 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("alpha.png");
         write_png(&path, 2, 2, [10, 20, 30, 0]);
-        let rgba = load_and_decode("alpha.png", Some(&dir)).expect("decode");
+        let rgba = load_and_decode("alpha.png", Some(&dir), false).expect("decode");
         assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
         let _ = fs::remove_dir_all(&dir);
     }

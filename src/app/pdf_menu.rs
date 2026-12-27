@@ -117,6 +117,9 @@ impl SlateApp {
             let state = ui_state::UiState {
                 reading_width: self.reading_width,
                 pdf: options,
+                // Issue #170: the remote-images setting rides along —
+                // `save` writes the whole state file.
+                remote_images: self.remote_images,
             };
             let _ = state.save(&dir);
         }
