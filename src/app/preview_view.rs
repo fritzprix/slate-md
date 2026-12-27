@@ -309,7 +309,12 @@ impl Render for PreviewView {
         // every window, and gpui re-renders this cached subtree while
         // `window.refreshing` — the new colors land without a restart
         // (a plain `SlateApp` notify would leave them stale).
-        let palette = markdown_render::Palette::for_variant(active_variant(cx));
+        let variant = active_variant(cx);
+        let palette = markdown_render::Palette::for_variant(variant);
+        // Issue #146: the theme's resolved typography rides the same
+        // per-frame theme read — a theme switch repaints this cached
+        // view with the new fonts, sizes and leading without a restart.
+        let typo = crate::theme::active_typography(variant);
         // Issue #131: the diagram/math theme follows the same resolved
         // palette — one source of truth for every engine call and
         // snapshot this frame.
@@ -354,6 +359,7 @@ impl Render for PreviewView {
         let column = markdown_render::column(
             &blocks,
             &palette,
+            &typo,
             width,
             &diagrams,
             &surf,

@@ -36,6 +36,44 @@ pub(crate) fn family_is_installed(cx: &App, family: &str) -> bool {
     installed.0 != missing.0
 }
 
+// ----- issue #146: the theme's `[typography]` family probes -----
+
+/// The body font family for the rendered column — the theme's resolved
+/// `body_font` when installed, else the built-in serif probe
+/// ([`serif_family`]), else `None` (inherit the app UI font). Never
+/// names a missing family: gpui panics when laying out text in one.
+pub(crate) fn body_font_family(cx: &App, typo: &ResolvedTypography) -> Option<SharedString> {
+    if !typo.body_font.is_empty() && family_is_installed(cx, &typo.body_font) {
+        return Some(SharedString::from(typo.body_font.as_str()));
+    }
+    serif_family(cx)
+}
+
+/// The heading font family — the theme's `heading_font`, falling back
+/// to its `body_font` (an empty heading font follows the body, per
+/// [`ResolvedTypography`]), each only when installed. `None` inherits
+/// the column's resolved body font.
+pub(crate) fn heading_font_family(cx: &App, typo: &ResolvedTypography) -> Option<SharedString> {
+    for name in [&typo.heading_font, &typo.body_font] {
+        if !name.is_empty() && family_is_installed(cx, name) {
+            return Some(SharedString::from(name.as_str()));
+        }
+    }
+    None
+}
+
+/// The mono family for code runs — the theme's resolved `mono_font`
+/// when installed, else the gpui-component global default (itself
+/// fallback-resolved by `gpui_component::init`, so a missing theme font
+/// can never crash text layout).
+pub(crate) fn mono_font_family(cx: &App, typo: &ResolvedTypography) -> SharedString {
+    if !typo.mono_font.is_empty() && family_is_installed(cx, &typo.mono_font) {
+        SharedString::from(typo.mono_font.as_str())
+    } else {
+        gpui_component::Theme::global(cx).mono_font_family.clone()
+    }
+}
+
 // ----- fenced-code syntax highlighting (issue #2) -----
 
 /// Bundled Sublime syntax definitions, parsed once per process (the

@@ -289,6 +289,10 @@ pub struct SlateApp {
     /// one, the pattern `PreviewView::stamp_edit` uses for the preview
     /// debounce (issue #71).
     toast_task: Option<Task<()>>,
+    /// Issue #146: the (theme id, font-warning) pair the last
+    /// fallback notice announced — [`Self::refresh_font_notice`] toasts
+    /// once per theme change instead of every frame.
+    font_notice_key: Option<String>,
     /// Issue #125: the in-app undo buffer for the most recent file
     /// delete (design §5.3, decisions #4/#6) — raw bytes for a
     /// lossless restore plus the open-document capture when the
@@ -474,6 +478,7 @@ impl SlateApp {
             search_scan_generation: 0,
             toast: None,
             toast_task: None,
+            font_notice_key: None,
             delete_undo: None,
             pending_folder_delete: None,
             drop_hover: None,
@@ -689,6 +694,57 @@ impl SlateApp {
             let _ = ThemeState::active(variant).save(&dir);
         }
         cx.notify();
+    }
+
+    /// Issue #146: the non-blocking fallback notice. Every render
+    /// surface probes the active theme's `[typography]` families before
+    /// naming them (`markdown_render::code` for the preview,
+    /// `editor_theme::apply_active_editor_theme` for the editor), and a
+    /// family this machine lacks silently resolves to the built-in
+    /// default — this surfaces *which* font fell back, once per theme
+    /// change, through the shared bottom-right toast (#114). The key
+    /// caches the last announced (theme id, warnings) pair: a steady
+    /// state never re-toasts and never resets the dismiss timer.
+    fn refresh_font_notice(&mut self, cx: &mut Context<Self>) {
+        let kind = editor_theme::active_variant(cx);
+        let theme = crate::theme::active_theme(kind);
+        let warnings = crate::theme::font_warnings(&theme, &|name| {
+            markdown_render::family_is_installed(cx, name)
+        });
+        let key = format!(
+            "{}|{}",
+            theme.id,
+            warnings
+                .iter()
+                .map(|warning| match warning {
+                    crate::theme::ValidationWarning::MissingFont {
+                        field, requested, ..
+                    } => format!("{field}={requested}"),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if self.font_notice_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.font_notice_key = Some(key);
+        let Some(crate::theme::ValidationWarning::MissingFont {
+            field,
+            requested,
+            fallback,
+        }) = warnings.first()
+        else {
+            return;
+        };
+        let more = (warnings.len() > 1).then(|| format!(" (+{} more)", warnings.len() - 1));
+        self.show_toast(
+            format!(
+                "Font \"{requested}\" ({field}) is not installed — falling back to {fallback}{}",
+                more.unwrap_or_default()
+            ),
+            cx,
+        );
     }
 
     /// Issue #58/#71: stamp the preview debounce from the editor-state
@@ -1088,6 +1144,10 @@ impl Render for SlateApp {
         // is closed makes the next open render in the new theme.
         self.preview_palette =
             markdown_render::Palette::for_variant(editor_theme::active_variant(cx));
+        // Issue #146: the non-blocking fallback notice for theme fonts
+        // this machine lacks — keyed, so it announces once per theme
+        // change and never resets the toast dismiss timer every frame.
+        self.refresh_font_notice(cx);
         // Issue #115: stale drag-hover sweep. When a platform file drag
         // ends without a drop (`Exited`/`Ended`), gpui clears the
         // internal drag and refreshes the window (gpui-0.3.0
