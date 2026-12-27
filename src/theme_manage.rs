@@ -42,6 +42,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::theme::{Theme, VariantKind, builtin_for};
@@ -274,11 +275,42 @@ pub fn restore_selected_theme(id: &str) -> Option<Theme> {
     restore_selected_theme_in(&themes_dir()?, id)
 }
 
-/// Create `dir` when needed and write one theme file (same shape as
-/// `ThemeState::save`: create_dir_all → write; callers surface the error).
+/// Create `dir` when needed and write one theme file through
+/// [`write_theme_atomic`] (callers surface the error).
 fn write_theme_file(dir: &Path, id: &str, text: &str) -> Result<(), ManageError> {
+    write_theme_atomic(dir, id, text)
+}
+
+/// Write one theme file **atomically** (issue #144, item 2): a sibling
+/// temp file `<id>.slate-theme.toml.<pid>-<seq>.tmp` receives the
+/// content and is renamed onto `<dir>/<id>.slate-theme.toml` — the same
+/// shape as `pdf_export::write_atomic` — so a concurrent reader (the
+/// #150 watcher) never observes a half-written file. Any write or
+/// rename failure removes the temp file and leaves an existing theme
+/// file untouched. `id` must be a single safe path component.
+pub fn write_theme_atomic(dir: &Path, id: &str, text: &str) -> Result<(), ManageError> {
+    if !is_safe_id(id) {
+        return Err(unsafe_id_error(id));
+    }
     fs::create_dir_all(dir).map_err(ManageError::Io)?;
-    fs::write(theme_file_path(dir, id), text).map_err(ManageError::Io)
+    let final_path = theme_file_path(dir, id);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{id}{THEME_FILE_SUFFIX}.{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ManageError::Io(err));
+    }
+    match fs::rename(&tmp, &final_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(ManageError::Io(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -539,5 +571,78 @@ mod tests {
         fs::write(dir.join("broken.slate-theme.toml"), "not toml [[[").unwrap();
         assert!(restore_selected_theme_in(&dir, "broken").is_none());
         assert!(restore_selected_theme_in(&dir.join("nope"), "nord").is_none());
+    }
+
+    // ----- issue #144: atomic theme persistence -----
+
+    /// Count `*.tmp` siblings in `dir` (the atomic write's temp files).
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_theme_atomic_round_trips_and_leaves_no_temp() {
+        let dir = tmp_dir("atomic-ok");
+        write_theme_atomic(&dir, "atomic", &theme_toml("atomic")).expect("atomic write");
+        let path = theme_file_path(&dir, "atomic");
+        assert!(path.is_file());
+        let reloaded = Theme::from_toml(&fs::read_to_string(&path).unwrap()).expect("valid");
+        assert_eq!(reloaded.id, "atomic");
+        // A second write replaces the file in place, still atomically.
+        write_theme_atomic(&dir, "atomic", &theme_toml("atomic")).expect("atomic rewrite");
+        assert!(path.is_file());
+        assert!(
+            temp_leftovers(&dir).is_empty(),
+            "temp files left behind: {:?}",
+            temp_leftovers(&dir)
+        );
+    }
+
+    #[test]
+    fn write_theme_atomic_cleans_up_when_rename_fails() {
+        let dir = tmp_dir("atomic-rename-fail");
+        // A directory at the final path makes the rename fail (file →
+        // directory on every supported platform).
+        fs::create_dir(theme_file_path(&dir, "blocked")).unwrap();
+        let err = write_theme_atomic(&dir, "blocked", &theme_toml("blocked"))
+            .expect_err("rename onto a directory must fail");
+        assert!(matches!(err, ManageError::Io(_)), "{err:?}");
+        assert!(
+            temp_leftovers(&dir).is_empty(),
+            "temp files left behind: {:?}",
+            temp_leftovers(&dir)
+        );
+        // The failing target is untouched.
+        assert!(theme_file_path(&dir, "blocked").is_dir());
+    }
+
+    #[test]
+    fn write_theme_atomic_rejects_unsafe_id() {
+        let dir = tmp_dir("atomic-unsafe");
+        for bad in ["../escape", "a/b", "", "."] {
+            let err = write_theme_atomic(&dir, bad, &theme_toml("x")).expect_err(bad);
+            assert!(matches!(err, ManageError::Invalid(_)), "{bad}: {err:?}");
+        }
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn import_and_duplicate_use_the_atomic_writer() {
+        let dir = tmp_dir("atomic-callers");
+        let root = tmp_dir("atomic-source");
+        let source = root.join("nord.slate-theme.toml");
+        fs::write(&source, theme_toml("nord")).unwrap();
+        let imported = import(&dir, &source).expect("import");
+        assert_eq!(imported.theme.id, "nord");
+        assert!(theme_file_path(&dir, "nord").is_file());
+        let dup = duplicate_builtin(&dir, VariantKind::Light).expect("duplicate");
+        assert_eq!(dup.id, "builtin-light");
+        assert!(theme_file_path(&dir, "builtin-light").is_file());
+        assert!(temp_leftovers(&dir).is_empty());
     }
 }
