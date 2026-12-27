@@ -17,18 +17,18 @@ Per release, the maintainer:
      leading "v" (`slate-md_0.3.0_amd64.deb`).
 -->
 
-# slate-md `v0.5.0-rc.1` — release candidate
+# slate-md `v0.5.0` — minor release
 
-**Release candidate for v0.5.0: an offline pure-Rust PDF export engine, a full theme system (four built-in presets, a live Theme Customizer, GitHub theme install, hot reload), themed diagram rendering, and a rebuilt file explorer with drag-and-drop, trash-aware delete, and inline search.**
+**The stable minor release: an offline pure-Rust PDF export engine, a full theme system (four built-in presets, a live Theme Customizer, GitHub theme install, hot reload), themed diagram rendering, and a rebuilt file explorer with drag-and-drop, trash-aware delete, and inline search — now with corrected showcase rendering, a hardened image pipeline, and the Theme & Settings UX overhaul.**
 
-> **This is a pre-release (RC).** It is published for validation of the v0.5.0
-> line — installers and portable archives are built by the same pipeline as a
-> final release, but the tag is marked as a pre-release on GitHub. Please report
-> findings as issues; the final **v0.5.0** follows once the RC soaks.
+> **Stable release.** This finalizes the validated `v0.5.0-rc.1` candidate:
+> everything merged since the RC — showcase rendering fixes (#165–#168),
+> image-pipeline hardening and the cache-thrash fix (#170, #172, #187), and
+> the Theme & Settings UX overhaul (#173–#175) — ships in this release.
 
 slate-md is a lightweight native Markdown editor built with [GPUI](https://gpui.rs), with first-class offline **Mermaid**, **PlantUML**, and **LaTeX** rendering — no network required.
 
-## 🚀 What's in this release candidate
+## 🚀 What's in this release
 
 - **PDF export (#131–#135, #141)**: export the current document to PDF with a **pure-Rust, fully offline** engine — no headless browser, no external service. A mode-bar popover and a File-menu entry start the export, with toast feedback on success and failure. Output handles CJK and symbol fallback, real advance widths and word wrapping, Type 3 glyph dictionaries, and embeds a `ToUnicode` map so exported text stays selectable and searchable; diagrams print in a light-friendly theme.
 - **Inline image rendering (#169–#171)**: `![alt](path)` images render in the preview **and** in PDF exports — local paths and `data:` URIs, plus remote URLs behind a setting (default off, offline-first). PNG / JPEG / SVG / WebP / GIF-first-frame decode on a bounded worker (10 MB body cap, 16.7 Mpixel downscale cap); missing or undecodable images degrade to a labeled chip with the failure reason instead of breaking the document.
@@ -39,29 +39,33 @@ slate-md is a lightweight native Markdown editor built with [GPUI](https://gpui.
 - **File explorer rebuild (#114–#126)**: a **unified context menu** (five entries on files, folders, and empty space), **drag-and-drop** — internal move within the tree and external copy onto folder rows or the header — **smart delete** that moves to the OS trash with an undo toast, **inline New Folder** creation with sibling dedup, and an **inline search filter** that matches file contents. Non-Markdown files are listed greyed-out instead of hidden, folder scans run off the UI thread, and renames remap the selected folder's descendants.
 - **File menu & CLI (#113, #117, #142)**: an in-window **File menu bar** with a Close File action, command-line arguments that open **files and directories** (unreadable paths fail fast with exit code 1 before the UI starts), and opening a new folder now closes the stale document instead of leaving it behind.
 - **Preview robustness (#151)**: the cached preview wakes correctly when background renders complete, so diagrams and math can no longer stay stuck unrendered.
+- **Showcase rendering fixes (#165–#168)**: PlantUML renders **Hangul/CJK labels** through system-font fallback instead of tofu boxes (#166); **mindmap and WBS** diagrams follow the active theme's surface, line, and font colors in dark mode instead of the legacy light skin (#167); the JVM daemon detects PlantUML `ERROR` blocks on stderr and reports a one-line failure summary instead of caching an error image as if it were valid (#168); the showcase document's nwdiag block and matrix formulas render correctly (#165).
+- **Image pipeline hardening (#170, #172)**: local image reads are capped before the size check so oversized images degrade to a labeled chip, remote fetch targets carrying embedded credentials are rejected, and SVG decoding reuses a memoized font database.
+- **Image-cache thrash fix (#187)**: the image cache gets its **own 256 MiB budget** (decoupled from the 64 MiB diagram budget), open-document keys are pinned against eviction, and a per-document dimensions map lets pending images reserve their decoded box — large documents no longer collapse images to one-line chips, shift blocks while scrolling, or spin the render-wake timer. Each `RenderImage` is built once on the worker (one texture handle reused across repaints), and dropping the redundant RGBA field halves per-entry cache memory.
+- **Theme & Settings UX overhaul (#173–#175)**: the Theme Customizer is restructured into **collapsible accordion sections** with Reset and layered Escape handling; typography uses a **guided font picker** and bounded steppers, colors open a picker popover synced with `#rrggbb`, and syntax keys come from a filterable schema list; the ⚙ Settings hub consolidates theme management (`+ New Theme`, `Edit`, `Duplicate & Edit`, `Export…`, `Delete`, `Update`) and the `Theme Files & Import` actions (`Import…`, `Install from GitHub…`, `Open Themes Folder`, `Open in External Editor`, `Rescan`), backed by new regression coverage and design docs.
 
 > **Caveats**: binaries and installers remain **unsigned** — expect SmartScreen (Windows) / Gatekeeper (macOS) warnings on first run. Building from source requires Rust 1.89+ (effective MSRV via latex-rust). The PlantUML JVM daemon remains an optional fallback for diagram families the native renderer doesn't cover. Linux release binaries require **glibc ≥ 2.39**.
 
 | Platform | Installer | Portable |
 |---|---|---|
-| Windows x86_64 | `slate-md-v0.5.0-rc.1-windows-x86_64-setup.exe` | `slate-md-v0.5.0-rc.1-windows-x86_64.zip` |
-| macOS Apple Silicon | `slate-md-v0.5.0-rc.1-macos-aarch64.dmg` | `slate-md-v0.5.0-rc.1-macos-aarch64.tar.gz` |
-| macOS Intel | `slate-md-v0.5.0-rc.1-macos-x86_64.dmg` | `slate-md-v0.5.0-rc.1-macos-x86_64.tar.gz` |
-| Linux x86_64 | `slate-md-v0.5.0-rc.1-x86_64.AppImage` · `slate-md_0.5.0-rc.1_amd64.deb` | `slate-md-v0.5.0-rc.1-linux-x86_64.tar.gz` |
+| Windows x86_64 | `slate-md-v0.5.0-windows-x86_64-setup.exe` | `slate-md-v0.5.0-windows-x86_64.zip` |
+| macOS Apple Silicon | `slate-md-v0.5.0-macos-aarch64.dmg` | `slate-md-v0.5.0-macos-aarch64.tar.gz` |
+| macOS Intel | `slate-md-v0.5.0-macos-x86_64.dmg` | `slate-md-v0.5.0-macos-x86_64.tar.gz` |
+| Linux x86_64 | `slate-md-v0.5.0-x86_64.AppImage` · `slate-md_0.5.0_amd64.deb` | `slate-md-v0.5.0-linux-x86_64.tar.gz` |
 
 ## 📦 Installation
 
 ### Windows (x86_64)
 
-Run `slate-md-v0.5.0-rc.1-windows-x86_64-setup.exe` (per-user install, no admin
-required). Portable: extract `slate-md-v0.5.0-rc.1-windows-x86_64.zip`.
+Run `slate-md-v0.5.0-windows-x86_64-setup.exe` (per-user install, no admin
+required). Portable: extract `slate-md-v0.5.0-windows-x86_64.zip`.
 
 > **Not code-signed yet**: SmartScreen may warn on first run —
 > **More info → Run anyway**.
 
 ### macOS (Apple Silicon / Intel)
 
-Open `slate-md-v0.5.0-rc.1-macos-aarch64.dmg` (or `-x86_64.dmg`) and drag
+Open `slate-md-v0.5.0-macos-aarch64.dmg` (or `-x86_64.dmg`) and drag
 **slate-md** to Applications. Portable: the matching `.tar.gz`.
 
 > **Not notarized yet**: Gatekeeper may warn on first run —
@@ -69,10 +73,10 @@ Open `slate-md-v0.5.0-rc.1-macos-aarch64.dmg` (or `-x86_64.dmg`) and drag
 
 ### Linux (x86_64)
 
-`chmod +x slate-md-v0.5.0-rc.1-x86_64.AppImage && ./slate-md-v0.5.0-rc.1-x86_64.AppImage`,
-or install the `.deb`: `sudo apt install ./slate-md_0.5.0-rc.1_amd64.deb`
+`chmod +x slate-md-v0.5.0-x86_64.AppImage && ./slate-md-v0.5.0-x86_64.AppImage`,
+or install the `.deb`: `sudo apt install ./slate-md_0.5.0_amd64.deb`
 (desktop entry and icon included). Portable:
-`slate-md-v0.5.0-rc.1-linux-x86_64.tar.gz`.
+`slate-md-v0.5.0-linux-x86_64.tar.gz`.
 
 ## 🔧 Requirements & notes
 
@@ -87,6 +91,6 @@ or install the `.deb`: `sudo apt install ./slate-md_0.5.0-rc.1_amd64.deb`
   supported). Issue #111.
 - **From source**: Rust 1.89+ (`cargo build --release`); tests run headless
   (`cargo test`) with no display server required.
-- **RC feedback**: file issues against the RC — theme presets/customizer, PDF
-  export fidelity (CJK, symbols, page breaks), and explorer drag-and-drop /
-  trash behaviour are the areas most in need of real-world testing.
+- **Feedback**: file issues — theme presets/customizer, PDF export fidelity
+  (CJK, symbols, page breaks), and explorer drag-and-drop / trash behaviour
+  remain the areas most in need of real-world testing.
