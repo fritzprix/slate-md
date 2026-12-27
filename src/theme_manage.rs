@@ -68,6 +68,9 @@ pub enum ManageError {
     Invalid(Vec<String>),
     /// No theme file exists for this id in the themes dir.
     Missing(String),
+    /// A GitHub source operation failed while installing or updating
+    /// (issue #145): fetch, allowlist, rate-limit, or validation error.
+    Remote(crate::theme_github::GitHubError),
 }
 
 impl std::fmt::Display for ManageError {
@@ -76,6 +79,7 @@ impl std::fmt::Display for ManageError {
             ManageError::Io(err) => write!(f, "theme filesystem error: {err}"),
             ManageError::Invalid(errors) => write!(f, "invalid theme: {}", errors.join("; ")),
             ManageError::Missing(id) => write!(f, "no theme file for id {id:?}"),
+            ManageError::Remote(err) => write!(f, "theme source error: {err}"),
         }
     }
 }
@@ -311,6 +315,203 @@ pub fn write_theme_atomic(dir: &Path, id: &str, text: &str) -> Result<(), Manage
             Err(ManageError::Io(err))
         }
     }
+}
+
+/// The result of a successful [`install_with_source`] (issue #145).
+///
+/// #149 consumes these fields from the `Install from GitHub…` flow.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct Installed {
+    /// The theme as written — `id` already carries any collision suffix.
+    pub theme: Theme,
+    /// `true` when the id had to be suffixed (`nord` → `nord-2`).
+    pub renamed: bool,
+    /// The written theme file.
+    pub path: PathBuf,
+}
+
+/// Install a fetched remote theme with `[source]` provenance (issue #145,
+/// REQ-007/REQ-008): inject (or replace) the `[source]` table, upgrade
+/// `schema = 1` → `2` when required (`[source]` is a v2 table), resolve id
+/// collisions with the same numeric-suffix rule as [`import`], and write
+/// atomically via [`write_theme_atomic`]. The document is edited as a TOML
+/// AST, so the remote file's comments and formatting survive. Any failure
+/// leaves the themes dir untouched.
+///
+/// #149 wires this into the `Install from GitHub…` flow.
+#[allow(dead_code)]
+pub fn install_with_source(
+    dir: &Path,
+    text: &str,
+    source: &crate::theme::Source,
+) -> Result<Installed, ManageError> {
+    let theme = Theme::from_toml(text).map_err(ManageError::Invalid)?;
+    if !is_safe_id(&theme.id) {
+        return Err(unsafe_id_error(&theme.id));
+    }
+    let final_id = unique_id(dir, &theme.id);
+    let renamed = final_id != theme.id;
+    let rendered = render_with_source(text, &final_id, source)?;
+    // The written document must re-parse to exactly the intended state.
+    let installed = Theme::from_toml(&rendered).map_err(ManageError::Invalid)?;
+    write_theme_atomic(dir, &final_id, &rendered)?;
+    Ok(Installed {
+        theme: installed,
+        renamed,
+        path: theme_file_path(dir, &final_id),
+    })
+}
+
+/// Update an installed theme from its recorded `[source]` (issue #145,
+/// REQ-008): re-fetch the exact `(repo, ref, path)` — resolving the default
+/// branch when the source pins no ref — validate the new file, preserve the
+/// local `id` and local `[source]`, and atomically replace the local file.
+/// On any failure (transport error, invalid remote TOML, missing or
+/// non-GitHub `[source]`) the existing file is left byte-for-byte intact.
+/// Updates are strictly manual — this function is only ever called from an
+/// explicit user click.
+///
+/// #149 wires this into the `Update` action of the `Themes` picker.
+#[allow(dead_code)]
+pub fn update_installed(
+    dir: &Path,
+    id: &str,
+    transport: &dyn crate::theme_github::HttpTransport,
+) -> Result<Updated, ManageError> {
+    // Review G2: the id gates the file path and read — an unsafe id must
+    // not reach `theme_file_path`/`fs::read_to_string` at all.
+    if !is_safe_id(id) {
+        return Err(unsafe_id_error(id));
+    }
+    let path = theme_file_path(dir, id);
+    let text = fs::read_to_string(&path).map_err(|_| ManageError::Missing(id.to_string()))?;
+    let local = Theme::from_toml(&text).map_err(ManageError::Invalid)?;
+    let source = local.source.clone().ok_or_else(|| {
+        ManageError::Invalid(vec![format!(
+            "theme {id:?} has no [source] — only GitHub-installed themes can be updated"
+        )])
+    })?;
+    if source.provider.as_deref() != Some("github") {
+        return Err(ManageError::Invalid(vec![format!(
+            "theme {id:?}: unsupported [source] provider {:?}",
+            source.provider
+        )]));
+    }
+    // Review G2: every `[source]` component is validated against
+    // `parse_spec`'s slug/ref/manifest-path rules *before* any transport
+    // call — a hand-edited or corrupted `[source]` must never reach the
+    // network with an unvalidated URL fragment.
+    let repo = source
+        .repo
+        .as_deref()
+        .filter(|repo| !repo.is_empty())
+        .ok_or_else(|| ManageError::Invalid(vec![format!("[source] repo of {id:?} is empty")]))?;
+    let (owner, repo_name) = repo
+        .split_once('/')
+        .filter(|(owner, repo_name)| {
+            crate::theme_github::is_slug(owner) && crate::theme_github::is_slug(repo_name)
+        })
+        .ok_or_else(|| {
+            ManageError::Invalid(vec![format!("[source] repo {repo:?} is not owner/repo")])
+        })?;
+    let rel_path = source
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ManageError::Invalid(vec![format!("[source] path of {id:?} is empty")]))?;
+    if !crate::theme_github::is_manifest_path(rel_path) {
+        return Err(ManageError::Invalid(vec![format!(
+            "[source] path {rel_path:?} of {id:?} is not a usable manifest path"
+        )]));
+    }
+    let git_ref = match source
+        .r#ref
+        .as_deref()
+        .filter(|git_ref| !git_ref.is_empty())
+    {
+        Some(git_ref) => {
+            if !crate::theme_github::is_git_ref(git_ref) {
+                return Err(ManageError::Invalid(vec![format!(
+                    "[source] ref {git_ref:?} of {id:?} is not a usable ref (tag, branch, or SHA)"
+                )]));
+            }
+            git_ref.to_string()
+        }
+        None => crate::theme_github::default_branch(transport, owner, repo_name)
+            .map_err(ManageError::Remote)?,
+    };
+    let spec = crate::theme_github::GitHubSpec::DirectFile {
+        owner: owner.to_string(),
+        repo: repo_name.to_string(),
+        git_ref,
+        path: rel_path.to_string(),
+    };
+    let fetched =
+        crate::theme_github::fetch_theme(transport, &spec).map_err(ManageError::Remote)?;
+    // The remote content wins, but the local id and local [source] are
+    // preserved; a schema-1 remote is upgraded so [source] stays valid.
+    let rendered = render_with_source(&fetched.text, id, &source)?;
+    let updated = Theme::from_toml(&rendered).map_err(ManageError::Invalid)?;
+    if !is_safe_id(&updated.id) {
+        return Err(unsafe_id_error(&updated.id));
+    }
+    write_theme_atomic(dir, id, &rendered)?;
+    Ok(Updated {
+        theme: updated,
+        path,
+    })
+}
+
+/// The result of a successful [`update_installed`] (issue #145).
+///
+/// #149 consumes these fields from the `Update` action.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct Updated {
+    /// The updated theme — `id` is the preserved local id.
+    pub theme: Theme,
+    /// The replaced theme file.
+    pub path: PathBuf,
+}
+
+/// Rewrite one theme document as a `schema = 2` file carrying `id` and the
+/// `[source]` table: `schema = 1` is upgraded (the v2 tables are rejected
+/// under schema 1, issue #144), `id` is replaced (collision suffix from
+/// [`unique_id`], or the preserved local id on updates), and `[source]` is
+/// inserted or replaced at the end of the document. Comments, key order of
+/// untouched entries, and formatting survive (toml_edit AST edit).
+fn render_with_source(
+    text: &str,
+    id: &str,
+    source: &crate::theme::Source,
+) -> Result<String, ManageError> {
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| ManageError::Invalid(vec![format!("invalid TOML: {err}")]))?;
+    // Mutate the existing values in place: `Table::insert` reformats the
+    // key and would drop the prefix comments of the replaced lines.
+    if let Some(toml_edit::Item::Value(value)) = doc.get_mut("schema") {
+        if value.as_integer() == Some(i64::from(crate::theme::SCHEMA_VERSION)) {
+            *value = toml_edit::Value::from(i64::from(crate::theme::SCHEMA_V2));
+        }
+    }
+    if let Some(toml_edit::Item::Value(value)) = doc.get_mut("id") {
+        *value = toml_edit::Value::from(id);
+    }
+    let mut table = toml_edit::Table::new();
+    for (key, value) in [
+        ("provider", source.provider.as_deref()),
+        ("repo", source.repo.as_deref()),
+        ("ref", source.r#ref.as_deref()),
+        ("path", source.path.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+    doc.insert("source", toml_edit::Item::Table(table));
+    Ok(doc.to_string())
 }
 
 #[cfg(test)]
@@ -644,5 +845,313 @@ mod tests {
         assert_eq!(dup.id, "builtin-light");
         assert!(theme_file_path(&dir, "builtin-light").is_file());
         assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    // --- issue #145: install-with-source & manual update ------------------
+
+    /// A GitHub `[source]` table for the installer tests.
+    fn github_source(repo: &str, git_ref: Option<&str>, path: &str) -> crate::theme::Source {
+        crate::theme::Source {
+            provider: Some("github".into()),
+            repo: Some(repo.into()),
+            r#ref: git_ref.map(str::to_string),
+            path: Some(path.into()),
+        }
+    }
+
+    /// Closure-backed mock transport (the theme_github test pattern) so the
+    /// update tests stay 100% offline (REQ-010).
+    struct MockTransport {
+        handler: std::sync::Arc<
+            dyn Fn(
+                    &str,
+                )
+                    -> Result<crate::theme_github::HttpResponse, crate::theme_github::GitHubError>
+                + Send
+                + Sync,
+        >,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MockTransport {
+        fn new(
+            handler: impl Fn(
+                &str,
+            ) -> Result<
+                crate::theme_github::HttpResponse,
+                crate::theme_github::GitHubError,
+            > + Send
+            + Sync
+            + 'static,
+        ) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                handler: std::sync::Arc::new(handler),
+                calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::theme_github::HttpTransport for MockTransport {
+        fn get(
+            &self,
+            url: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::theme_github::HttpResponse, crate::theme_github::GitHubError> {
+            self.calls.lock().unwrap().push(url.to_string());
+            (self.handler)(url)
+        }
+    }
+
+    fn ok_response(body: &str) -> crate::theme_github::HttpResponse {
+        crate::theme_github::HttpResponse {
+            status: 200,
+            location: None,
+            retry_after: None,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn install_with_source_records_provenance_and_upgrades_schema() {
+        let dir = tmp_dir("install-source");
+        // The fixture is schema = 1; [source] is a v2 table, so the write
+        // must upgrade the schema (issue #144 contract).
+        let text = theme_toml("nord");
+        let source = github_source(
+            "janedoe/nord-theme",
+            Some("v1.0.0"),
+            "nord.slate-theme.toml",
+        );
+        let installed = install_with_source(&dir, &text, &source).expect("install");
+        assert_eq!(installed.theme.id, "nord");
+        assert!(!installed.renamed);
+        let written = fs::read_to_string(&installed.path).expect("written file");
+        let reparsed = Theme::from_toml(&written).expect("valid");
+        assert_eq!(reparsed.schema, crate::theme::SCHEMA_V2);
+        let recorded = reparsed.source.expect("[source]");
+        assert_eq!(recorded.provider.as_deref(), Some("github"));
+        assert_eq!(recorded.repo.as_deref(), Some("janedoe/nord-theme"));
+        assert_eq!(recorded.r#ref.as_deref(), Some("v1.0.0"));
+        assert_eq!(recorded.path.as_deref(), Some("nord.slate-theme.toml"));
+        // The remote file's comment and formatting survive the AST edit.
+        assert!(written.contains("# nord fixture theme"), "{written}");
+        assert!(written.contains("[light.preview]"), "{written}");
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn install_with_source_suffixes_colliding_ids() {
+        let dir = tmp_dir("install-collision");
+        // A pre-existing user theme occupies the id.
+        fs::write(theme_file_path(&dir, "nord"), theme_toml("nord")).unwrap();
+        let source = github_source("janedoe/nord-theme", None, "nord.slate-theme.toml");
+        let installed = install_with_source(&dir, &theme_toml("nord"), &source).expect("install");
+        assert!(installed.renamed);
+        assert_eq!(installed.theme.id, "nord-2");
+        // The existing file is untouched (no [source], original id).
+        let original = fs::read_to_string(theme_file_path(&dir, "nord")).unwrap();
+        assert!(!original.contains("[source]"));
+        // The written file carries the suffixed id and the recorded source.
+        let written = fs::read_to_string(&installed.path).unwrap();
+        let reparsed = Theme::from_toml(&written).unwrap();
+        assert_eq!(reparsed.id, "nord-2");
+        assert_eq!(
+            reparsed.source.expect("[source]").repo.as_deref(),
+            Some("janedoe/nord-theme")
+        );
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn install_with_source_rejects_unsafe_and_invalid_input() {
+        let dir = tmp_dir("install-reject");
+        let source = github_source("o/r", None, "p.slate-theme.toml");
+        // Path-traversal id (REQ-009): rejected before anything is written.
+        let traversal = theme_toml("nord").replace("id = \"nord\"", "id = \"../escape\"");
+        let err = install_with_source(&dir, &traversal, &source).expect_err("must reject");
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        // Malformed TOML: rejected with the parser's message.
+        let err = install_with_source(&dir, "schema = 99\nid = \"x\"\n", &source)
+            .expect_err("must reject");
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        // The themes dir stayed empty.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn update_installed_replaces_content_preserving_id_and_source() {
+        let dir = tmp_dir("update-ok");
+        let source = github_source(
+            "janedoe/nord-theme",
+            Some("v1.0.0"),
+            "nord.slate-theme.toml",
+        );
+        let installed = install_with_source(&dir, &theme_toml("nord"), &source).expect("seed");
+        assert_eq!(installed.theme.id, "nord");
+
+        // The remote v2 file uses a different id/name and new colors.
+        let remote = "schema = 2\nid = \"upstream-id\"\nname = \"Upstream Nord\"\n\n[light]\n\n[light.preview]\nbg = \"#000000\"\nink = \"#eeeeee\"\n";
+        let transport = MockTransport::new(move |url| {
+            assert_eq!(
+                url,
+                "https://raw.githubusercontent.com/janedoe/nord-theme/v1.0.0/nord.slate-theme.toml",
+                "the exact recorded (repo, ref, path) must be re-fetched"
+            );
+            Ok(ok_response(remote))
+        });
+        let updated = update_installed(&dir, "nord", &*transport).expect("update");
+        assert_eq!(updated.theme.id, "nord");
+        let written = fs::read_to_string(&updated.path).unwrap();
+        let reparsed = Theme::from_toml(&written).unwrap();
+        // Local id and local [source] are preserved; remote content wins.
+        assert_eq!(reparsed.id, "nord");
+        assert_eq!(reparsed.name, "Upstream Nord");
+        let kept = reparsed.source.expect("[source]");
+        assert_eq!(kept.r#ref.as_deref(), Some("v1.0.0"));
+        assert_eq!(kept.repo.as_deref(), Some("janedoe/nord-theme"));
+        assert_eq!(
+            reparsed
+                .light
+                .and_then(|variant| variant.preview)
+                .and_then(|preview| preview.bg)
+                .as_deref(),
+            Some("#000000")
+        );
+        assert_eq!(transport.calls().len(), 1);
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn update_installed_failure_leaves_the_file_intact() {
+        let dir = tmp_dir("update-fail");
+        let source = github_source("janedoe/nord-theme", Some("v1"), "nord.slate-theme.toml");
+        let installed = install_with_source(&dir, &theme_toml("nord"), &source).expect("seed");
+        let before = fs::read_to_string(&installed.path).unwrap();
+
+        // Transport failure (404): the file is untouched, error is actionable.
+        let failing = MockTransport::new(|_| {
+            Err(crate::theme_github::GitHubError::NotFound(
+                "https://raw.githubusercontent.com/janedoe/nord-theme/v1/nord.slate-theme.toml"
+                    .into(),
+            ))
+        });
+        let err = update_installed(&dir, "nord", &*failing).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ManageError::Remote(crate::theme_github::GitHubError::NotFound(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_to_string(&installed.path).unwrap(), before);
+
+        // Invalid remote TOML: same guarantee — the fetch layer's
+        // InvalidTheme surfaces through Remote, and the file survives.
+        let invalid = MockTransport::new(|_| Ok(ok_response("schema = 2\nid = \"x\"\n")));
+        let err = update_installed(&dir, "nord", &*invalid).expect_err("must fail");
+        assert!(
+            matches!(
+                err,
+                ManageError::Remote(crate::theme_github::GitHubError::InvalidTheme(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_to_string(&installed.path).unwrap(), before);
+        assert!(temp_leftovers(&dir).is_empty());
+    }
+
+    #[test]
+    fn update_installed_requires_a_github_source() {
+        let dir = tmp_dir("update-no-source");
+        // A plain theme without [source].
+        fs::write(theme_file_path(&dir, "local"), theme_toml("local")).unwrap();
+        let transport = MockTransport::new(|_| panic!("must not fetch"));
+        let err = update_installed(&dir, "local", &*transport).expect_err("must fail");
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+        // An unknown id is Missing.
+        assert!(matches!(
+            update_installed(&dir, "ghost", &*transport),
+            Err(ManageError::Missing(_))
+        ));
+        // A non-GitHub provider is rejected.
+        let dir2 = tmp_dir("update-other-provider");
+        let text = format!(
+            "{}\n[source]\nprovider = \"gitlab\"\nrepo = \"o/r\"\npath = \"x.slate-theme.toml\"\n",
+            theme_toml("gl")
+        );
+        fs::write(theme_file_path(&dir2, "gl"), &text).unwrap();
+        let err = update_installed(&dir2, "gl", &*transport).expect_err("must fail");
+        assert!(matches!(err, ManageError::Invalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn update_installed_resolves_default_branch_when_unpinned() {
+        let dir = tmp_dir("update-unpinned");
+        let source = crate::theme::Source {
+            provider: Some("github".into()),
+            repo: Some("janedoe/nord-theme".into()),
+            r#ref: None,
+            path: Some("nord.slate-theme.toml".into()),
+        };
+        install_with_source(&dir, &theme_toml("nord"), &source).expect("seed");
+        let remote = theme_toml("nord").replace("Theme nord", "Updated Nord");
+        let transport = MockTransport::new(move |url| match url {
+            "https://api.github.com/repos/janedoe/nord-theme" => {
+                Ok(ok_response("{\"default_branch\": \"trunk\"}"))
+            }
+            "https://raw.githubusercontent.com/janedoe/nord-theme/trunk/nord.slate-theme.toml" => {
+                Ok(ok_response(&remote))
+            }
+            other => panic!("unexpected URL {other}"),
+        });
+        let updated = update_installed(&dir, "nord", &*transport).expect("update");
+        assert_eq!(updated.theme.name, "Updated Nord");
+        // Two calls: default-branch resolution + the raw fetch.
+        assert_eq!(transport.calls().len(), 2);
+    }
+
+    #[test]
+    fn update_installed_validates_id_and_source_before_transport() {
+        // Review G2: an unsafe id is rejected at entry — neither the file
+        // path nor the read happens, and the transport is never touched.
+        let dir = tmp_dir("update-validate-id");
+        let transport = MockTransport::new(|_| panic!("must not fetch"));
+        assert!(matches!(
+            update_installed(&dir, "../escape", &*transport),
+            Err(ManageError::Invalid(_))
+        ));
+
+        // A hand-edited or corrupted `[source]` never puts an unvalidated
+        // fragment on the wire: every component is checked against
+        // parse_spec's slug/ref/manifest-path rules before any transport
+        // call, and the file survives byte-for-byte.
+        let cases: [(&str, &str, &str, Option<&str>); 5] = [
+            ("noslash", "nodash", "nord.slate-theme.toml", None),
+            ("deep", "o/r/extra", "nord.slate-theme.toml", None),
+            ("suffix", "o/r", "nord.txt", None),
+            ("traversal", "o/r", "../nord.slate-theme.toml", None),
+            ("ref", "o/r", "nord.slate-theme.toml", Some("v1/../v2")),
+        ];
+        for (name, repo, path, git_ref) in cases {
+            let dir = tmp_dir(&format!("update-validate-{name}"));
+            let mut text = format!(
+                "{}[source]\nprovider = \"github\"\nrepo = \"{repo}\"\npath = \"{path}\"\n",
+                theme_toml(name)
+            );
+            if let Some(git_ref) = git_ref {
+                text.push_str(&format!("ref = \"{git_ref}\"\n"));
+            }
+            let file = theme_file_path(&dir, name);
+            fs::write(&file, &text).unwrap();
+            let before = fs::read_to_string(&file).unwrap();
+            let err = update_installed(&dir, name, &*transport).expect_err("must reject");
+            assert!(matches!(err, ManageError::Invalid(_)), "{name}: {err:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), before, "{name}");
+        }
     }
 }
