@@ -246,7 +246,9 @@ pub fn validate_url(url: &str) -> Result<(), GitHubError> {
 }
 
 /// Whether `part` is a GitHub owner/repo/name slug (`[A-Za-z0-9._-]+`).
-fn is_slug(part: &str) -> bool {
+/// `pub(crate)` so `theme_manage::update_installed` can validate a
+/// recorded `[source]` against the same rules (review G2).
+pub(crate) fn is_slug(part: &str) -> bool {
     !part.is_empty()
         && part
             .chars()
@@ -255,7 +257,8 @@ fn is_slug(part: &str) -> bool {
 
 /// Whether `git_ref` is a plausible tag/branch/SHA: non-empty, no `..`
 /// segments, slug characters, `/` allowed between segments (branch names).
-fn is_git_ref(git_ref: &str) -> bool {
+/// `pub(crate)` for the `[source]` validation in `update_installed` (G2).
+pub(crate) fn is_git_ref(git_ref: &str) -> bool {
     !git_ref.is_empty()
         && !git_ref.starts_with('/')
         && !git_ref.ends_with('/')
@@ -267,7 +270,8 @@ fn is_git_ref(git_ref: &str) -> bool {
 
 /// Whether a repository-relative manifest path is safe and well-formed:
 /// slug segments, no `..`, no backslash, ends with the theme suffix.
-fn is_manifest_path(path: &str) -> bool {
+/// `pub(crate)` for the `[source]` validation in `update_installed` (G2).
+pub(crate) fn is_manifest_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains('\\')
         && !path.contains("..")
@@ -464,43 +468,60 @@ pub fn discover(
             repo,
             git_ref,
         } => {
-            let mut entries = list_contents(transport, owner, repo, git_ref.as_deref(), None)?;
-            if entries.is_empty() {
+            // Filter to valid `*.slate-theme.toml` manifests *before* the
+            // emptiness checks (review G1): a realistic repository root
+            // holds `README.md` and a `themes/` directory entry, so the
+            // raw listing is never empty — checking it first would skip
+            // the `themes/` fallback and return `Ok(vec![])`.
+            let manifest_paths = |entries: Vec<serde_json::Value>| -> Vec<String> {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let name = entry.get("name")?.as_str()?;
+                        let path = entry.get("path")?.as_str()?;
+                        if entry.get("type").and_then(|value| value.as_str()) != Some("file") {
+                            return None;
+                        }
+                        if !name.ends_with(THEME_FILE_SUFFIX) || !is_manifest_path(path) {
+                            return None;
+                        }
+                        Some(path.to_string())
+                    })
+                    .collect()
+            };
+            let mut paths = manifest_paths(list_contents(
+                transport,
+                owner,
+                repo,
+                git_ref.as_deref(),
+                None,
+            )?);
+            if paths.is_empty() {
                 match list_contents(transport, owner, repo, git_ref.as_deref(), Some("themes")) {
-                    Ok(items) => entries = items,
+                    Ok(items) => paths = manifest_paths(items),
                     // A missing themes/ directory is not an error — the
                     // repository simply holds no themes there.
                     Err(GitHubError::NotFound(_)) => {}
                     Err(err) => return Err(err),
                 }
             }
-            if entries.is_empty() {
+            if paths.is_empty() {
                 return Err(GitHubError::NoThemesFound);
             }
             let git_ref = match git_ref {
                 Some(git_ref) => git_ref.clone(),
                 None => default_branch(transport, owner, repo)?,
             };
-            let mut found: Vec<DiscoveredTheme> = entries
-                .iter()
-                .filter_map(|entry| {
-                    let name = entry.get("name")?.as_str()?;
-                    let path = entry.get("path")?.as_str()?;
-                    if entry.get("type").and_then(|value| value.as_str()) != Some("file") {
-                        return None;
-                    }
-                    if !name.ends_with(THEME_FILE_SUFFIX) || !is_manifest_path(path) {
-                        return None;
-                    }
-                    Some(DiscoveredTheme {
-                        path: path.to_string(),
-                        spec: GitHubSpec::DirectFile {
-                            owner: owner.clone(),
-                            repo: repo.clone(),
-                            git_ref: git_ref.clone(),
-                            path: path.to_string(),
-                        },
-                    })
+            let mut found: Vec<DiscoveredTheme> = paths
+                .into_iter()
+                .map(|path| DiscoveredTheme {
+                    spec: GitHubSpec::DirectFile {
+                        owner: owner.clone(),
+                        repo: repo.clone(),
+                        git_ref: git_ref.clone(),
+                        path: path.clone(),
+                    },
+                    path,
                 })
                 .collect();
             found.sort_by(|left, right| left.path.cmp(&right.path));
@@ -1132,6 +1153,68 @@ mod tests {
             });
         let found = discover(&*transport, &spec).unwrap();
         assert_eq!(found[0].path, "themes/nord.slate-theme.toml");
+    }
+
+    #[test]
+    fn discover_falls_back_when_root_holds_non_theme_entries() {
+        // Review G1: a realistic repository root holds `README.md` and a
+        // `themes/` directory entry — the raw listing is not empty, so the
+        // `themes/` fallback must key off the *filtered* manifest list.
+        let spec = GitHubSpec::Repo {
+            owner: "o".into(),
+            repo: "r".into(),
+            git_ref: Some("main".into()),
+        };
+        let transport =
+            MockTransport::new(|url| match url {
+                "https://api.github.com/repos/o/r/contents?ref=main" => Ok(contents_listing(&[
+                    file_entry("README.md"),
+                    serde_json::json!({ "name": "themes", "path": "themes", "type": "dir" }),
+                    file_entry("LICENSE"),
+                ])),
+                "https://api.github.com/repos/o/r/contents/themes?ref=main" => Ok(
+                    contents_listing(&[file_entry("themes/nord.slate-theme.toml")]),
+                ),
+                other => panic!("unexpected URL {other}"),
+            });
+        let found = discover(&*transport, &spec).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "themes/nord.slate-theme.toml");
+        assert_eq!(
+            found[0].spec,
+            GitHubSpec::DirectFile {
+                owner: "o".into(),
+                repo: "r".into(),
+                git_ref: "main".into(),
+                path: "themes/nord.slate-theme.toml".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn discover_reports_no_themes_found_when_root_holds_only_non_themes() {
+        // Review G1: the same filtered check must surface
+        // `NoThemesFound` — never an empty `Ok(vec![])` — when neither the
+        // root nor `themes/` holds a manifest.
+        let spec = GitHubSpec::Repo {
+            owner: "o".into(),
+            repo: "r".into(),
+            git_ref: Some("main".into()),
+        };
+        let transport = MockTransport::new(|url| match url {
+            "https://api.github.com/repos/o/r/contents?ref=main" => Ok(contents_listing(&[
+                file_entry("README.md"),
+                serde_json::json!({ "name": "themes", "path": "themes", "type": "dir" }),
+            ])),
+            "https://api.github.com/repos/o/r/contents/themes?ref=main" => {
+                Ok(contents_listing(&[file_entry("themes/readme.txt")]))
+            }
+            other => panic!("unexpected URL {other}"),
+        });
+        assert_eq!(
+            discover(&*transport, &spec),
+            Err(GitHubError::NoThemesFound)
+        );
     }
 
     #[test]

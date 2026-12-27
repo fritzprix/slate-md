@@ -379,6 +379,11 @@ pub fn update_installed(
     id: &str,
     transport: &dyn crate::theme_github::HttpTransport,
 ) -> Result<Updated, ManageError> {
+    // Review G2: the id gates the file path and read — an unsafe id must
+    // not reach `theme_file_path`/`fs::read_to_string` at all.
+    if !is_safe_id(id) {
+        return Err(unsafe_id_error(id));
+    }
     let path = theme_file_path(dir, id);
     let text = fs::read_to_string(&path).map_err(|_| ManageError::Missing(id.to_string()))?;
     let local = Theme::from_toml(&text).map_err(ManageError::Invalid)?;
@@ -393,30 +398,46 @@ pub fn update_installed(
             source.provider
         )]));
     }
+    // Review G2: every `[source]` component is validated against
+    // `parse_spec`'s slug/ref/manifest-path rules *before* any transport
+    // call — a hand-edited or corrupted `[source]` must never reach the
+    // network with an unvalidated URL fragment.
     let repo = source
         .repo
         .as_deref()
         .filter(|repo| !repo.is_empty())
         .ok_or_else(|| ManageError::Invalid(vec![format!("[source] repo of {id:?} is empty")]))?;
+    let (owner, repo_name) = repo
+        .split_once('/')
+        .filter(|(owner, repo_name)| {
+            crate::theme_github::is_slug(owner) && crate::theme_github::is_slug(repo_name)
+        })
+        .ok_or_else(|| {
+            ManageError::Invalid(vec![format!("[source] repo {repo:?} is not owner/repo")])
+        })?;
     let rel_path = source
         .path
         .as_deref()
         .filter(|path| !path.is_empty())
         .ok_or_else(|| ManageError::Invalid(vec![format!("[source] path of {id:?} is empty")]))?;
-    let (owner, repo_name) = repo
-        .split_once('/')
-        .filter(|(owner, repo_name)| {
-            !owner.is_empty() && !repo_name.is_empty() && !repo_name.contains('/')
-        })
-        .ok_or_else(|| {
-            ManageError::Invalid(vec![format!("[source] repo {repo:?} is not owner/repo")])
-        })?;
+    if !crate::theme_github::is_manifest_path(rel_path) {
+        return Err(ManageError::Invalid(vec![format!(
+            "[source] path {rel_path:?} of {id:?} is not a usable manifest path"
+        )]));
+    }
     let git_ref = match source
         .r#ref
         .as_deref()
         .filter(|git_ref| !git_ref.is_empty())
     {
-        Some(git_ref) => git_ref.to_string(),
+        Some(git_ref) => {
+            if !crate::theme_github::is_git_ref(git_ref) {
+                return Err(ManageError::Invalid(vec![format!(
+                    "[source] ref {git_ref:?} of {id:?} is not a usable ref (tag, branch, or SHA)"
+                )]));
+            }
+            git_ref.to_string()
+        }
         None => crate::theme_github::default_branch(transport, owner, repo_name)
             .map_err(ManageError::Remote)?,
     };
@@ -1092,5 +1113,45 @@ mod tests {
         assert_eq!(updated.theme.name, "Updated Nord");
         // Two calls: default-branch resolution + the raw fetch.
         assert_eq!(transport.calls().len(), 2);
+    }
+
+    #[test]
+    fn update_installed_validates_id_and_source_before_transport() {
+        // Review G2: an unsafe id is rejected at entry — neither the file
+        // path nor the read happens, and the transport is never touched.
+        let dir = tmp_dir("update-validate-id");
+        let transport = MockTransport::new(|_| panic!("must not fetch"));
+        assert!(matches!(
+            update_installed(&dir, "../escape", &*transport),
+            Err(ManageError::Invalid(_))
+        ));
+
+        // A hand-edited or corrupted `[source]` never puts an unvalidated
+        // fragment on the wire: every component is checked against
+        // parse_spec's slug/ref/manifest-path rules before any transport
+        // call, and the file survives byte-for-byte.
+        let cases: [(&str, &str, &str, Option<&str>); 5] = [
+            ("noslash", "nodash", "nord.slate-theme.toml", None),
+            ("deep", "o/r/extra", "nord.slate-theme.toml", None),
+            ("suffix", "o/r", "nord.txt", None),
+            ("traversal", "o/r", "../nord.slate-theme.toml", None),
+            ("ref", "o/r", "nord.slate-theme.toml", Some("v1/../v2")),
+        ];
+        for (name, repo, path, git_ref) in cases {
+            let dir = tmp_dir(&format!("update-validate-{name}"));
+            let mut text = format!(
+                "{}[source]\nprovider = \"github\"\nrepo = \"{repo}\"\npath = \"{path}\"\n",
+                theme_toml(name)
+            );
+            if let Some(git_ref) = git_ref {
+                text.push_str(&format!("ref = \"{git_ref}\"\n"));
+            }
+            let file = theme_file_path(&dir, name);
+            fs::write(&file, &text).unwrap();
+            let before = fs::read_to_string(&file).unwrap();
+            let err = update_installed(&dir, name, &*transport).expect_err("must reject");
+            assert!(matches!(err, ManageError::Invalid(_)), "{name}: {err:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), before, "{name}");
+        }
     }
 }
