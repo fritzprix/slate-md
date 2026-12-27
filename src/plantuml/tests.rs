@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::cache::cache_key;
-use super::daemon::Jvm;
+use super::daemon::{Jvm, extract_plantuml_error};
 use super::native::{self, NativeError, Route};
 use super::png::{PNG_IEND, PNG_SIG, scan_png};
 use super::probe::{APP_DIR, JAR_FILENAME, PLANTUML_RELEASES_URL, find_on_path, jar_path};
@@ -540,4 +540,170 @@ fn themed_renders_differ_per_theme_and_round_trip_from_cache() {
         panic!("cached light render missing");
     };
     assert_eq!(cached, light_png);
+}
+
+// ----- JVM daemon stderr ERROR detection (issue #168) -----
+
+#[test]
+fn extract_plantuml_error_reads_the_probe_verified_block() {
+    // Real plantuml 1.2023.12 `-pipe -tpng` stderr for a syntax error:
+    // marker line, error-count line, message lines.
+    let stderr = "ERROR\n1\nSyntax Error?\nSome diagram description contains errors\n";
+    assert_eq!(
+        extract_plantuml_error(stderr).as_deref(),
+        Some("plantuml: Syntax Error? Some diagram description contains errors")
+    );
+}
+
+#[test]
+fn extract_plantuml_error_reads_include_failures() {
+    let stderr =
+        "ERROR\n1\ncannot include /tmp/missing.puml\nSome diagram description contains errors\n";
+    assert_eq!(
+        extract_plantuml_error(stderr).as_deref(),
+        Some("plantuml: cannot include /tmp/missing.puml Some diagram description contains errors")
+    );
+}
+
+#[test]
+fn extract_plantuml_error_ignores_clean_stderr() {
+    // A valid render's stderr is empty (probe-verified); JVM chatter
+    // never matches the bare `ERROR` marker line.
+    assert_eq!(extract_plantuml_error(""), None);
+    assert_eq!(extract_plantuml_error("WARNING: something\n"), None);
+    assert_eq!(extract_plantuml_error("ERROR: not the marker\n"), None);
+}
+
+#[test]
+fn extract_plantuml_error_handles_a_missing_count_line() {
+    assert_eq!(
+        extract_plantuml_error("ERROR\nSyntax Error?\n").as_deref(),
+        Some("plantuml: Syntax Error?")
+    );
+}
+
+#[test]
+fn extract_plantuml_error_takes_the_first_block_and_stays_bounded() {
+    let stderr = "ERROR\n2\nfirst message\nsecond line\nERROR\n1\nlater block\n";
+    assert_eq!(
+        extract_plantuml_error(stderr).as_deref(),
+        Some("plantuml: first message second line")
+    );
+    let long = format!("ERROR\n1\n{}\n", "x".repeat(500));
+    let msg = extract_plantuml_error(&long).expect("a message");
+    assert!(msg.chars().count() <= "plantuml: ".chars().count() + 200);
+}
+
+#[test]
+fn extract_plantuml_error_survives_a_bare_marker() {
+    assert_eq!(
+        extract_plantuml_error("ERROR\n").as_deref(),
+        Some("plantuml: diagram rejected")
+    );
+}
+
+/// Issue #168: a fake `java -jar plantuml.jar -pipe -tpng` daemon —
+/// a POSIX shell script that behaves like PlantUML for exactly the
+/// two cases the fix must distinguish: a source containing `error-me`
+/// gets the error PNG plus the stderr `ERROR` report (and keeps
+/// running), everything else gets a valid PNG with silent stderr.
+/// Every spawn appends a line to the log path embedded in the script,
+/// so the test can prove the persistent daemon survives a diagram
+/// error and is reused.
+#[cfg(unix)]
+fn write_fake_plantuml_java(dir: &Path, log: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-java");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+# Fake PlantUML daemon (issue #168 test double).
+echo "spawn $$" >> "{log}"
+buf=""
+while IFS= read -r line; do
+    buf="$buf$line
+"
+    case "$line" in
+        *"@enduml"*|*"@endtiming"*)
+            case "$buf" in
+                *"error-me"*)
+                    printf '\211PNG\r\n\032\nerror-image-payload'
+                    printf '\000\000\000\000IEND\256B\140\202'
+                    printf 'ERROR\n1\nSyntax Error?\nSome diagram description contains errors\n' >&2
+                    ;;
+                *)
+                    printf '\211PNG\r\n\032\nvalid-image-payload'
+                    printf '\000\000\000\000IEND\256B\140\202'
+                    ;;
+            esac
+            buf=""
+            ;;
+    esac
+done
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn jvm_daemon_surfaces_stderr_error_and_reuses_itself() {
+    // Issue #168 acceptance: a syntax-invalid diagram routed to the
+    // JVM daemon surfaces as RenderFailed with the concise one-line
+    // message (the error PNG is not cached), and the next valid
+    // diagram renders from the SAME persistent daemon — one spawn
+    // for both requests.
+    let dir = temp_dir("daemon-stderr");
+    let log = dir.join("spawns.log");
+    let fake_java = write_fake_plantuml_java(&dir, &log);
+    let fake_jar = dir.join("plantuml.jar");
+    std::fs::write(&fake_jar, b"not a real jar").unwrap();
+    let mut engine = PlantumlEngine::with_probes(Probes {
+        java: Some(fake_java),
+        dot: false,
+        jar_expected: Some(fake_jar.clone()),
+        jar: Some(fake_jar),
+    });
+
+    // `@starttiming` is `Unsupported` natively, so the worker routes
+    // it to the fake daemon (issue #47 routing).
+    let bad_src = "@starttiming\nerror-me now\n@endtiming\n";
+    engine.ensure_requests(&[puml_block(Some("plantuml"), bad_src)], &light_theme());
+    match settle_view(&mut engine, bad_src, &light_theme()) {
+        DiagramView::Unavailable(Unavailable::RenderFailed(msg)) => {
+            assert!(msg.starts_with("plantuml:"), "unexpected message: {msg}");
+            assert!(msg.contains("Syntax Error?"), "unexpected message: {msg}");
+        }
+        other => panic!("expected RenderFailed for the error diagram, got {other:?}"),
+    }
+
+    // The valid diagram must render from the same daemon process.
+    let good_src = "@starttiming\nperfectly fine\n@endtiming\n";
+    engine.ensure_requests(&[puml_block(Some("plantuml"), good_src)], &light_theme());
+    match settle_view(&mut engine, good_src, &light_theme()) {
+        DiagramView::Image(bytes) => {
+            assert!(bytes.starts_with(PNG_SIG), "expected a PNG signature");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("valid-image-payload"),
+                "expected the fake valid image"
+            );
+        }
+        other => panic!("expected Image for the valid diagram, got {other:?}"),
+    }
+
+    let spawns = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "the persistent daemon must be reused after a diagram error, spawns: {spawns:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

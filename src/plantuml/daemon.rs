@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -35,14 +36,89 @@ pub(crate) enum Outcome {
     Failed { key: [u8; 32], error: String },
 }
 
+// ----- issue #168: daemon stderr ERROR detection -----
+
+/// Cap on the retained stderr text (the failure-hint excerpt); the
+/// reader thread keeps appending past it and only the tail survives.
+const STDERR_TAIL_CAP: usize = 2048;
+
+/// Issue #168 settle-window tuning (see [`Daemon::settle_stderr`]):
+/// poll every `STDERR_POLL_MS`, end the wait early after
+/// `STDERR_QUIET_MS` of quiet, and cap it at `STDERR_SETTLE_MAX_MS`
+/// for a pathologically chatty JVM.
+const STDERR_POLL_MS: u64 = 25;
+const STDERR_QUIET_MS: u64 = 100;
+const STDERR_SETTLE_MAX_MS: u64 = 400;
+
+/// The daemon child's stderr, accumulated incrementally by the reader
+/// thread (issue #168: the old reader copied its buffer into the
+/// shared slot only after EOF, so a live persistent daemon's stderr
+/// was invisible until the process died). `appended` is a monotonic
+/// count of the bytes ever pushed — the position marker that delimits
+/// one render request's stderr from earlier output, even while the
+/// front of `text` is drained to honour [`STDERR_TAIL_CAP`].
+#[derive(Default)]
+struct StderrLog {
+    text: String,
+    appended: usize,
+}
+
+impl StderrLog {
+    fn push(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        self.appended += chunk.len();
+        if self.text.len() > STDERR_TAIL_CAP {
+            let start = self
+                .text
+                .floor_char_boundary(self.text.len() - STDERR_TAIL_CAP);
+            self.text.drain(..start);
+        }
+    }
+
+    /// The text appended after position `mark`: the exact new bytes
+    /// while they are fully retained, otherwise the whole retained
+    /// tail (the mark itself was drained — best effort only).
+    fn since(&self, mark: usize) -> &str {
+        let fresh = self.appended.saturating_sub(mark);
+        if fresh >= self.text.len() {
+            return &self.text;
+        }
+        let start = self.text.floor_char_boundary(self.text.len() - fresh);
+        &self.text[start..]
+    }
+}
+
+/// The result of one daemon render request (issue #168).
+enum RenderOutcome {
+    /// A valid PNG, with no `ERROR` report on stderr for this request.
+    Image(Vec<u8>),
+    /// PlantUML reported a syntax error for this diagram: the concise
+    /// one-line message for the degraded hint. The daemon itself is
+    /// healthy — the caller keeps it for the next request instead of
+    /// respawning the JVM, and the error PNG is dropped, not cached.
+    DiagramError(String),
+}
+
+/// Why a JVM render request failed (issue #168): `Diagram` is the
+/// diagram's own syntax error (the daemon stays usable and the next
+/// request reuses it); `Stream` is a transport-level failure (the
+/// caller drops the daemon so the next request respawns it).
+enum RenderFailure {
+    Diagram(String),
+    Stream { cause: String, stderr: String },
+}
+
 /// The persistent `java -jar plantuml.jar -pipe -tpng` child process
 /// (issue #4 change 2). One diagram per request; the process stays
 /// alive between requests so edits do not pay JVM startup cost. A
 /// crashed daemon is detected by a dead pid or a stream EOF, dropped
-/// (killed), and the next request spawns a fresh one.
+/// (killed), and the next request spawns a fresh one. Issue #168: a
+/// syntax error is no longer a stream failure — [`Daemon::render`]
+/// scans the request's stderr window for PlantUML's `ERROR` report
+/// and the daemon survives it.
 pub(crate) struct Daemon {
     child: Child,
-    stderr_tail: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<StderrLog>>,
 }
 
 impl Daemon {
@@ -57,33 +133,30 @@ impl Daemon {
             .stderr(Stdio::piped())
             .spawn()?;
         // Drain stderr on its own thread so a chatty JVM can never fill
-        // the pipe and deadlock the daemon; keep the tail for the
-        // failure hints the degraded view shows.
-        let tail = Arc::new(Mutex::new(String::new()));
+        // the pipe and deadlock the daemon. Issue #168: append into the
+        // shared log incrementally — the worker inspects stderr while
+        // the persistent daemon is still alive, so the old
+        // copy-at-EOF behaviour was too late to ever see an `ERROR`
+        // report. The retained tail still feeds the failure hints the
+        // degraded view shows.
+        let log = Arc::new(Mutex::new(StderrLog::default()));
         if let Some(mut stderr) = child.stderr.take() {
-            let tail_c = Arc::clone(&tail);
+            let log_c = Arc::clone(&log);
             std::thread::spawn(move || {
-                let mut acc = String::new();
                 let mut buf = [0u8; 4096];
                 loop {
                     match stderr.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if acc.len() > 2048 {
-                                let drop = acc.len() - 2048;
-                                acc.drain(..drop);
-                            }
+                            let chunk = String::from_utf8_lossy(&buf[..n]);
+                            let mut log = log_c.lock().unwrap_or_else(|e| e.into_inner());
+                            log.push(&chunk);
                         }
                     }
                 }
-                *tail_c.lock().unwrap_or_else(|e| e.into_inner()) = acc;
             });
         }
-        Ok(Self {
-            child,
-            stderr_tail: tail,
-        })
+        Ok(Self { child, stderr: log })
     }
 
     /// `true` while the child has not exited.
@@ -91,17 +164,54 @@ impl Daemon {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// The retained stderr tail (the failure-hint excerpt).
     fn stderr_tail(&self) -> String {
-        self.stderr_tail
+        self.stderr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .text
             .clone()
     }
 
-    /// Send one diagram, receive its PNG. An `Err` (or EOF mapped to
-    /// one) means the daemon is no longer trustworthy; the caller
-    /// drops it so the next request respawns.
-    fn render(&mut self, source: &str) -> io::Result<Vec<u8>> {
+    /// Issue #168: the stderr position marker delimiting the next
+    /// render request's stderr window.
+    fn stderr_mark(&self) -> usize {
+        self.stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .appended
+    }
+
+    /// Issue #168: wait (bounded) for the stderr pipe to go quiet so
+    /// this request's `ERROR` report has landed before the scan. The
+    /// two pipes deliver independently, so the error report can trail
+    /// the error image by a moment; [`STDERR_QUIET_MS`] of quiet ends
+    /// the wait early and [`STDERR_SETTLE_MAX_MS`] caps it.
+    fn settle_stderr(&self) {
+        let deadline = Instant::now() + Duration::from_millis(STDERR_SETTLE_MAX_MS);
+        let quiet_needed = (STDERR_QUIET_MS / STDERR_POLL_MS) as u32;
+        let mut quiet = 0;
+        let mut last = self.stderr_mark();
+        while quiet < quiet_needed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(STDERR_POLL_MS));
+            let now = self.stderr_mark();
+            if now == last {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                last = now;
+            }
+        }
+    }
+
+    /// Send one diagram, receive its PNG. Issue #168: after the PNG
+    /// arrives, the request's stderr window is settled and scanned — a
+    /// PlantUML `ERROR` report becomes a [`RenderOutcome::DiagramError`]
+    /// carrying the concise one-line message, and the error PNG is
+    /// dropped instead of cached. An `Err` (or EOF mapped to one)
+    /// means the daemon is no longer trustworthy; the caller drops it
+    /// so the next request respawns.
+    fn render(&mut self, source: &str) -> io::Result<RenderOutcome> {
         let stdin = self
             .child
             .stdin
@@ -112,16 +222,26 @@ impl Daemon {
             stdin.write_all(b"\n")?;
         }
         stdin.flush()?;
+        let mark = self.stderr_mark();
         let stdout =
             self.child.stdout.as_mut().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdout missing")
             })?;
-        read_one_image(stdout)?.ok_or_else(|| {
+        let bytes = read_one_image(stdout)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "plantuml daemon closed the stream without a PNG",
             )
-        })
+        })?;
+        self.settle_stderr();
+        let message = {
+            let log = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+            extract_plantuml_error(log.since(mark))
+        };
+        match message {
+            Some(message) => Ok(RenderOutcome::DiagramError(message)),
+            None => Ok(RenderOutcome::Image(bytes)),
+        }
     }
 }
 
@@ -131,6 +251,65 @@ impl Drop for Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Issue #168: extract the concise one-line error from a PlantUML
+/// stderr error report. Probe-verified format (plantuml 1.2023.12,
+/// `-pipe -tpng`): an `ERROR` marker line, an error-count line, then
+/// the message lines —
+///
+/// ```text
+/// ERROR
+/// 1
+/// Syntax Error?
+/// Some diagram description contains errors
+/// ```
+///
+/// Returns `plantuml: <messages joined>` for the first report block,
+/// or `None` when the text carries no exact `ERROR` marker line (a
+/// valid render's stderr is empty, probe-verified, and JVM chatter
+/// never matches the bare marker). The joined message is capped so
+/// the degraded hint stays one line.
+pub(crate) fn extract_plantuml_error(stderr: &str) -> Option<String> {
+    let mut messages: Vec<String> = Vec::new();
+    let mut in_block = false;
+    let mut skip_count = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed == "ERROR" {
+            if in_block && !messages.is_empty() {
+                break; // a second report: the first block wins
+            }
+            in_block = true;
+            skip_count = true;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if skip_count && !trimmed.is_empty() {
+            skip_count = false;
+            if trimmed.chars().all(|c| c.is_ascii_digit()) {
+                continue; // the error-count line is not a message
+            }
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        messages.push(trimmed.to_string());
+        if messages.iter().map(String::len).sum::<usize>() >= 256 {
+            break; // keep the hint bounded
+        }
+    }
+    if !in_block {
+        return None;
+    }
+    let detail = if messages.is_empty() {
+        "diagram rejected".to_string()
+    } else {
+        messages.join(" ").chars().take(200).collect()
+    };
+    Some(format!("plantuml: {detail}"))
 }
 
 /// Local JVM fallback availability (issue #47): the probed `java` and
@@ -250,19 +429,35 @@ pub(crate) fn worker_loop(
         // failure arm (drop the broken daemon → next request respawns).
         let outcome = {
             let d = daemon.as_mut().expect("daemon just spawned or alive");
-            d.render(&prepared)
-                .map_err(|e| (e.to_string(), d.stderr_tail()))
+            match d.render(&prepared) {
+                Ok(RenderOutcome::Image(bytes)) => Ok(bytes),
+                Ok(RenderOutcome::DiagramError(message)) => Err(RenderFailure::Diagram(message)),
+                Err(e) => Err(RenderFailure::Stream {
+                    cause: e.to_string(),
+                    stderr: d.stderr_tail(),
+                }),
+            }
         };
         match outcome {
             Ok(bytes) => {
                 let _ = results.send(Outcome::Rendered { key, bytes });
             }
-            Err((msg, tail)) => {
+            // Issue #168: the syntax error belongs to the diagram, not
+            // the daemon — surface the concise message and keep the
+            // persistent JVM for the next request instead of caching
+            // PlantUML's error PNG.
+            Err(RenderFailure::Diagram(message)) => {
+                let _ = results.send(Outcome::Failed {
+                    key,
+                    error: message,
+                });
+            }
+            Err(RenderFailure::Stream { cause, stderr }) => {
                 daemon = None;
-                let detail = if tail.trim().is_empty() {
-                    msg
+                let detail = if stderr.trim().is_empty() {
+                    cause
                 } else {
-                    format!("{msg} (plantuml stderr: {})", tail.trim())
+                    format!("{cause} (plantuml stderr: {})", stderr.trim())
                 };
                 let _ = results.send(Outcome::Failed { key, error: detail });
             }
