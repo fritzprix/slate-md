@@ -125,6 +125,10 @@ pub(crate) struct ExportRequest<'a> {
     /// Issue #169: document directory for relative image paths;
     /// `None` resolves against the process CWD (unsaved buffer).
     pub base_dir: Option<&'a Path>,
+    /// Issue #170 (REQ-004): the `remote_images` setting — remote
+    /// image sources fetch only while it is on, the same gate the
+    /// preview engine applies (the fetch runs on the export worker).
+    pub remote_images: bool,
 }
 
 /// A finished export: the serialized PDF and its page count (the
@@ -184,6 +188,7 @@ pub(crate) fn export_pdf(req: &mut ExportRequest<'_>) -> Result<PdfExport, Expor
         req.title,
         req.resolve,
         req.base_dir,
+        req.remote_images,
     );
     let bytes = emit(&pages, &req.palette, (page_w, page_h), req.title)?;
     Ok(PdfExport {

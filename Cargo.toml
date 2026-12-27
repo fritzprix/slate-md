@@ -136,7 +136,12 @@ toml = "0.8"
 # no new crate versions enter the tree (feature unification is cargo's
 # business, same note as the resvg pin above).
 # Issue #169: M1 image display decodes PNG and JPEG through this crate.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Issue #170 (M2): `webp` (pure-Rust `image-webp` decoder) and `gif`
+# (first frame only — ADR-03) extend M1's png/jpeg set; SVG decodes
+# through the `resvg`/`usvg` stack already in the tree (ADR-02), so no
+# further `image` feature is needed. Both features stay pure Rust —
+# the no-C-toolchain constraint (SPEC constraints).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 # Issue #81: JSON value plumbing for the editor theme overlay.
 # `ThemeStyle`/`SyntaxColors` (gpui-component

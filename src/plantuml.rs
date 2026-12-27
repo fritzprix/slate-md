@@ -64,7 +64,10 @@ use std::thread::JoinHandle;
 
 mod cache;
 mod daemon;
-mod native;
+// Issue #170: `pub(crate)` so the image surface's SVG decoder (M2,
+// ADR-02) reuses `native::bundled_font_db` — the same bundled Cousine
+// font database that makes PlantUML SVG text render offline.
+pub(crate) mod native;
 mod png;
 mod probe;
 mod smetana;

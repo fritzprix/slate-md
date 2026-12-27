@@ -342,14 +342,27 @@ impl Render for PreviewView {
         let diagrams = self.plantuml.snapshot(&theme);
         // Issue #5: the same feed pattern for the offline math and
         // Mermaid surfaces (pure-Rust worker, SHA-256 cache).
+        // Issue #170: the remote-images setting rides the same
+        // per-frame shell read as the reading width below — the
+        // cached view only rebuilds on its own notifies, and the
+        // shell's `set_remote_images` notifies it when the toggle
+        // changes. A dead shell handle (never in practice) keeps the
+        // offline-first `false` default.
+        let remote_images = self
+            .app
+            .upgrade()
+            .map(|app| app.read(cx).remote_images)
+            .unwrap_or(false);
         let base_dir = self.document_base_dir(cx);
         self.surfaces
-            .ensure_requests(&blocks, &theme, base_dir.as_deref());
+            .ensure_requests(&blocks, &theme, base_dir.as_deref(), remote_images);
         self.surfaces.poll();
         if self.surfaces.take_done() {
             cx.notify();
         }
-        let surf = self.surfaces.snapshot(&theme, base_dir.as_deref());
+        let surf = self
+            .surfaces
+            .snapshot(&theme, base_dir.as_deref(), remote_images);
         // Issue #151: arm the render wake — both engines were just fed
         // above, and their completions land on worker threads with no
         // other notify path. Without the wake, this cached view would

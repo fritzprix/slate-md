@@ -196,6 +196,12 @@ pub struct SlateApp {
     /// and the figure cards; persisted to `<config>/ui-state.toml`
     /// (`crate::ui_state`) and restored at startup.
     reading_width: ReadingWidth,
+    /// Issue #170 (REQ-004): whether `https://` image sources fetch
+    /// through the render worker; persisted to `<config>/ui-state.toml`
+    /// next to the reading width and restored at startup. Default
+    /// `false` — offline-first (ADR-01): no network without the
+    /// Settings panel toggle.
+    remote_images: bool,
     /// Issue #100: the right-side Settings panel (the `⚙` button) is
     /// open. Deliberately not persisted — like the explorer toggle
     /// (issue #99), the restart state stays minimal.
@@ -485,6 +491,16 @@ impl SlateApp {
                     .map(|state| state.reading_width)
                     .unwrap_or_default(),
                 None => ReadingWidth::default(),
+            },
+            // Issue #170: the persisted remote-images setting — the
+            // same best-effort contract; a missing, unreadable, or
+            // invalid file (or an unresolvable config dir) keeps the
+            // offline-first `false` default (ADR-01).
+            remote_images: match recent::config_dir() {
+                Some(dir) => ui_state::UiState::load(&dir)
+                    .map(|state| state.remote_images)
+                    .unwrap_or_default(),
+                None => false,
             },
             // Issue #134: the persisted PDF export options — the same
             // best-effort contract as the reading width above: a
@@ -927,6 +943,36 @@ impl SlateApp {
                 // Issue #134: the PDF options ride along — `save`
                 // writes the whole state file.
                 pdf: self.pdf_options,
+                // Issue #170: the remote-images setting rides along
+                // too — same whole-file contract.
+                remote_images: self.remote_images,
+            };
+            let _ = state.save(&dir);
+        }
+        self.preview_view.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// Issue #170 (REQ-004): the Settings panel's remote-images
+    /// toggle. Stores the value, persists it best-effort to
+    /// `<config>/ui-state.toml` (the [`Self::set_reading_width`]
+    /// contract — a failed save never blocks the change), and redraws
+    /// both preview surfaces: the cached `PreviewView` gets a direct
+    /// notify, the shell notify repaints the Full Rendered pane. A
+    /// no-op when the value is unchanged. The engine needs no cache
+    /// surgery on a flip: gated remote destinations record no
+    /// failure entry (issue #170's snapshot gate), so flipping the
+    /// setting on simply submits the fetches on the next frame.
+    pub(crate) fn set_remote_images(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled == self.remote_images {
+            return;
+        }
+        self.remote_images = enabled;
+        if let Some(dir) = recent::config_dir() {
+            let state = ui_state::UiState {
+                reading_width: self.reading_width,
+                pdf: self.pdf_options,
+                remote_images: enabled,
             };
             let _ = state.save(&dir);
         }

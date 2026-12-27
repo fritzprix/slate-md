@@ -1,5 +1,6 @@
-//! Issue #100: the right-side Settings panel — Reading width and Theme
-//! controls in one flex row beside the document.
+//! Issue #100: the right-side Settings panel — Reading width, Theme,
+//! and Remote images (issue #170) controls in one flex row beside the
+//! document.
 //!
 //! Issue #172 rebuilds the panel as the theme-management hub: `Reading`
 //! and `Themes` are visually separated, `Light / Dark` is gone (the top
@@ -112,6 +113,29 @@ impl SlateApp {
                 &c,
                 Box::new(move |_, cx| {
                     row_entity.update(cx, |this, cx| this.set_reading_width(preset, cx))
+                }),
+            ));
+        }
+
+        // ----- Remote images (issue #170, REQ-004) -------------------
+        // The offline-first toggle: `https://` image sources fetch
+        // only while Enabled (default Disabled, ADR-01). The rows
+        // follow the selectable-row pattern — the active choice
+        // carries the accent `✓` — and run the `set_remote_images`
+        // contract (persist + redraw both preview surfaces).
+        let mut remote_rows = Vec::new();
+        for (enabled, label) in [(true, "Enabled"), (false, "Disabled")] {
+            let row_entity = entity.clone();
+            remote_rows.push(settings_row(
+                format!(
+                    "settings-remote-{}",
+                    if enabled { "enabled" } else { "disabled" }
+                ),
+                label,
+                self.remote_images == enabled,
+                &c,
+                Box::new(move |_, cx| {
+                    row_entity.update(cx, |this, cx| this.set_remote_images(enabled, cx))
                 }),
             ));
         }
@@ -298,6 +322,14 @@ impl SlateApp {
                 &c,
             ))
             .children(width_rows)
+            .child(settings_divider(&c))
+            .child(settings_section(
+                "settings-section-remote-images",
+                "Remote images",
+                "Fetch https:// images in preview and PDF export.",
+                &c,
+            ))
+            .children(remote_rows)
             .child(settings_divider(&c))
             .child(settings_section(
                 "settings-section-themes",

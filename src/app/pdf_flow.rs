@@ -100,6 +100,9 @@ impl SlateApp {
         };
         let theme = diagram_theme_for(self.pdf_options.theme, &render_palette);
         let options = self.pdf_options;
+        // Issue #170: the remote-images setting at export time — the
+        // same gate the preview engine applies (REQ-004).
+        let remote_images = self.remote_images;
         self.pdf_exporting = true;
         cx.notify();
 
@@ -108,7 +111,16 @@ impl SlateApp {
         // builds stay thread-local by construction.
         let reveal_path = path.clone();
         let task = cx.background_executor().spawn(async move {
-            run_export_sync(blocks, options, title, palette, theme, path, base_dir)
+            run_export_sync(
+                blocks,
+                options,
+                title,
+                palette,
+                theme,
+                path,
+                base_dir,
+                remote_images,
+            )
         });
         let entity = self.entity.clone();
         cx.spawn(async move |_entity, cx| {
@@ -205,6 +217,10 @@ fn run_export_sync(
     theme: DiagramTheme,
     path: PathBuf,
     base_dir: Option<PathBuf>,
+    // Issue #170 (REQ-004): the `remote_images` setting at export
+    // time — remote image sources fetch only while it is on, the
+    // same gate the preview engine applies.
+    remote_images: bool,
 ) -> Result<PdfExport, String> {
     let mut engines = crate::surfaces::build_engines();
     let mut memo: HashMap<(DiagramKind, String), Result<Vec<u8>, String>> = HashMap::new();
@@ -245,6 +261,7 @@ fn run_export_sync(
         palette,
         resolve: &mut resolve,
         base_dir: base_dir.as_deref(),
+        remote_images,
     };
     let export = export_pdf(&mut request).map_err(|e| e.to_string())?;
     write_atomic(&path, &export.bytes).map_err(|e| format!("write failed: {e}"))?;

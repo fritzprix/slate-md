@@ -33,6 +33,7 @@ fn run_export(
         palette,
         resolve,
         base_dir: None,
+        remote_images: false,
     };
     export_pdf(&mut req)
 }
@@ -437,6 +438,7 @@ fn tall_image_never_splits() {
         "",
         &mut |_, _| DiagramOutcome::Png(png.clone()),
         None,
+        false,
     );
     assert_eq!(pages.len(), 1, "a scaled image stays on one page");
     let content_h = 841.89 - 2.0 * 56.69;
@@ -528,6 +530,7 @@ fn heading_keeps_with_its_first_line() {
         "",
         &mut no_diagrams,
         None,
+        false,
     );
     assert_eq!(pages.len(), 2, "the fixture must split exactly once");
 
@@ -571,6 +574,7 @@ fn header_and_footer_strings_render() {
         palette: PdfPalette::light(),
         resolve: &mut no_diagrams,
         base_dir: None,
+        remote_images: false,
     };
     let export = super::export_pdf(&mut req).expect("export");
     let content = inflated_str(&export.bytes);
@@ -676,6 +680,7 @@ fn local_png_embeds_in_pdf() {
         palette: PdfPalette::light(),
         resolve: &mut no_diagrams,
         base_dir: Some(&dir),
+        remote_images: false,
     };
     let export = export_pdf(&mut req).expect("export");
     let raw = String::from_utf8_lossy(&export.bytes);

@@ -165,7 +165,10 @@ fn shared_font_db() -> Arc<fontdb::Database> {
 /// System fonts are loaded so missing glyphs (Hangul/CJK) can fall
 /// back; generic families are then pinned to Cousine again because
 /// `load_system_fonts` rewrites those mappings.
-fn bundled_font_db() -> fontdb::Database {
+/// Issue #170: `pub(crate)` — the image surface's SVG decoder reuses
+/// it so inline-image SVG text renders offline through the same
+/// bundled faces.
+pub(crate) fn bundled_font_db() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     for face in merman_export::bundled_font_data() {
         db.load_font_data(face);
