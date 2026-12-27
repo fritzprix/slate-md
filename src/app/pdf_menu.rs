@@ -394,7 +394,16 @@ impl SlateApp {
                 .justify_center()
                 .text_xs()
                 .text_color(rgb(c.muted))
-                .child("Also in File ▸ Export PDF… (⇧⌘E)")
+                .child(format!(
+                    "Also in File ▸ Export PDF… ({})",
+                    // Issue #141: the caption mirrors the platform's
+                    // actual binding — ⇧⌘E only on macOS.
+                    if cfg!(target_os = "macos") {
+                        "⇧⌘E"
+                    } else {
+                        "Ctrl+Shift+E"
+                    }
+                ))
                 .into_any_element(),
         );
 

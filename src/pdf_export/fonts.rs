@@ -12,8 +12,14 @@
 //! - *CJK/Korean* falls back to a probed system CJK face (Noto Sans
 //!   CJK, Malgun Gothic, Apple SD Gothic Neo, …), accepted only when
 //!   it actually covers Hangul or a CJK ideograph.
-//! - Missing glyphs never panic: an uncovered character renders as
-//!   `.notdef` with a 0.5em placeholder advance.
+//! - *Symbol/emoji* (issue #141) falls back to a second probed face
+//!   (Noto Sans Symbols, Symbola, Segoe UI Symbol, …) for emoji and
+//!   dingbats the primary roles lack.
+//! - Missing glyphs never panic: a character no face covers keeps a
+//!   width-only charproc — a correctly-advanced blank, never a
+//!   `.notdef` tofu box — with a 0.5em placeholder advance, and
+//!   every instance carries a `/ToUnicode` CMap so CJK and emoji
+//!   text stays extractable and searchable.
 //!
 //! **Why Type 3 glyph programs**: the design's "embedded TrueType
 //! subset" is one sanctioned option among several ("e.g. … or direct
@@ -46,8 +52,8 @@ use super::pdfdoc::PdfDoc;
 // ----- roles & styles -----
 
 /// Which font family serves a text run. The engine resolves every
-/// character to exactly one role at layout time (body → CJK fallback →
-/// `.notdef`), so emit never has to guess.
+/// character to exactly one role at layout time (body → CJK fallback
+/// → symbol fallback → width-only blank), so emit never has to guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Role {
     /// Proportional text (paragraphs, headings, lists, tables).
@@ -56,6 +62,9 @@ pub(crate) enum Role {
     Mono,
     /// The CJK fallback face for characters the primary role lacks.
     Cjk,
+    /// The symbol/emoji fallback face (issue #141): a probed system
+    /// face covering emoji and dingbats the other roles lack.
+    Symbol,
 }
 
 /// A fully resolved font selection: family role plus style flags.
@@ -78,6 +87,9 @@ impl StyleKey {
     }
     pub const fn cjk(bold: bool, italic: bool) -> Self {
         Self::new(Role::Cjk, bold, italic)
+    }
+    pub const fn symbol(bold: bool, italic: bool) -> Self {
+        Self::new(Role::Symbol, bold, italic)
     }
 }
 
@@ -218,6 +230,26 @@ const CJK_FAMILIES: [&str; 16] = [
     "Meiryo",
 ];
 
+/// Symbol/emoji fallback preference list (issue #141's tofu fix):
+/// monochrome vector faces first — a Type 3 charproc can only carry
+/// vector outlines, so a vector face actually paints — then the
+/// bitmap/color faces last, whose glyphs at least keep a correct
+/// advance width and degrade to a blank.
+const SYMBOL_FAMILIES: [&str; 8] = [
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols",
+    "Symbola",
+    "FreeSerif",
+    "Segoe UI Symbol",
+    "Noto Emoji",
+    "Segoe UI Emoji",
+    "Noto Color Emoji",
+];
+
+/// Probe codepoints accepted for the symbol slot: common emoji and
+/// dingbats that body faces frequently miss (🧠 📌 ✅ ⚠).
+const SYMBOL_PROBE_CHARS: [char; 4] = ['\u{1F9E0}', '\u{1F4CC}', '\u{2705}', '\u{26A0}'];
+
 impl FontBook {
     fn probe() -> Self {
         let mut entries: Vec<Box<FontEntry>> = Vec::new();
@@ -281,7 +313,31 @@ impl FontBook {
             }
         }
 
-        // 4. Resolve the style slots. Real faces win; the bundled
+        // 4. The symbol/emoji fallback (issue #141): the first probed
+        //    family that covers a common emoji or dingbat, so emoji
+        //    in headings and body text stop rendering as `.notdef`
+        //    tofu boxes.
+        let mut symbol: Option<usize> = None;
+        for name in SYMBOL_FAMILIES {
+            let Some((data, idx)) =
+                probe_system_face(&db, &[name], fontdb::Weight::NORMAL, fontdb::Style::Normal)
+            else {
+                continue;
+            };
+            let Some(boxed) = load_entry(&data, idx) else {
+                continue;
+            };
+            let covers = SYMBOL_PROBE_CHARS
+                .iter()
+                .any(|ch| boxed.face.glyph_index(*ch).is_some());
+            if covers {
+                symbol = Some(entries.len());
+                entries.push(boxed);
+                break;
+            }
+        }
+
+        // 5. Resolve the style slots. Real faces win; the bundled
         //    Cousine backs body text when no system sans exists; the
         //    remaining slots synthesize at emit time.
         let mut faces: HashMap<StyleKey, ResolvedFace> = HashMap::new();
@@ -359,6 +415,12 @@ impl FontBook {
                 insert(StyleKey::cjk(bold, italic), entry, bold, italic);
             }
         }
+        // Symbol/emoji: one face; bold/italic synthesize on it.
+        if let Some(entry) = symbol {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                insert(StyleKey::symbol(bold, italic), entry, bold, italic);
+            }
+        }
 
         Self { entries, faces }
     }
@@ -373,10 +435,12 @@ impl FontBook {
             .unwrap_or((false, false))
     }
 
-    /// `true` when the face serving `key` covers `ch`. Characters no
-    /// face covers render as `.notdef` — never a panic (AC).
+    /// `true` when the character resolves to a real glyph under the
+    /// emit fallback chain (primary face → CJK face → symbol face).
+    /// Characters no face covers render as a width-only blank — never
+    /// a panic, never a tofu box (AC).
     pub(crate) fn has_glyph(&self, key: StyleKey, ch: char) -> bool {
-        self.entry_of(key)
+        self.resolved_face_of(key, ch)
             .map(|entry| entry.face.glyph_index(ch).is_some())
             .unwrap_or(false)
     }
@@ -384,8 +448,14 @@ impl FontBook {
     /// The character's advance in points at `size`. Missing glyphs fall
     /// back to the face's `.notdef` advance, then to a 0.5em
     /// placeholder, so layout never collapses on an uncovered script.
+    ///
+    /// The fallback chain mirrors [`FontBook::build_fonts`]'s emit
+    /// routing exactly (primary → CJK → symbol → notdef), so a
+    /// character's layout advance equals the Type 3 glyph width 1:1
+    /// (issue #141: CJK lines used to under-measure by ~40–50% and
+    /// overflow the right margin, colliding adjacent spans).
     pub(crate) fn advance(&self, key: StyleKey, ch: char, size: f32) -> f32 {
-        let Some(entry) = self.entry_of(key) else {
+        let Some(entry) = self.resolved_face_of(key, ch) else {
             return size * 0.5;
         };
         let upm = entry.face.units_per_em().max(1) as f32;
@@ -396,6 +466,31 @@ impl FontBook {
             .or_else(|| entry.face.glyph_hor_advance(GlyphId(0)))
             .unwrap_or((upm / 2.0) as u16) as f32;
         units * size / upm
+    }
+
+    /// The face that actually serves `ch` under `key`: the primary
+    /// face when it covers the character, else the CJK face, then the
+    /// symbol face (same style flags), else the primary face itself
+    /// (its `.notdef` path). This is the layout-side mirror of the
+    /// emit-side routing in [`FontBook::build_fonts`] — the two must
+    /// agree character for character or layout overflows the margin.
+    fn resolved_face_of(&self, key: StyleKey, ch: char) -> Option<&FontEntry> {
+        let primary = self.entry_of(key);
+        if primary.is_some_and(|entry| entry.face.glyph_index(ch).is_some()) {
+            return primary;
+        }
+        for role in [Role::Cjk, Role::Symbol] {
+            if role == key.role {
+                continue;
+            }
+            let alt = StyleKey::new(role, key.bold, key.italic);
+            if let Some(entry) = self.entry_of(alt) {
+                if entry.face.glyph_index(ch).is_some() {
+                    return Some(entry);
+                }
+            }
+        }
+        primary
     }
 
     /// The whole string's advance in points.
@@ -543,6 +638,19 @@ impl OutlineBuilder for PdfPath {
     }
 }
 
+/// The character's UTF-16BE hex encoding for a `/ToUnicode` `bfchar`
+/// target (ISO 32000-1 §9.10.2): BMP scalars as 4 hex digits, astral
+/// ones as a surrogate pair (8 hex digits).
+fn utf16be_hex(ch: char) -> String {
+    let u = ch as u32;
+    if u <= 0xFFFF {
+        format!("{u:04X}")
+    } else {
+        let v = u - 0x10000;
+        format!("{:04X}{:04X}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF))
+    }
+}
+
 impl FontBook {
     /// Builds every Type 3 font the document needs: `used` maps each
     /// style slot to the exact character set the layout placed.
@@ -562,10 +670,13 @@ impl FontBook {
         };
         let mut instance_seq = 0usize;
 
-        // Phase 1: route characters a face cannot cover to the CJK
-        // slot with the same style flags — another family's glyph
-        // beats a notdef box. Without a CJK face the character stays
-        // put and renders as notdef (never a panic).
+        // Phase 1: route characters a face cannot cover along the
+        // same fallback chain the layout side uses
+        // (`FontBook::resolved_face_of`): CJK first, then the
+        // symbol/emoji face (issue #141) — another family's glyph
+        // beats a notdef box. A character no face covers stays put
+        // and emits a width-only charproc (never a panic, never a
+        // tofu box).
         let mut effective: HashMap<StyleKey, BTreeSet<char>> = HashMap::new();
         let mut moved: Vec<(StyleKey, char, StyleKey)> = Vec::new();
         for (key, chars) in used {
@@ -573,12 +684,30 @@ impl FontBook {
                 let covered = self
                     .entry_of(*key)
                     .is_some_and(|entry| entry.face.glyph_index(ch).is_some());
-                let cjk_key = StyleKey::cjk(key.bold, key.italic);
-                if !covered && key.role != Role::Cjk && self.faces.contains_key(&cjk_key) {
-                    effective.entry(cjk_key).or_default().insert(ch);
-                    moved.push((*key, ch, cjk_key));
-                } else {
-                    effective.entry(*key).or_default().insert(ch);
+                let mut target = None;
+                if !covered {
+                    for role in [Role::Cjk, Role::Symbol] {
+                        if role == key.role {
+                            continue;
+                        }
+                        let alt = StyleKey::new(role, key.bold, key.italic);
+                        if self
+                            .entry_of(alt)
+                            .is_some_and(|entry| entry.face.glyph_index(ch).is_some())
+                        {
+                            target = Some(alt);
+                            break;
+                        }
+                    }
+                }
+                match target {
+                    Some(alt) => {
+                        effective.entry(alt).or_default().insert(ch);
+                        moved.push((*key, ch, alt));
+                    }
+                    None => {
+                        effective.entry(*key).or_default().insert(ch);
+                    }
                 }
             }
         }
@@ -709,30 +838,65 @@ impl FontBook {
             // (ISO 32000-1 §9.6.5 — every Type 3 glyph procedure must
             // open with `d0`/`d1`; strict viewers refuse to render
             // without it), then the glyph's outline as a path program
-            // with an `f` fill. Whitespace and glyphs the face cannot
-            // outline keep a width-only program.
-            let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
-            let mut builder = PdfPath::new(scale);
-            let rect = face.outline_glyph(gid, &mut builder);
+            // with an `f` fill. A glyph the face cannot outline —
+            // whitespace, a bitmap-only emoji, or a character no face
+            // covers — keeps a width-only program: a correctly-
+            // advanced blank instead of a `.notdef` tofu box (issue
+            // #141).
             let mut program = format!("{:.2} 0 d0\n", widths[(code - first) as usize]);
-            if let Some(rect) = rect {
-                if !builder.buf.is_empty() {
-                    let lo_x = rect.x_min as f32 * scale;
-                    let hi_x = rect.x_max as f32 * scale;
-                    let lo_y = rect.y_min as f32 * scale;
-                    let hi_y = rect.y_max as f32 * scale;
-                    bbox[0] = bbox[0].min(lo_x);
-                    bbox[1] = bbox[1].min(lo_y);
-                    bbox[2] = bbox[2].max(hi_x);
-                    bbox[3] = bbox[3].max(hi_y);
-                    builder.buf.push('f');
-                    program.push_str(&builder.buf);
+            if let Some(gid) = face.glyph_index(ch) {
+                let mut builder = PdfPath::new(scale);
+                if let Some(rect) = face.outline_glyph(gid, &mut builder) {
+                    if !builder.buf.is_empty() {
+                        let lo_x = rect.x_min as f32 * scale;
+                        let hi_x = rect.x_max as f32 * scale;
+                        let lo_y = rect.y_min as f32 * scale;
+                        let hi_y = rect.y_max as f32 * scale;
+                        bbox[0] = bbox[0].min(lo_x);
+                        bbox[1] = bbox[1].min(lo_y);
+                        bbox[2] = bbox[2].max(hi_x);
+                        bbox[3] = bbox[3].max(hi_y);
+                        builder.buf.push('f');
+                        program.push_str(&builder.buf);
+                    }
                 }
             }
             let proc = doc.add_stream("", program.as_bytes());
             charprocs.push_str(&format!(" /{name} {proc} 0 R"));
             differences.push_str(&format!(" {code} /{name}"));
         }
+
+        // Issue #141: a /ToUnicode CMap mapping every assigned code
+        // back to its Unicode scalar value (UTF-16BE hex per ISO
+        // 32000-1 §9.10.2), so viewers can extract, copy, and search
+        // CJK and emoji text that the 1..=31 code pool would
+        // otherwise leave opaque.
+        let mut cmap = String::from(
+            "/CIDInit /ProcSet findresource begin\n\
+             12 dict begin\n\
+             begincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /Adobe-Identity-UCS def\n\
+             /CMapType 2 def\n\
+             1 begincodespacerange\n\
+             <00> <FF>\n\
+             endcodespacerange\n",
+        );
+        // Gatekeeper G1 (issue #141): a single `beginbfchar …
+        // endbfchar` section holds at most 100 mappings (ISO 32000-1
+        // §9.10.3, Adobe TN #5014), and the pointable instance can
+        // carry up to 224 entries (32..=255) — emit one section per
+        // 100-entry chunk so strict viewers never reject or truncate
+        // the CMap.
+        for chunk in pairs.chunks(100) {
+            cmap.push_str(&format!("{} beginbfchar\n", chunk.len()));
+            for &(ch, code) in chunk {
+                cmap.push_str(&format!("<{code:02X}> <{}>\n", utf16be_hex(ch)));
+            }
+            cmap.push_str("endbfchar\n");
+        }
+        cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+        let to_unicode = doc.add_stream("/Type /CMap", cmap.as_bytes());
 
         let (ascent, descent) = self.descriptor_metrics(key);
         let italic_angle = if key.italic { -12 } else { 0 };
@@ -749,7 +913,7 @@ impl FontBook {
             .collect::<Vec<_>>()
             .join(" ");
         let font = doc.add_dict(&format!(
-            "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [{:.2} {:.2} {:.2} {:.2}] /FontDescriptor {descriptor} 0 R /Encoding << /Type /Encoding /Differences [{differences} ] >> /FirstChar {first} /LastChar {last} /Widths [{width_text}] /CharProcs <<{charprocs} >> /Resources << >> >>",
+            "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [{:.2} {:.2} {:.2} {:.2}] /FontDescriptor {descriptor} 0 R /ToUnicode {to_unicode} 0 R /Encoding << /Type /Encoding /Differences [{differences} ] >> /FirstChar {first} /LastChar {last} /Widths [{width_text}] /CharProcs <<{charprocs} >> /Resources << >> >>",
             bbox[0], bbox[1], bbox[2], bbox[3]
         ));
 
