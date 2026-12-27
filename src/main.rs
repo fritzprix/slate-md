@@ -20,6 +20,7 @@
 //! directory / Markdown-file target rides into `SlateApp::new_with_target`.
 
 mod app;
+mod bundled_fonts;
 mod cli;
 mod close_flow;
 mod diagram_theme;
@@ -42,6 +43,7 @@ mod surfaces;
 mod theme;
 mod theme_github;
 mod theme_manage;
+mod theme_presets;
 mod theme_state;
 mod ui_state;
 mod view_mode;
@@ -105,6 +107,13 @@ fn main() {
         // Initialize the gpui-component design system (themes, input
         // engine, menus, ...). Required before any component is rendered.
         gpui_component::init(cx);
+        // Issue #156 (M1): register the bundled OFL font families
+        // (`src/bundled_fonts.rs`) so the built-in theme presets'
+        // typography resolves on machines without those fonts installed.
+        // A failure only degrades to the platform fonts — never fatal.
+        if let Err(err) = bundled_fonts::register_bundled_fonts(cx) {
+            eprintln!("slate-md: {err}");
+        }
         // Decision #7 (option B): light is the first-run default; the
         // design mockups and §6 visual guidelines are light-first.
         // Issue #82 (design §6.3): a persisted `theme-state.toml`

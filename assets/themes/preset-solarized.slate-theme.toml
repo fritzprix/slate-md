@@ -1,0 +1,156 @@
+# Built-in theme preset — "Solarized" (issue #156, M1).
+#
+# Canonical Solarized palette (eth0.net): Light (base3 #FDF6E3) and
+# Dark (base03 #002B36) variants. Typography per SPEC.md REQ-001:
+# body Source Serif 4 / heading Inter / mono Fira Code — all bundled
+# (see src/bundled_fonts.rs).
+#
+# Solarized's own blue (#268BD2) misses the WCAG AA 4.5:1 gate against
+# either background, so the accents are the closest canonical-hue
+# adjustments that pass `Resolved::contrast_warnings`: #1B74B5 (light)
+# and #3D9BE0 (dark).
+
+schema = 2
+id = "preset-solarized"
+name = "Solarized"
+
+[typography]
+body_font = "Source Serif 4"
+heading_font = "Inter"
+mono_font = "Fira Code"
+body_size_px = 15.0
+line_height = 1.6
+
+[light]
+
+[light.preview]
+bg = "#FDF6E3"
+ink = "#073642"
+ink_dim = "#586E75"
+accent = "#1B74B5"
+code_bg = "#EEE8D5"
+code_ink = "#073642"
+pre_bg = "#EEE8D5"
+pre_border = "#D8D0BA"
+quote_bar = "#2AA198"
+quote_ink = "#586E75"
+border = "#D8D0BA"
+table_head_bg = "#EEE8D5"
+
+[light.chrome]
+accent = "#1B74B5"
+active_keycap_bg = "#1B74B5"
+active_keycap_fg = "#FDF6E3"
+active_keycap_border = "#1A6194"
+panel_bg = "#F5EFDD"
+hairline = "#E0D8C2"
+control_border = "#CCC4AC"
+surface = "#EEE8D5"
+ink = "#073642"
+hover_wash = "#F0E9D6"
+keycap_bg = "#EEE8D5"
+keycap_fg = "#586E75"
+muted = "#93A1A1"
+
+[light.editor]
+background = "#FDF6E3"
+foreground = "#073642"
+selection = "#D8D0BA"
+caret = "#073642"
+active_line = "#F5EFDD"
+gutter_background = "#EEE8D5"
+line_number = "#93A1A1"
+active_line_number = "#657B83"
+
+[light.syntax]
+attribute = "#2AA198"
+boolean = "#D33682"
+comment = "#93A1A1"
+"comment.doc" = "#839496"
+constant = "#CB4B16"
+function = "#268BD2"
+"function.builtin" = "#B58900"
+keyword = "#859900"
+"keyword.control" = "#CB4B16"
+"keyword.reserved" = "#859900"
+label = "#CB4B16"
+number = "#D33682"
+operator = "#2AA198"
+punctuation = "#93A1A1"
+string = "#2AA198"
+"string.escape" = "#D33682"
+"string.special" = "#6C71C4"
+"string.special.escape" = "#D33682"
+tag = "#268BD2"
+type = "#B58900"
+"type.builtin" = "#B58900"
+variable = "#657B83"
+"variable.parameter" = "#586E75"
+"variable.special" = "#6C71C4"
+
+[dark]
+
+[dark.preview]
+bg = "#002B36"
+ink = "#93A1A1"
+ink_dim = "#839496"
+accent = "#3D9BE0"
+code_bg = "#073642"
+code_ink = "#93A1A1"
+pre_bg = "#073642"
+pre_border = "#2C4A53"
+quote_bar = "#2AA198"
+quote_ink = "#839496"
+border = "#2C4A53"
+table_head_bg = "#073642"
+
+[dark.chrome]
+accent = "#3D9BE0"
+active_keycap_bg = "#3D9BE0"
+active_keycap_fg = "#002B36"
+active_keycap_border = "#3587C8"
+panel_bg = "#00252E"
+hairline = "#073642"
+control_border = "#2E4D57"
+surface = "#0A3844"
+ink = "#93A1A1"
+hover_wash = "#0F3944"
+keycap_bg = "#073642"
+keycap_fg = "#839496"
+muted = "#586E75"
+
+[dark.editor]
+background = "#002B36"
+foreground = "#93A1A1"
+selection = "#124A5B"
+caret = "#93A1A1"
+active_line = "#05313C"
+gutter_background = "#00252E"
+line_number = "#586E75"
+active_line_number = "#93A1A1"
+
+[dark.syntax]
+attribute = "#2AA198"
+boolean = "#D33682"
+comment = "#586E75"
+"comment.doc" = "#657B83"
+constant = "#CB4B16"
+function = "#268BD2"
+"function.builtin" = "#B58900"
+keyword = "#859900"
+"keyword.control" = "#CB4B16"
+"keyword.reserved" = "#859900"
+label = "#CB4B16"
+number = "#D33682"
+operator = "#2AA198"
+punctuation = "#839496"
+string = "#2AA198"
+"string.escape" = "#D33682"
+"string.special" = "#6C71C4"
+"string.special.escape" = "#D33682"
+tag = "#268BD2"
+type = "#B58900"
+"type.builtin" = "#B58900"
+variable = "#93A1A1"
+"variable.parameter" = "#839496"
+"variable.special" = "#6C71C4"

@@ -1,0 +1,156 @@
+# Built-in theme preset — "Catppuccin" (issue #156, M1).
+#
+# Canonical Catppuccin palette (catppuccin.com): Latte light variant,
+# Mocha dark variant. Typography per SPEC.md REQ-001:
+# body Inter / heading Inter / mono JetBrains Mono — all bundled
+# (see src/bundled_fonts.rs).
+#
+# Latte accent is a darkened Catppuccin blue (#1A5BE6) so `accent` vs
+# preview `bg` clears the WCAG AA 4.5:1 gate that
+# `Resolved::contrast_warnings` enforces (issue #156); the Mocha accent
+# is the canonical #89B4FA.
+
+schema = 2
+id = "preset-catppuccin"
+name = "Catppuccin"
+
+[typography]
+body_font = "Inter"
+heading_font = "Inter"
+mono_font = "JetBrains Mono"
+body_size_px = 15.0
+line_height = 1.55
+
+[light]
+
+[light.preview]
+bg = "#EFF1F5"
+ink = "#4C4F69"
+ink_dim = "#6C6F85"
+accent = "#1A5BE6"
+code_bg = "#E6E9EF"
+code_ink = "#4C4F69"
+pre_bg = "#E6E9EF"
+pre_border = "#CCD0DA"
+quote_bar = "#7287FD"
+quote_ink = "#5C5F77"
+border = "#CCD0DA"
+table_head_bg = "#E6E9EF"
+
+[light.chrome]
+accent = "#1A5BE6"
+active_keycap_bg = "#1A5BE6"
+active_keycap_fg = "#EFF1F5"
+active_keycap_border = "#1650C4"
+panel_bg = "#E6E9EF"
+hairline = "#CCD0DA"
+control_border = "#ACB0BE"
+surface = "#DCE0E8"
+ink = "#4C4F69"
+hover_wash = "#E2E6EE"
+keycap_bg = "#E6E9EF"
+keycap_fg = "#5C5F77"
+muted = "#7C7F93"
+
+[light.editor]
+background = "#E6E9EF"
+foreground = "#4C4F69"
+selection = "#BCC0CC"
+caret = "#4C4F69"
+active_line = "#E0E4ED"
+gutter_background = "#DCE0E8"
+line_number = "#8C8FA1"
+active_line_number = "#5C5F77"
+
+[light.syntax]
+attribute = "#179299"
+boolean = "#FE640B"
+comment = "#8C8FA1"
+"comment.doc" = "#9CA0B0"
+constant = "#FE640B"
+function = "#1E66F5"
+"function.builtin" = "#209FB5"
+keyword = "#8839EF"
+"keyword.control" = "#8839EF"
+"keyword.reserved" = "#8839EF"
+label = "#D20F39"
+number = "#FE640B"
+operator = "#179299"
+punctuation = "#8C8FA1"
+string = "#40A02B"
+"string.escape" = "#DD787C"
+"string.special" = "#209FB5"
+"string.special.escape" = "#D20F39"
+tag = "#1E66F5"
+type = "#DF8E1D"
+"type.builtin" = "#DF8E1D"
+variable = "#4C4F69"
+"variable.parameter" = "#5C5F77"
+"variable.special" = "#7287FD"
+
+[dark]
+
+[dark.preview]
+bg = "#1E1E2E"
+ink = "#CDD6F4"
+ink_dim = "#A6ADC8"
+accent = "#89B4FA"
+code_bg = "#313244"
+code_ink = "#CDD6F4"
+pre_bg = "#313244"
+pre_border = "#45475A"
+quote_bar = "#B4BEFE"
+quote_ink = "#A6ADC8"
+border = "#45475A"
+table_head_bg = "#313244"
+
+[dark.chrome]
+accent = "#89B4FA"
+active_keycap_bg = "#89B4FA"
+active_keycap_fg = "#1E1E2E"
+active_keycap_border = "#6C9CEF"
+panel_bg = "#181825"
+hairline = "#313244"
+control_border = "#45475A"
+surface = "#2A2A3C"
+ink = "#CDD6F4"
+hover_wash = "#2E2E42"
+keycap_bg = "#313244"
+keycap_fg = "#A6ADC8"
+muted = "#7F849C"
+
+[dark.editor]
+background = "#181825"
+foreground = "#CDD6F4"
+selection = "#45475A"
+caret = "#CDD6F4"
+active_line = "#222233"
+gutter_background = "#11111B"
+line_number = "#6C7086"
+active_line_number = "#A6ADC8"
+
+[dark.syntax]
+attribute = "#94E2D5"
+boolean = "#FAB387"
+comment = "#6C7086"
+"comment.doc" = "#7F849C"
+constant = "#FAB387"
+function = "#89B4FA"
+"function.builtin" = "#74C7EC"
+keyword = "#CBA6F7"
+"keyword.control" = "#CBA6F7"
+"keyword.reserved" = "#CBA6F7"
+label = "#F38BA8"
+number = "#FAB387"
+operator = "#94E2D5"
+punctuation = "#9399B2"
+string = "#A6E3A1"
+"string.escape" = "#F2CDCD"
+"string.special" = "#94E2D5"
+"string.special.escape" = "#F38BA8"
+tag = "#89B4FA"
+type = "#F9E2AF"
+"type.builtin" = "#F9E2AF"
+variable = "#CDD6F4"
+"variable.parameter" = "#BAC2DE"
+"variable.special" = "#B4BEFE"

@@ -1,0 +1,155 @@
+# Built-in theme preset — "Gruvbox" (issue #156, M1).
+#
+# Canonical Gruvbox palette (morhetz/gruvbox): Light (bg0 #FBF1C7) and
+# Dark (bg0 #282828) variants. Typography per SPEC.md REQ-001:
+# body IBM Plex Sans / heading IBM Plex Sans / mono IBM Plex Mono —
+# all bundled (see src/bundled_fonts.rs).
+#
+# Accents are the canonical neutral/blue gruvbox pair (#076678 light,
+# #83A598 dark); both clear the WCAG AA 4.5:1 `accent` vs `bg` gate
+# that `Resolved::contrast_warnings` enforces (issue #156).
+
+schema = 2
+id = "preset-gruvbox"
+name = "Gruvbox"
+
+[typography]
+body_font = "IBM Plex Sans"
+heading_font = "IBM Plex Sans"
+mono_font = "IBM Plex Mono"
+body_size_px = 15.0
+line_height = 1.55
+
+[light]
+
+[light.preview]
+bg = "#FBF1C7"
+ink = "#3C3836"
+ink_dim = "#504945"
+accent = "#076678"
+code_bg = "#EBDBB2"
+code_ink = "#3C3836"
+pre_bg = "#EBDBB2"
+pre_border = "#D5C4A1"
+quote_bar = "#458588"
+quote_ink = "#504945"
+border = "#D5C4A1"
+table_head_bg = "#EBDBB2"
+
+[light.chrome]
+accent = "#076678"
+active_keycap_bg = "#076678"
+active_keycap_fg = "#FBF1C7"
+active_keycap_border = "#095863"
+panel_bg = "#F2E5BC"
+hairline = "#D5C4A1"
+control_border = "#BDAE93"
+surface = "#EBDBB2"
+ink = "#3C3836"
+hover_wash = "#F0E3B8"
+keycap_bg = "#EBDBB2"
+keycap_fg = "#504945"
+muted = "#7C6F64"
+
+[light.editor]
+background = "#FBF1C7"
+foreground = "#3C3836"
+selection = "#D5C4A1"
+caret = "#3C3836"
+active_line = "#F2E5BC"
+gutter_background = "#F2E5BC"
+line_number = "#7C6F64"
+active_line_number = "#504945"
+
+[light.syntax]
+attribute = "#B57614"
+boolean = "#8F3F71"
+comment = "#7C6F64"
+"comment.doc" = "#665C54"
+constant = "#8F3F71"
+function = "#79740E"
+"function.builtin" = "#427B58"
+keyword = "#9D0006"
+"keyword.control" = "#9D0006"
+"keyword.reserved" = "#9D0006"
+label = "#AF3A03"
+number = "#8F3F71"
+operator = "#427B58"
+punctuation = "#665C54"
+string = "#79740E"
+"string.escape" = "#AF3A03"
+"string.special" = "#427B58"
+"string.special.escape" = "#9D0006"
+tag = "#076678"
+type = "#B57614"
+"type.builtin" = "#B57614"
+variable = "#3C3836"
+"variable.parameter" = "#504945"
+"variable.special" = "#076678"
+
+[dark]
+
+[dark.preview]
+bg = "#282828"
+ink = "#EBDBB2"
+ink_dim = "#A89984"
+accent = "#83A598"
+code_bg = "#3C3836"
+code_ink = "#EBDBB2"
+pre_bg = "#3C3836"
+pre_border = "#504945"
+quote_bar = "#83A598"
+quote_ink = "#A89984"
+border = "#504945"
+table_head_bg = "#3C3836"
+
+[dark.chrome]
+accent = "#83A598"
+active_keycap_bg = "#83A598"
+active_keycap_fg = "#282828"
+active_keycap_border = "#709587"
+panel_bg = "#1D2021"
+hairline = "#3C3836"
+control_border = "#504945"
+surface = "#32302F"
+ink = "#EBDBB2"
+hover_wash = "#383534"
+keycap_bg = "#3C3836"
+keycap_fg = "#A89984"
+muted = "#7C6F64"
+
+[dark.editor]
+background = "#282828"
+foreground = "#EBDBB2"
+selection = "#504945"
+caret = "#EBDBB2"
+active_line = "#2D2B2A"
+gutter_background = "#1D2021"
+line_number = "#7C6F64"
+active_line_number = "#A89984"
+
+[dark.syntax]
+attribute = "#FABD2F"
+boolean = "#D3869B"
+comment = "#928374"
+"comment.doc" = "#A89984"
+constant = "#D3869B"
+function = "#B8BB26"
+"function.builtin" = "#8EC07B"
+keyword = "#FB4934"
+"keyword.control" = "#FB4934"
+"keyword.reserved" = "#FB4934"
+label = "#FE8019"
+number = "#D3869B"
+operator = "#8EC07B"
+punctuation = "#A89984"
+string = "#B8BB26"
+"string.escape" = "#FE8019"
+"string.special" = "#8EC07B"
+"string.special.escape" = "#FB4934"
+tag = "#83A598"
+type = "#FABD2F"
+"type.builtin" = "#FABD2F"
+variable = "#EBDBB2"
+"variable.parameter" = "#D5C4A1"
+"variable.special" = "#83A598"

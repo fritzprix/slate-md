@@ -31,6 +31,7 @@ use gpui::{
 };
 use gpui_component::{Theme, ThemeMode};
 
+use crate::bundled_fonts;
 use crate::cli;
 use crate::close_flow::{DialogChoice, PendingClose};
 use crate::editor_theme;
@@ -113,6 +114,14 @@ fn seed(cx: &TestAppContext) -> ConfigIsolation {
 /// fixtures, then call this.
 fn seed_in(cx: &TestAppContext) {
     cx.update(|app| gpui_component::init(app));
+    // Issue #156: mirror main.rs — register the bundled OFL font
+    // families so preset typography resolves in headless tests too.
+    // The test platform's text system is a noop, so this only proves
+    // the call path succeeds; the font binaries themselves are
+    // verified by the fontdb tests in `src/bundled_fonts.rs`.
+    cx.update(|app| {
+        let _ = bundled_fonts::register_bundled_fonts(app);
+    });
     let restored = recent::config_dir().and_then(|dir| ThemeState::load(&dir));
     let mode = match restored.as_ref().map(|state| state.variant) {
         Some(VariantKind::Dark) => ThemeMode::Dark,
@@ -243,6 +252,21 @@ fn boot_state_is_light_split_with_empty_document(cx: &mut TestAppContext) {
         assert_eq!(editor_theme::active_variant(app_cx), VariantKind::Light);
     });
     assert_eq!(editor_text(&app, cx), "");
+}
+
+/// Issue #156 (M1): the bundled-font registration step wired into
+/// `seed_in` (and `main.rs`) succeeds against the headless text system.
+/// The headless platform uses gpui's `NoopTextSystem` — `add_fonts`
+/// reports success without indexing, and `font_id` always resolves — so
+/// this test verifies the wiring only; the embedded binaries' validity
+/// is covered by the fontdb tests in `src/bundled_fonts.rs`.
+#[gpui::test]
+fn bundled_fonts_register_without_error(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    cx.update(|app| {
+        bundled_fonts::register_bundled_fonts(app)
+            .expect("bundled font registration must succeed headlessly");
+    });
 }
 
 /// Test 2 (issue #89): file open loads the buffer and, on the next
