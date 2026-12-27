@@ -34,11 +34,13 @@
 //! other.
 
 use crate::diagram_theme::{DiagramTheme, hex6};
+use crate::image_surface;
 use crate::markdown::{Block, Inline, TableCell};
 use crate::render_cache::LruCache;
+use image::RgbaImage;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,6 +59,8 @@ pub enum SurfaceKind {
     MathInline,
     /// A `$$ … $$` block (display style).
     MathDisplay,
+    /// An inline `![alt](dest)` image (issue #169).
+    Image,
 }
 
 impl SurfaceKind {
@@ -66,8 +70,26 @@ impl SurfaceKind {
             SurfaceKind::Mermaid => "mermaid",
             SurfaceKind::MathInline => "math-inline",
             SurfaceKind::MathDisplay => "math-display",
+            SurfaceKind::Image => "image",
         }
     }
+}
+
+/// Decoded RGBA payload for one inline image (issue #169). The preview
+/// swaps channels into a GPUI `RenderImage`; PDF export splits planes.
+#[derive(Clone, Debug)]
+pub struct DecodedSurfaceImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<RgbaImage>,
+}
+
+/// What the renderer should show for one inline image this frame.
+#[derive(Clone)]
+pub enum ImageView {
+    Ready(DecodedSurfaceImage),
+    Pending,
+    Failed(String),
 }
 
 /// SHA-256 cache key for one surface (issue #5, mirroring issue #4's
@@ -108,6 +130,11 @@ pub struct Surfaces {
     theme_hash: [u8; 32],
     entries: HashMap<[u8; 32], Arc<[u8]>>,
     failed: HashMap<[u8; 32], String>,
+    /// Issue #169: document directory used to resolve relative image
+    /// paths; `None` means an unsaved buffer (resolve against CWD).
+    base_dir: Option<PathBuf>,
+    images: HashMap<[u8; 32], DecodedSurfaceImage>,
+    image_failed: HashMap<[u8; 32], String>,
 }
 
 impl Surfaces {
@@ -125,6 +152,23 @@ impl Surfaces {
         }
         RenderView::Pending
     }
+
+    /// Resolve one inline image destination for this frame. Unknown
+    /// sources read as [`ImageView::Pending`].
+    pub fn image_view(&self, dest: &str) -> ImageView {
+        match image_surface::cache_key(dest, self.base_dir.as_deref()) {
+            Err(reason) => ImageView::Failed(reason.user_message().to_string()),
+            Ok(key) => {
+                if let Some(image) = self.images.get(&key) {
+                    return ImageView::Ready(image.clone());
+                }
+                if let Some(msg) = self.image_failed.get(&key) {
+                    return ImageView::Failed(msg.clone());
+                }
+                ImageView::Pending
+            }
+        }
+    }
 }
 
 // ----- the worker -----
@@ -138,13 +182,32 @@ enum Job {
         source: String,
         theme: DiagramTheme,
     },
+    DecodeImage {
+        key: [u8; 32],
+        dest: String,
+        base_dir: Option<PathBuf>,
+    },
     Shutdown,
 }
 
 /// One result sent back by the worker thread.
 enum Outcome {
-    Rendered { key: [u8; 32], bytes: Vec<u8> },
-    Failed { key: [u8; 32], error: String },
+    Rendered {
+        key: [u8; 32],
+        bytes: Vec<u8>,
+    },
+    Failed {
+        key: [u8; 32],
+        error: String,
+    },
+    ImageReady {
+        key: [u8; 32],
+        image: DecodedSurfaceImage,
+    },
+    ImageFailed {
+        key: [u8; 32],
+        error: String,
+    },
 }
 
 /// The worker's long-lived engines, built once per thread: the
@@ -428,28 +491,57 @@ pub(crate) fn render_surface(
             options.background = latex_rust::PngBackground::Transparent;
             latex_rust::latex_to_png(source, font, &options).map_err(|e| format!("math: {e}"))
         }
+        SurfaceKind::Image => {
+            // Image decode is a separate worker job (`Job::DecodeImage`);
+            // this PNG path is never used for inline images.
+            Err("image: decode uses the image worker path".into())
+        }
     }
 }
 
 fn worker_loop(jobs: Receiver<Job>, results: Sender<Outcome>) {
     let mut engines = build_engines();
     while let Ok(job) = jobs.recv() {
-        let Job::Render {
-            key,
-            kind,
-            source,
-            theme,
-        } = job
-        else {
-            // Shutdown: leaving the loop ends the thread (no join by
-            // policy — see `Drop`).
-            break;
-        };
-        let outcome = match render_surface(kind, &source, &mut engines, &theme) {
-            Ok(bytes) => Outcome::Rendered { key, bytes },
-            Err(error) => Outcome::Failed { key, error },
-        };
-        let _ = results.send(outcome);
+        match job {
+            Job::Shutdown => {
+                // Leaving the loop ends the thread (no join by
+                // policy — see `Drop`).
+                break;
+            }
+            Job::Render {
+                key,
+                kind,
+                source,
+                theme,
+            } => {
+                let outcome = match render_surface(kind, &source, &mut engines, &theme) {
+                    Ok(bytes) => Outcome::Rendered { key, bytes },
+                    Err(error) => Outcome::Failed { key, error },
+                };
+                let _ = results.send(outcome);
+            }
+            Job::DecodeImage {
+                key,
+                dest,
+                base_dir,
+            } => {
+                let outcome = match image_surface::load_and_decode(&dest, base_dir.as_deref()) {
+                    Ok(rgba) => Outcome::ImageReady {
+                        key,
+                        image: DecodedSurfaceImage {
+                            width: rgba.width(),
+                            height: rgba.height(),
+                            rgba: Arc::new(rgba),
+                        },
+                    },
+                    Err(reason) => Outcome::ImageFailed {
+                        key,
+                        error: reason.user_message().to_string(),
+                    },
+                };
+                let _ = results.send(outcome);
+            }
+        }
     }
 }
 
@@ -467,6 +559,9 @@ pub struct SurfaceEngine {
     worker: Option<std::thread::JoinHandle<()>>,
     cache: Arc<Mutex<LruCache<Arc<[u8]>>>>,
     failed: Arc<Mutex<LruCache<String>>>,
+    /// Issue #169: decoded inline images, keyed by source identity.
+    image_cache: Arc<Mutex<LruCache<DecodedSurfaceImage>>>,
+    image_failed: Arc<Mutex<LruCache<String>>>,
     /// Keys with a render in flight (dedupe; main-thread only).
     pending: HashSet<[u8; 32]>,
     /// Set when completions landed since the last [`Self::take_done`].
@@ -484,6 +579,8 @@ impl SurfaceEngine {
             // entry/byte budgets instead of growing unbounded.
             cache: Arc::new(Mutex::new(LruCache::new_default())),
             failed: Arc::new(Mutex::new(LruCache::new_default())),
+            image_cache: Arc::new(Mutex::new(LruCache::new_default())),
+            image_failed: Arc::new(Mutex::new(LruCache::new_default())),
             pending: HashSet::new(),
             done: false,
         }
@@ -494,7 +591,12 @@ impl SurfaceEngine {
     /// Idempotent; the app calls this before each frame's snapshot.
     /// Issue #131: `theme` keys the cache and rides the jobs; a cache
     /// hit refreshes the entry's LRU position.
-    pub fn ensure_requests(&mut self, blocks: &[Block], theme: &DiagramTheme) {
+    pub fn ensure_requests(
+        &mut self,
+        blocks: &[Block],
+        theme: &DiagramTheme,
+        base_dir: Option<&Path>,
+    ) {
         let mut requests = Vec::new();
         collect_surfaces(blocks, &mut requests);
         let theme_hash = theme.hash_tag();
@@ -503,6 +605,9 @@ impl SurfaceEngine {
         let jobs: Vec<([u8; 32], SurfaceKind, String)> = requests
             .into_iter()
             .filter_map(|(kind, source)| {
+                if kind == SurfaceKind::Image {
+                    return None;
+                }
                 let key = cache_key(kind, &theme_hash, &source);
                 if self.pending.contains(&key) || failed.peek(&key).is_some() {
                     return None;
@@ -518,7 +623,31 @@ impl SurfaceEngine {
             .collect();
         drop(cache);
         drop(failed);
-        if jobs.is_empty() {
+
+        let mut image_dests = Vec::new();
+        collect_images(blocks, &mut image_dests);
+        let mut image_cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let image_failed = self.image_failed.lock().unwrap_or_else(|e| e.into_inner());
+        let image_jobs: Vec<([u8; 32], String)> = image_dests
+            .into_iter()
+            .filter_map(|dest| {
+                let key = match image_surface::cache_key(&dest, base_dir) {
+                    Ok(key) => key,
+                    Err(_) => return None,
+                };
+                if self.pending.contains(&key) || image_failed.peek(&key).is_some() {
+                    return None;
+                }
+                if image_cache.get(&key).is_some() {
+                    return None;
+                }
+                Some((key, dest))
+            })
+            .collect();
+        drop(image_cache);
+        drop(image_failed);
+
+        if jobs.is_empty() && image_jobs.is_empty() {
             return;
         }
         self.spawn_worker();
@@ -530,6 +659,15 @@ impl SurfaceEngine {
                 kind,
                 source,
                 theme: *theme,
+            });
+        }
+        let base_dir_owned = base_dir.map(Path::to_path_buf);
+        for (key, dest) in image_jobs {
+            self.pending.insert(key);
+            let _ = tx.send(Job::DecodeImage {
+                key,
+                dest,
+                base_dir: base_dir_owned.clone(),
             });
         }
     }
@@ -572,6 +710,26 @@ impl SurfaceEngine {
                     self.pending.remove(&key);
                     self.done = true;
                 }
+                Ok(Outcome::ImageReady { key, image }) => {
+                    let len = (image.width as usize)
+                        .saturating_mul(image.height as usize)
+                        .saturating_mul(4);
+                    self.image_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, image, len);
+                    self.pending.remove(&key);
+                    self.done = true;
+                }
+                Ok(Outcome::ImageFailed { key, error }) => {
+                    let len = error.len();
+                    self.image_failed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, error, len);
+                    self.pending.remove(&key);
+                    self.done = true;
+                }
                 Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
@@ -595,7 +753,7 @@ impl SurfaceEngine {
     /// Immutable renderer snapshot for this frame, keyed under the
     /// given theme (issue #131): [`Surfaces::view`] recomputes the
     /// same keys the engine's caches hold.
-    pub fn snapshot(&self, theme: &DiagramTheme) -> Surfaces {
+    pub fn snapshot(&self, theme: &DiagramTheme, base_dir: Option<&Path>) -> Surfaces {
         Surfaces {
             theme_hash: theme.hash_tag(),
             entries: self
@@ -607,6 +765,21 @@ impl SurfaceEngine {
                 .collect(),
             failed: self
                 .failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(key, message)| (*key, message.clone()))
+                .collect(),
+            base_dir: base_dir.map(Path::to_path_buf),
+            images: self
+                .image_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(key, image)| (*key, image.clone()))
+                .collect(),
+            image_failed: self
+                .image_failed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
@@ -658,6 +831,7 @@ fn collect_surfaces(blocks: &[Block], out: &mut Vec<(SurfaceKind, String)>) {
             }
             Block::Paragraph { children, .. } | Block::Heading { children, .. } => {
                 collect_inline_math(children, out);
+                collect_inline_image_kinds(children, out);
             }
             Block::BlockQuote { children, .. } => collect_surfaces(children, out),
             Block::List { items, .. } => {
@@ -682,7 +856,21 @@ fn collect_surfaces(blocks: &[Block], out: &mut Vec<(SurfaceKind, String)>) {
 
 fn collect_cell(cell: &TableCell, out: &mut Vec<(SurfaceKind, String)>) {
     collect_inline_math(&cell.inlines, out);
+    collect_inline_image_kinds(&cell.inlines, out);
     collect_surfaces(&cell.blocks, out);
+}
+
+fn collect_inline_image_kinds(inlines: &[Inline], out: &mut Vec<(SurfaceKind, String)>) {
+    for inline in inlines {
+        match inline {
+            Inline::Image { dest, .. } => out.push((SurfaceKind::Image, dest.clone())),
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strikethrough(children)
+            | Inline::Link { children, .. } => collect_inline_image_kinds(children, out),
+            _ => {}
+        }
+    }
 }
 
 fn collect_inline_math(inlines: &[Inline], out: &mut Vec<(SurfaceKind, String)>) {
@@ -693,6 +881,49 @@ fn collect_inline_math(inlines: &[Inline], out: &mut Vec<(SurfaceKind, String)>)
             | Inline::Strong(children)
             | Inline::Strikethrough(children)
             | Inline::Link { children, .. } => collect_inline_math(children, out),
+            _ => {}
+        }
+    }
+}
+
+/// Collect every inline image destination at any nesting, including
+/// blockquotes, list items, and table cells (issue #169).
+fn collect_images(blocks: &[Block], out: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Paragraph { children, .. } | Block::Heading { children, .. } => {
+                collect_inline_images(children, out);
+            }
+            Block::BlockQuote { children, .. } => collect_images(children, out),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_images(&item.blocks, out);
+                }
+            }
+            Block::Table { rows, .. } => {
+                for row in rows {
+                    for cell in &row.cells {
+                        collect_inline_images(&cell.inlines, out);
+                        collect_images(&cell.blocks, out);
+                    }
+                }
+            }
+            Block::Rule { .. }
+            | Block::HtmlBlock { .. }
+            | Block::CodeBlock { .. }
+            | Block::MathBlock { .. } => {}
+        }
+    }
+}
+
+fn collect_inline_images(inlines: &[Inline], out: &mut Vec<String>) {
+    for inline in inlines {
+        match inline {
+            Inline::Image { dest, .. } => out.push(dest.clone()),
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strikethrough(children)
+            | Inline::Link { children, .. } => collect_inline_images(children, out),
             _ => {}
         }
     }
@@ -811,14 +1042,22 @@ mod tests {
 
     fn settle_with(engine: &mut SurfaceEngine, blocks: &[Block], theme: &DiagramTheme) -> Surfaces {
         for _ in 0..SETTLE_ITERATIONS {
-            engine.ensure_requests(blocks, theme);
+            engine.ensure_requests(blocks, theme, None);
             engine.poll();
-            let snap = engine.snapshot(theme);
+            let snap = engine.snapshot(theme, None);
             let mut requests = Vec::new();
             collect_surfaces(blocks, &mut requests);
-            let settled = requests
+            let mut image_dests = Vec::new();
+            collect_images(blocks, &mut image_dests);
+            let settled = requests.iter().all(|(kind, src)| {
+                if *kind == SurfaceKind::Image {
+                    !matches!(snap.image_view(src), ImageView::Pending)
+                } else {
+                    snap.view(*kind, src) != RenderView::Pending
+                }
+            }) && image_dests
                 .iter()
-                .all(|(kind, src)| snap.view(*kind, src) != RenderView::Pending);
+                .all(|dest| !matches!(snap.image_view(dest), ImageView::Pending));
             if settled {
                 return snap;
             }
@@ -968,7 +1207,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done(); // clear the completion that settled it
-        engine.ensure_requests(&blocks, &light_theme());
+        engine.ensure_requests(&blocks, &light_theme(), None);
         engine.poll();
         assert!(!engine.take_done(), "cached source re-submitted");
     }
@@ -980,7 +1219,7 @@ mod tests {
         let mut engine = SurfaceEngine::new();
         let _ = settle(&mut engine, &blocks);
         engine.take_done();
-        engine.ensure_requests(&blocks, &light_theme());
+        engine.ensure_requests(&blocks, &light_theme(), None);
         engine.poll();
         assert!(!engine.take_done(), "failed source re-submitted");
     }
@@ -1087,13 +1326,13 @@ mod tests {
         // Round trip: the light render is served from cache — no new
         // work, identical bytes.
         engine.take_done();
-        engine.ensure_requests(&blocks, &light);
+        engine.ensure_requests(&blocks, &light, None);
         engine.poll();
         assert!(
             !engine.take_done(),
             "light renders must be served from cache after the round trip"
         );
-        let snap = engine.snapshot(&light);
+        let snap = engine.snapshot(&light, None);
         assert_eq!(
             snap.view(SurfaceKind::Mermaid, mermaid_src),
             RenderView::Image(light_mermaid)
@@ -1185,7 +1424,6 @@ mod tests {
                 flat
             }
         };
-
         for (label, theme) in [("light", light_theme()), ("dark", dark_theme())] {
             let mut engine = SurfaceEngine::new();
             let snap = settle_with(&mut engine, &blocks, &theme);
@@ -1193,6 +1431,12 @@ mod tests {
 
             let mut failed: Vec<(String, String)> = Vec::new();
             for (kind, source) in &surfaces {
+                if *kind == SurfaceKind::Image {
+                    // Showcase images are M3; M1 only requires mermaid/math
+                    // surfaces here. Image settlement is covered by the
+                    // dedicated image tests below.
+                    continue;
+                }
                 match snap.view(*kind, source) {
                     RenderView::Image(bytes) if !bytes.is_empty() => {}
                     RenderView::Image(_) => failed.push((
@@ -1237,6 +1481,141 @@ mod tests {
                 failed.is_empty(),
                 "showcase surfaces failed to render under {label}: {failed:#?}"
             );
+        }
+    }
+
+    // ----- issue #169: inline images -----
+
+    fn write_temp_png(dir: &std::path::Path, name: &str, w: u32, h: u32, alpha: u8) {
+        let mut img = image::RgbaImage::new(w, h);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([200, 40, 40, alpha]);
+        }
+        img.save(dir.join(name)).expect("write png");
+    }
+
+    fn settle_images(
+        engine: &mut SurfaceEngine,
+        blocks: &[Block],
+        base_dir: Option<&std::path::Path>,
+    ) -> Surfaces {
+        let theme = light_theme();
+        for _ in 0..SETTLE_ITERATIONS {
+            engine.ensure_requests(blocks, &theme, base_dir);
+            engine.poll();
+            let snap = engine.snapshot(&theme, base_dir);
+            let mut dests = Vec::new();
+            collect_images(blocks, &mut dests);
+            if dests
+                .iter()
+                .all(|dest| !matches!(snap.image_view(dest), ImageView::Pending))
+            {
+                return snap;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("image surfaces did not settle in time");
+    }
+
+    #[test]
+    fn local_png_decodes_on_the_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "slate-md-surf-img-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_temp_png(&dir, "pic.png", 8, 4, 255);
+        let blocks = parse("![dot](pic.png)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, Some(&dir));
+        match snap.image_view("pic.png") {
+            ImageView::Ready(image) => {
+                assert_eq!((image.width, image.height), (8, 4));
+                assert!(!image.rgba.as_raw().is_empty());
+            }
+            ImageView::Failed(msg) => panic!("image failed: {msg}"),
+            ImageView::Pending => panic!("image pending"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_uri_png_renders_through_the_engine() {
+        let mut img = image::RgbaImage::new(2, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([0, 255, 0, 128]);
+        }
+        let mut bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let b64 = {
+            const TABLE: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let a = chunk[0];
+                let b = if chunk.len() > 1 { chunk[1] } else { 0 };
+                let c = if chunk.len() > 2 { chunk[2] } else { 0 };
+                out.push(TABLE[(a >> 2) as usize] as char);
+                out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(c & 0x3f) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        };
+        let dest = format!("data:image/png;base64,{b64}");
+        let blocks = parse(&format!("![embed]({dest})\n"));
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, None);
+        match snap.image_view(&dest) {
+            ImageView::Ready(image) => {
+                assert_eq!((image.width, image.height), (2, 2));
+                assert_eq!(image.rgba.get_pixel(0, 0).0[3], 128);
+            }
+            ImageView::Failed(msg) => panic!("data uri failed: {msg}"),
+            ImageView::Pending => panic!("data uri pending"),
+        }
+    }
+
+    #[test]
+    fn missing_image_degrades_with_file_not_found() {
+        let blocks = parse("![gone](missing-image-169.png)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, None);
+        match snap.image_view("missing-image-169.png") {
+            ImageView::Failed(msg) => assert_eq!(msg, "file not found"),
+            other => panic!(
+                "expected failure, got {:?}",
+                matches!(other, ImageView::Pending)
+            ),
+        }
+    }
+
+    #[test]
+    fn remote_image_degrades_with_remote_disabled() {
+        let dest = "https://example.invalid/pic.png";
+        let blocks = parse(&format!("![remote]({dest})\n"));
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, None);
+        match snap.image_view(dest) {
+            ImageView::Failed(msg) => assert_eq!(msg, "remote images disabled"),
+            ImageView::Ready(_) => panic!("remote image must not render in M1"),
+            ImageView::Pending => panic!("remote image should settle as failed"),
         }
     }
 }

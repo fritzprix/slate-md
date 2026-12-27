@@ -122,6 +122,9 @@ pub(crate) struct ExportRequest<'a> {
     pub title: &'a str,
     pub palette: PdfPalette,
     pub resolve: &'a mut dyn FnMut(DiagramKind, &str) -> DiagramOutcome,
+    /// Issue #169: document directory for relative image paths;
+    /// `None` resolves against the process CWD (unsaved buffer).
+    pub base_dir: Option<&'a Path>,
 }
 
 /// A finished export: the serialized PDF and its page count (the
@@ -180,6 +183,7 @@ pub(crate) fn export_pdf(req: &mut ExportRequest<'_>) -> Result<PdfExport, Expor
         req.options.header_footer,
         req.title,
         req.resolve,
+        req.base_dir,
     );
     let bytes = emit(&pages, &req.palette, (page_w, page_h), req.title)?;
     Ok(PdfExport {

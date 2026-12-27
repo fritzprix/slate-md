@@ -1010,6 +1010,13 @@ impl SlateApp {
                 self.show_toast(fs_ops::move_toast(&source, &target), cx);
             }
         }
+        let image_base_dir = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.path.parent().map(Path::to_path_buf));
+        self.preview_view.update(cx, |pv, _| {
+            pv.base_dir = image_base_dir;
+        });
         cx.notify();
     }
 

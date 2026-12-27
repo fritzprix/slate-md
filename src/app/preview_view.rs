@@ -98,6 +98,10 @@ pub(crate) struct PreviewView {
     /// land; `None` = no wake armed. [`Self::ensure_render_wake`]
     /// arms it whenever `has_pending` goes true.
     pub(crate) render_wake: Option<Task<()>>,
+    /// Issue #169: document directory for relative image paths.
+    /// Cached here so preview render / nested updates never re-read
+    /// `SlateApp` (GPUI forbids that while the shell is updating).
+    pub(crate) base_dir: Option<std::path::PathBuf>,
 }
 
 impl PreviewView {
@@ -123,6 +127,7 @@ impl PreviewView {
             parse_now: false,
             debounce_task: None,
             render_wake: None,
+            base_dir: None,
         }
     }
 
@@ -245,6 +250,13 @@ impl PreviewView {
         ))
     }
 
+    /// Issue #169: relative image paths resolve against the open
+    /// document's directory; an unsaved buffer uses the process CWD
+    /// (`None` here).
+    pub(crate) fn document_base_dir(&self, _cx: &App) -> Option<std::path::PathBuf> {
+        self.base_dir.clone()
+    }
+
     /// Issue #58 adds a trailing debounce on top: while editor events
     /// are still flowing (`last_edit_at` within
     /// [`PREVIEW_DEBOUNCE`]), a *changed* buffer keeps rendering the
@@ -330,12 +342,14 @@ impl Render for PreviewView {
         let diagrams = self.plantuml.snapshot(&theme);
         // Issue #5: the same feed pattern for the offline math and
         // Mermaid surfaces (pure-Rust worker, SHA-256 cache).
-        self.surfaces.ensure_requests(&blocks, &theme);
+        let base_dir = self.document_base_dir(cx);
+        self.surfaces
+            .ensure_requests(&blocks, &theme, base_dir.as_deref());
         self.surfaces.poll();
         if self.surfaces.take_done() {
             cx.notify();
         }
-        let surf = self.surfaces.snapshot(&theme);
+        let surf = self.surfaces.snapshot(&theme, base_dir.as_deref());
         // Issue #151: arm the render wake — both engines were just fed
         // above, and their completions land on worker threads with no
         // other notify path. Without the wake, this cached view would

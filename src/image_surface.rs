@@ -1,0 +1,591 @@
+//! Inline image classification, path resolution, caps, cache keys, and
+//! decode (issue #169, M1 of `docs/features/image-display`).
+//!
+//! Classification and path resolution are pure: no GPUI, no network.
+//! File I/O and PNG/JPEG decode run on the surface worker (preview) or
+//! the PDF export worker, never on the UI thread. Remote `https://`
+//! sources degrade with [`ImageReason::RemoteDisabled`] in this
+//! milestone; the `remote_images` setting is M2.
+
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use image::imageops::FilterType;
+use image::{ImageFormat, ImageReader, RgbaImage};
+use sha2::{Digest, Sha256};
+
+/// Per-image byte cap (SPEC REQ-005 / M2 remote body cap). A source
+/// larger than this degrades with [`ImageReason::TooLarge`] before
+/// decode.
+pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// Pixel cap: oversized rasters are downscaled so `width * height`
+/// stays at or under this budget (SPEC REQ-005).
+pub(crate) const MAX_PIXELS: u64 = 16_777_216;
+
+/// Closed set of decode/resolve failures. Each variant maps onto one
+/// of the five REQ-006 user-facing strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageReason {
+    NotFound,
+    UnsupportedFormat,
+    TooLarge {
+        bytes: usize,
+        pixels: u64,
+    },
+    RemoteDisabled,
+    // M2 remote fetch constructs these; M1 keeps the closed mapping.
+    #[allow(dead_code)]
+    FetchTimeout,
+    #[allow(dead_code)]
+    FetchHttp {
+        code: u16,
+    },
+    #[allow(dead_code)]
+    RedirectLimit,
+    Io {
+        msg: String,
+    },
+}
+
+impl ImageReason {
+    /// REQ-006 user-facing message. Internal variants collapse onto
+    /// the five documented strings.
+    pub(crate) fn user_message(&self) -> &'static str {
+        match self {
+            ImageReason::NotFound | ImageReason::Io { .. } => "file not found",
+            ImageReason::UnsupportedFormat => "unsupported format",
+            ImageReason::TooLarge { .. } => "too large",
+            ImageReason::RemoteDisabled => "remote images disabled",
+            ImageReason::FetchTimeout
+            | ImageReason::FetchHttp { .. }
+            | ImageReason::RedirectLimit => "fetch failed",
+        }
+    }
+
+    /// Every variant, for the REQ-006 enumeration test.
+    #[cfg(test)]
+    pub(crate) fn all_for_test() -> Vec<ImageReason> {
+        vec![
+            ImageReason::NotFound,
+            ImageReason::UnsupportedFormat,
+            ImageReason::TooLarge {
+                bytes: MAX_BYTES + 1,
+                pixels: 0,
+            },
+            ImageReason::RemoteDisabled,
+            ImageReason::FetchTimeout,
+            ImageReason::FetchHttp { code: 404 },
+            ImageReason::RedirectLimit,
+            ImageReason::Io {
+                msg: "permission denied".into(),
+            },
+        ]
+    }
+}
+
+/// Classified image destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageSource {
+    Local { path: PathBuf },
+    Data { mime: String, bytes: Vec<u8> },
+    Remote { url: String },
+}
+
+/// Cache identity for one decoded image (SPEC REQ-005).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ImageIdentity {
+    Local {
+        path: PathBuf,
+        mtime_secs: u64,
+        size: u64,
+    },
+    Data {
+        hash: [u8; 32],
+    },
+    Remote {
+        url: String,
+    },
+}
+
+/// Display scale: never upscale past source size (SPEC REQ-005).
+pub(crate) fn display_scale(preview_width_px: f32, source_width_px: f32) -> f32 {
+    if source_width_px <= 0.0 {
+        return 1.0;
+    }
+    (preview_width_px / source_width_px).min(1.0)
+}
+
+/// Classify a markdown image destination. `data:` URIs decode here
+/// (size-checked); local paths stay unresolved until [`resolve_local`].
+pub(crate) fn classify(dest: &str) -> Result<ImageSource, ImageReason> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty() {
+        return Err(ImageReason::NotFound);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Ok(ImageSource::Remote {
+            url: trimmed.to_string(),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        return classify_data(rest);
+    }
+    let path = if let Some(stripped) = trimmed.strip_prefix("file://") {
+        crate::link_routing::percent_decode(stripped)
+    } else {
+        crate::link_routing::percent_decode(trimmed)
+    };
+    Ok(ImageSource::Local {
+        path: PathBuf::from(path),
+    })
+}
+
+fn classify_data(rest: &str) -> Result<ImageSource, ImageReason> {
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(ImageReason::UnsupportedFormat);
+    };
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.contains(";base64") {
+        return Err(ImageReason::UnsupportedFormat);
+    }
+    let mime = meta_lower
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if mime != "image/png" && mime != "image/jpeg" && mime != "image/jpg" {
+        return Err(ImageReason::UnsupportedFormat);
+    }
+    let bytes = decode_base64(payload).map_err(|_| ImageReason::UnsupportedFormat)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(ImageReason::TooLarge {
+            bytes: bytes.len(),
+            pixels: 0,
+        });
+    }
+    Ok(ImageSource::Data { mime, bytes })
+}
+
+/// Resolve a local path per REQ-003: saved doc → document directory;
+/// unsaved buffer → current working directory; `..` is allowed;
+/// absolute paths stay absolute.
+pub(crate) fn resolve_local(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let base = match base_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    base.join(path)
+}
+
+/// Build the cache identity for `dest`. Local files contribute
+/// canonical path + mtime + size so an edit invalidates the entry.
+/// Missing files still produce a key (mtime/size 0) so the worker can
+/// record [`ImageReason::NotFound`].
+pub(crate) fn cache_identity(
+    dest: &str,
+    base_dir: Option<&Path>,
+) -> Result<ImageIdentity, ImageReason> {
+    match classify(dest)? {
+        ImageSource::Remote { url } => Ok(ImageIdentity::Remote { url }),
+        ImageSource::Data { bytes, .. } => {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            Ok(ImageIdentity::Data {
+                hash: hasher.finalize().into(),
+            })
+        }
+        ImageSource::Local { path } => {
+            let resolved = resolve_local(&path, base_dir);
+            let canonical = fs::canonicalize(&resolved).unwrap_or(resolved);
+            match fs::metadata(&canonical) {
+                Ok(meta) => {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    Ok(ImageIdentity::Local {
+                        path: canonical,
+                        mtime_secs,
+                        size: meta.len(),
+                    })
+                }
+                Err(_) => Ok(ImageIdentity::Local {
+                    path: canonical,
+                    mtime_secs: 0,
+                    size: 0,
+                }),
+            }
+        }
+    }
+}
+
+/// SHA-256 cache key for the surface LRU.
+pub(crate) fn cache_key(dest: &str, base_dir: Option<&Path>) -> Result<[u8; 32], ImageReason> {
+    let identity = cache_identity(dest, base_dir)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"image");
+    hasher.update([0xff]);
+    match identity {
+        ImageIdentity::Local {
+            path,
+            mtime_secs,
+            size,
+        } => {
+            hasher.update(b"local");
+            hasher.update([0xff]);
+            hasher.update(path_key_bytes(&path));
+            hasher.update([0xff]);
+            hasher.update(mtime_secs.to_le_bytes());
+            hasher.update(size.to_le_bytes());
+        }
+        ImageIdentity::Data { hash } => {
+            hasher.update(b"data");
+            hasher.update([0xff]);
+            hasher.update(hash);
+        }
+        ImageIdentity::Remote { url } => {
+            hasher.update(b"remote");
+            hasher.update([0xff]);
+            hasher.update(url.as_bytes());
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn path_key_bytes(path: &Path) -> Vec<u8> {
+    // Windows separators and UNC paths normalize before cache keying
+    // (SPEC constraints).
+    path.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+/// Load and decode one image source to RGBA8, applying byte and pixel
+/// caps. Never panics: every failure is an [`ImageReason`].
+pub(crate) fn load_and_decode(
+    dest: &str,
+    base_dir: Option<&Path>,
+) -> Result<RgbaImage, ImageReason> {
+    match classify(dest)? {
+        ImageSource::Remote { .. } => Err(ImageReason::RemoteDisabled),
+        ImageSource::Data { bytes, .. } => decode_bytes(&bytes),
+        ImageSource::Local { path } => {
+            let resolved = resolve_local(&path, base_dir);
+            let bytes = fs::read(&resolved).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ImageReason::NotFound
+                } else {
+                    ImageReason::Io { msg: e.to_string() }
+                }
+            })?;
+            if bytes.len() > MAX_BYTES {
+                return Err(ImageReason::TooLarge {
+                    bytes: bytes.len(),
+                    pixels: 0,
+                });
+            }
+            decode_bytes(&bytes)
+        }
+    }
+}
+
+/// Decode PNG or JPEG bytes to RGBA8 and downscale past the pixel cap.
+pub(crate) fn decode_bytes(bytes: &[u8]) -> Result<RgbaImage, ImageReason> {
+    if bytes.len() > MAX_BYTES {
+        return Err(ImageReason::TooLarge {
+            bytes: bytes.len(),
+            pixels: 0,
+        });
+    }
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ImageReason::Io { msg: e.to_string() })?;
+    let format = reader.format().ok_or(ImageReason::UnsupportedFormat)?;
+    if format != ImageFormat::Png && format != ImageFormat::Jpeg {
+        return Err(ImageReason::UnsupportedFormat);
+    }
+    let decoded = reader
+        .decode()
+        .map_err(|_| ImageReason::UnsupportedFormat)?;
+    let mut rgba = decoded.into_rgba8();
+    let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
+    if pixels > MAX_PIXELS {
+        rgba = downscale_to_pixel_cap(rgba);
+    }
+    Ok(rgba)
+}
+
+fn downscale_to_pixel_cap(rgba: RgbaImage) -> RgbaImage {
+    let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
+    if pixels <= MAX_PIXELS || rgba.width() == 0 || rgba.height() == 0 {
+        return rgba;
+    }
+    let scale = (MAX_PIXELS as f64 / pixels as f64).sqrt();
+    let new_w = ((f64::from(rgba.width()) * scale).floor() as u32).max(1);
+    let new_h = ((f64::from(rgba.height()) * scale).floor() as u32).max(1);
+    image::imageops::resize(&rgba, new_w, new_h, FilterType::Triangle)
+}
+
+/// Convert decoded RGBA into the PDF embed planes (RGB + optional
+/// alpha). Fully opaque images omit the alpha plane.
+pub(crate) fn rgba_to_pdf_planes(rgba: &RgbaImage) -> (u32, u32, Vec<u8>, Option<Vec<u8>>) {
+    let width = rgba.width();
+    let height = rgba.height();
+    let mut color = Vec::with_capacity((width * height * 3) as usize);
+    let mut alpha = Vec::with_capacity((width * height) as usize);
+    let mut any_transparent = false;
+    for pixel in rgba.pixels() {
+        color.push(pixel.0[0]);
+        color.push(pixel.0[1]);
+        color.push(pixel.0[2]);
+        alpha.push(pixel.0[3]);
+        if pixel.0[3] != 255 {
+            any_transparent = true;
+        }
+    }
+    let alpha = if any_transparent { Some(alpha) } else { None };
+    (width, height, color, alpha)
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
+    fn val(c: u8) -> Result<u8, ()> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(()),
+        }
+    }
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.len() % 4 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3);
+    for chunk in filtered.chunks_exact(4) {
+        let pad = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad > 2 {
+            return Err(());
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            out.push((b << 4) | (c >> 2));
+        }
+        if chunk[3] != b'=' {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "slate-md-img-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn write_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+        let mut img = RgbaImage::new(w, h);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba(rgba);
+        }
+        img.save(path).expect("write png");
+    }
+
+    #[test]
+    fn resolve_saved_doc_uses_document_directory() {
+        let dir = temp_dir();
+        let resolved = resolve_local(Path::new("pic.png"), Some(&dir));
+        assert_eq!(resolved, dir.join("pic.png"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_unsaved_buffer_uses_cwd() {
+        let resolved = resolve_local(Path::new("pic.png"), None);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(resolved, cwd.join("pic.png"));
+    }
+
+    #[test]
+    fn resolve_absolute_path_stays_absolute() {
+        let abs = if cfg!(windows) {
+            PathBuf::from(r"C:\tmp\pic.png")
+        } else {
+            PathBuf::from("/tmp/pic.png")
+        };
+        let resolved = resolve_local(&abs, Some(Path::new("/other")));
+        assert_eq!(resolved, abs);
+    }
+
+    #[test]
+    fn resolve_parent_traversal_is_allowed() {
+        let dir = temp_dir();
+        let nested = dir.join("docs");
+        fs::create_dir_all(&nested).unwrap();
+        let resolved = resolve_local(Path::new("../assets/showcase.png"), Some(&nested));
+        assert_eq!(resolved, nested.join("../assets/showcase.png"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_path_decodes_as_not_found() {
+        let dir = temp_dir();
+        let err = load_and_decode("no-such-image.png", Some(&dir)).unwrap_err();
+        assert_eq!(err, ImageReason::NotFound);
+        assert_eq!(err.user_message(), "file not found");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_key_changes_when_mtime_changes() {
+        let dir = temp_dir();
+        let path = dir.join("pic.png");
+        write_png(&path, 2, 2, [255, 0, 0, 255]);
+        let first = cache_key("pic.png", Some(&dir)).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        write_png(&path, 2, 2, [0, 255, 0, 255]);
+        let second = cache_key("pic.png", Some(&dir)).unwrap();
+        assert_ne!(first, second, "mtime/size identity must invalidate");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_scale_never_upscales() {
+        assert_eq!(display_scale(400.0, 800.0), 0.5);
+        assert_eq!(display_scale(800.0, 400.0), 1.0);
+        assert_eq!(display_scale(400.0, 400.0), 1.0);
+    }
+
+    #[test]
+    fn every_reason_maps_to_a_closed_message() {
+        let allowed = [
+            "file not found",
+            "unsupported format",
+            "too large",
+            "remote images disabled",
+            "fetch failed",
+        ];
+        for reason in ImageReason::all_for_test() {
+            let msg = reason.user_message();
+            assert!(
+                allowed.contains(&msg),
+                "{reason:?} mapped to unexpected {msg}"
+            );
+        }
+        assert_eq!(ImageReason::NotFound.user_message(), "file not found");
+        assert_eq!(
+            ImageReason::UnsupportedFormat.user_message(),
+            "unsupported format"
+        );
+        assert_eq!(
+            ImageReason::TooLarge {
+                bytes: 1,
+                pixels: 0
+            }
+            .user_message(),
+            "too large"
+        );
+        assert_eq!(
+            ImageReason::RemoteDisabled.user_message(),
+            "remote images disabled"
+        );
+        assert_eq!(ImageReason::FetchTimeout.user_message(), "fetch failed");
+    }
+
+    #[test]
+    fn remote_https_is_disabled_in_m1() {
+        let err = load_and_decode("https://example.com/a.png", None).unwrap_err();
+        assert_eq!(err, ImageReason::RemoteDisabled);
+    }
+
+    #[test]
+    fn data_uri_png_decodes() {
+        // 1×1 opaque red PNG.
+        let png = {
+            let mut img = RgbaImage::new(1, 1);
+            img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+            let mut bytes = Vec::new();
+            img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            bytes
+        };
+        let b64 = encode_base64_for_test(&png);
+        let dest = format!("data:image/png;base64,{b64}");
+        let rgba = load_and_decode(&dest, None).expect("data uri");
+        assert_eq!(rgba.dimensions(), (1, 1));
+        assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn transparent_png_keeps_alpha() {
+        let dir = temp_dir();
+        let path = dir.join("alpha.png");
+        write_png(&path, 2, 2, [10, 20, 30, 0]);
+        let rgba = load_and_decode("alpha.png", Some(&dir)).expect("decode");
+        assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_bytes_decode() {
+        let mut img = RgbaImage::new(3, 2);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([0, 128, 255, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let rgba = decode_bytes(&bytes).expect("jpeg");
+        assert_eq!(rgba.dimensions(), (3, 2));
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let a = chunk[0];
+            let b = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let c = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(TABLE[(a >> 2) as usize] as char);
+            out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(c & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+}
