@@ -457,6 +457,13 @@ impl SlateApp {
                 self.rescan_themes(cx);
                 self.set_theme_menu_message(format!("Updated {}", updated.theme.name), cx);
                 if was_committed {
+                    // Review G1: the repaint reads the active slot —
+                    // swap in the updated theme *before* repainting,
+                    // or the stale pre-update `Theme` keeps the old
+                    // colors on screen until the user re-selects the
+                    // row (the slot must already hold the theme to
+                    // show — `repaint_theme`'s contract).
+                    crate::theme::set_active_user_theme(Some(updated.theme));
                     self.refresh_theme(cx);
                 }
             }

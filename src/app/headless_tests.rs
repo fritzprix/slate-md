@@ -7604,6 +7604,10 @@ fn github_update_refreshes_in_place_and_preserves_on_failure(cx: &mut TestAppCon
 
     open_theme_menu(&app, cx);
     assert_eq!(menu_theme_ids(&app, cx), vec!["nord".to_string()]);
+    // Review G1: commit the theme first so the update lands on the
+    // active slot — the repaint reads the slot, and the stale
+    // pre-update theme must not survive the update.
+    select_theme(&app, Some("nord"), cx);
 
     // Success: the pinned ref resolves without a default-branch call.
     let ok = GithubMockTransport::new(|url| {
@@ -7636,6 +7640,18 @@ fn github_update_refreshes_in_place_and_preserves_on_failure(cx: &mut TestAppCon
         ]
     );
     assert_eq!(gh_updating(&app, cx), None);
+    // Review G1: the committed slot holds the UPDATED theme — a stale
+    // pre-update theme would keep the old colors on screen.
+    let slot = theme::active_user_theme().expect("the active theme slot");
+    assert_eq!(slot.id, "nord");
+    assert_eq!(
+        slot.light
+            .as_ref()
+            .and_then(|variant| variant.chrome.as_ref())
+            .and_then(|chrome| chrome.accent.as_deref()),
+        Some("#222222"),
+        "the slot reflects the updated theme's content"
+    );
 
     // Failure: the file stays byte-for-byte intact; the error surfaces.
     let failing = GithubMockTransport::new(|url| Err(GitHubError::NotFound(url.to_string())));
