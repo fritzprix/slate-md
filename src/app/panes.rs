@@ -54,6 +54,12 @@ impl SlateApp {
             pv.surfaces.poll();
             let done2 = pv.surfaces.take_done();
             engines_done = done || done2;
+            // Issue #151: arm the render wake — the engines are pumped
+            // from here rather than from the preview view's render, so
+            // a completion that lands between frames must also wake
+            // the shell; otherwise this pane keeps its "Rendering…"
+            // placeholder until an unrelated notify repaints.
+            pv.ensure_render_wake(cx);
             (
                 blocks,
                 pv.plantuml.snapshot(&theme),

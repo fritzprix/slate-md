@@ -583,6 +583,15 @@ impl SurfaceEngine {
         std::mem::take(&mut self.done)
     }
 
+    /// Whether any submission is still in flight — submitted by
+    /// `ensure_requests` but not finished by the render worker (or not
+    /// drained by `poll`) yet. Issue #151: the preview's render-wake
+    /// task uses this to decide whether to keep polling; when it goes
+    /// false the wake disarms itself.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Immutable renderer snapshot for this frame, keyed under the
     /// given theme (issue #131): [`Surfaces::view`] recomputes the
     /// same keys the engine's caches hold.
