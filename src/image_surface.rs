@@ -8,7 +8,7 @@
 //! milestone; the `remote_images` setting is M2.
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -279,13 +279,20 @@ pub(crate) fn load_and_decode(
         ImageSource::Data { bytes, .. } => decode_bytes(&bytes),
         ImageSource::Local { path } => {
             let resolved = resolve_local(&path, base_dir);
-            let bytes = fs::read(&resolved).map_err(|e| {
+            // Cap the read at MAX_BYTES + 1 so an oversized local file
+            // cannot allocate unboundedly before the cap check below.
+            let mut file = fs::File::open(&resolved).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     ImageReason::NotFound
                 } else {
                     ImageReason::Io { msg: e.to_string() }
                 }
             })?;
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take((MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| ImageReason::Io { msg: e.to_string() })?;
             if bytes.len() > MAX_BYTES {
                 return Err(ImageReason::TooLarge {
                     bytes: bytes.len(),
@@ -459,6 +466,25 @@ mod tests {
         let err = load_and_decode("no-such-image.png", Some(&dir)).unwrap_err();
         assert_eq!(err, ImageReason::NotFound);
         assert_eq!(err.user_message(), "file not found");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_local_file_is_too_large() {
+        let dir = temp_dir();
+        let path = dir.join("big.png");
+        // One byte over the cap: the capped read stays at MAX_BYTES + 1
+        // and the file degrades with TooLarge before decode (REQ-005).
+        fs::write(&path, vec![0u8; MAX_BYTES + 1]).expect("write big file");
+        let err = load_and_decode("big.png", Some(&dir)).unwrap_err();
+        assert_eq!(
+            err,
+            ImageReason::TooLarge {
+                bytes: MAX_BYTES + 1,
+                pixels: 0
+            }
+        );
+        assert_eq!(err.user_message(), "too large");
         let _ = fs::remove_dir_all(&dir);
     }
 
