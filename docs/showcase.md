@@ -344,10 +344,13 @@ Project starts 2026-12-27
 
 ```plantuml
 @startnwdiag
-network Data {
-  web01 - [ Firewall ]
-  [ Firewall ] - db01
-  [ Firewall ] - db02
+nwdiag {
+  network Data {
+    address = "192.0.2.0/24"
+    web01 [address = "192.0.2.1"]
+    db01 [address = "192.0.2.2"]
+    db02 [address = "192.0.2.3"]
+  }
 }
 @endnwdiag
 ```
@@ -385,10 +388,9 @@ $$
 ### 3.4 행렬
 
 $$
-\begin{pmatrix} a & b \\ c & d \end{pmatrix}
-\begin{pmatrix} x \\ y \end{pmatrix}
-=
-\begin{pmatrix} ax + by \\ cx + dy \end{pmatrix}
+\begin{pmatrix} a & b \\\\ c & d \end{pmatrix}
+\begin{pmatrix} x \\\\ y \end{pmatrix}
+= \begin{pmatrix} ax + by \\\\ cx + dy \end{pmatrix}
 $$
 
 ### 3.5 Cases (조건부 정의)
