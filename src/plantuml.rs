@@ -45,6 +45,15 @@
 //! assumes PlantUML `-pipe` streams one image per diagram and stays
 //! alive between diagrams; the restart path keeps the pipeline correct
 //! even if a PlantUML build exits after each diagram instead.
+//!
+//! Issue #168: PlantUML reports a syntax error twice — a verbose error
+//! PNG on stdout *and* an `ERROR` block on stderr — while the `-pipe`
+//! process stays alive. The daemon's stderr is therefore accumulated
+//! incrementally, and after each render the worker settles and scans
+//! that request's stderr window: an `ERROR` report fails the diagram
+//! with a concise `plantuml: <message>` hint (the error PNG is dropped,
+//! not cached) while the persistent daemon is kept for the next
+//! request — only a transport-level failure drops it.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
