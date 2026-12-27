@@ -855,12 +855,18 @@ impl SlateApp {
         // the earlier items (new-file input, zoom viewer) have had
         // their turn; the remaining cleanups below keep their order —
         // each is a no-op when its element is not open.
-        // Issue #148: the live customizer takes Escape before the
-        // Settings panel — dismissing it without saving is the cancel
-        // path (design §2: zero disk writes, the slot and mode return
-        // to their open-time state).
+        // Issue #173 (REQ-006): layered Escape. An inner customizer
+        // popover closes first; an open customizer with no popover is
+        // left alone so Escape cannot discard unsaved theme edits.
+        // Settings still closes on Escape when the customizer is shut.
         if self.theme_customizer.is_some() {
-            self.cancel_customizer(cx);
+            if self
+                .theme_customizer
+                .as_ref()
+                .is_some_and(|state| state.active_popover.is_some())
+            {
+                self.close_customizer_popover(cx);
+            }
             return;
         }
         if self.settings_open {

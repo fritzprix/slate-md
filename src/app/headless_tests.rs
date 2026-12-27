@@ -55,9 +55,10 @@ use crate::{
 
 use super::preview_view::RENDER_WAKE_POLL;
 use super::{
-    ColorBlock, ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, GithubInstallPhase, InlineInputKind,
-    SEARCH_SCAN_DEBOUNCE, SlateApp, TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS,
-    ThemeColors, ToastAction, ToastMark, clear_recorded_opens, recorded_opens, sha256_hex,
+    ActivePicker, ColorBlock, ContextMenuTarget, CustomizerSection, EXTERNAL_DROP_EXPAND_DWELL,
+    GithubInstallPhase, InlineInputKind, SEARCH_SCAN_DEBOUNCE, SlateApp, TOAST_DISMISS,
+    TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS, ThemeColors, ToastAction, ToastMark,
+    clear_recorded_opens, recorded_opens, sha256_hex,
 };
 
 /// Unique suffix for per-test temp dirs.
@@ -8233,6 +8234,306 @@ fn customizer_adds_syntax_key(cx: &mut TestAppContext) {
         "the inputs cleared"
     );
 }
+
+/// Issue #173 REQ-005: Typography and Preview Colors start expanded;
+/// the other four sections start collapsed. Toggling a header keeps
+/// field values and dirty state.
+#[gpui::test]
+fn customizer_accordion_defaults_and_toggle_preserve_edits(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    edit_theme_customizer(&app, "nord", cx);
+    draw_frame(&app, cx);
+
+    assert!(
+        cx.debug_bounds("theme-customizer-section-typography")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-preview")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("theme-customizer-section-chrome").is_some());
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-typography")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-preview")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-chrome")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-editor")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-syntax")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-details")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-row-typography:body_font")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-row-chrome:accent")
+            .is_none()
+    );
+
+    set_draft_typography(&app, "body_font", "Inter", cx).unwrap();
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+
+    click_probe(cx, "theme-customizer-section-typography");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-typography")
+            .is_none()
+    );
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+    let body_font = cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.draft.typography.as_ref())
+            .and_then(|typography| typography.body_font.clone())
+    });
+    assert_eq!(body_font.as_deref(), Some("Inter"));
+
+    click_probe(cx, "theme-customizer-section-typography");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("theme-customizer-section-body-typography")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("theme-customizer-row-typography:body_font")
+            .is_some()
+    );
+}
+
+/// Issue #173 REQ-006: Reset clears an override and live-previews the
+/// resolved default.
+#[gpui::test]
+fn customizer_reset_clears_override_and_previews(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_typography(&app, "body_font", "Inter", cx).unwrap();
+    draw_frame(&app, cx);
+
+    assert!(
+        cx.debug_bounds("theme-customizer-reset-typography:body_font")
+            .is_some()
+    );
+    click_probe(cx, "theme-customizer-reset-typography:body_font");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    let (body_font, dirty, slot_font) = cx.update(|_, app_cx| {
+        let state = app.read(app_cx).theme_customizer.as_ref().expect("open");
+        let body_font = state
+            .draft
+            .typography
+            .as_ref()
+            .and_then(|typography| typography.body_font.clone());
+        let slot_font = theme::active_user_theme()
+            .and_then(|theme| theme.typography)
+            .and_then(|typography| typography.body_font);
+        (body_font, state.dirty, slot_font)
+    });
+    assert_eq!(body_font, None);
+    assert!(dirty, "Reset marks the draft dirty");
+    assert_eq!(slot_font, None, "the live preview dropped the override");
+    assert!(
+        cx.debug_bounds("theme-customizer-reset-typography:body_font")
+            .is_none(),
+        "Reset hides once the field is no longer overridden"
+    );
+
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.toggle_customizer_section(CustomizerSection::Chrome, shell_cx);
+            shell.reset_customizer_field("chrome:accent", window, shell_cx);
+        })
+    });
+    let chrome_accent = cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.draft.light.as_ref())
+            .and_then(|variant| variant.chrome.as_ref())
+            .and_then(|chrome| chrome.accent.clone())
+    });
+    assert_eq!(chrome_accent, None);
+    let preview_accent = cx.update(|_, _| {
+        theme::active_user_theme()
+            .map(|theme| theme.resolve(VariantKind::Light).chrome.accent)
+            .flatten()
+    });
+    assert_eq!(preview_accent.as_deref(), Some("#2563eb"));
+}
+
+/// Issue #173 REQ-004: `← Settings` returns cleanly, and a dirty draft
+/// asks before discarding.
+#[gpui::test]
+fn customizer_back_to_settings_guards_dirty_edits(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    click_probe(cx, "settings-edit-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-back").is_some());
+
+    click_probe(cx, "theme-customizer-back");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(customizer_state(&app, cx).is_none());
+    assert!(settings_open(&app, cx));
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(cx.debug_bounds("theme-customizer-panel").is_none());
+
+    click_probe(cx, "settings-edit-nord");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#ff0000", cx).unwrap();
+    draw_frame(&app, cx);
+    click_probe(cx, "theme-customizer-back");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        customizer_state(&app, cx).is_some(),
+        "dirty edits stay open"
+    );
+    assert!(!settings_open(&app, cx));
+    assert!(cx.debug_bounds("theme-customizer-return-confirm").is_some());
+
+    click_probe(cx, "theme-customizer-return-keep");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-return-confirm").is_none());
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+
+    click_probe(cx, "theme-customizer-back");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    click_probe(cx, "theme-customizer-return-discard");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(customizer_state(&app, cx).is_none());
+    assert!(settings_open(&app, cx));
+    let slot = cx.update(|_, _| theme::active_user_theme());
+    assert!(
+        slot.is_none(),
+        "discard restored the open-time built-in slot"
+    );
+}
+
+/// Issue #173 REQ-006: Escape closes an inner popover first, leaves the
+/// customizer open, and still closes Settings when the customizer is shut.
+#[gpui::test]
+fn customizer_layered_escape(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#ff0000", cx).unwrap();
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_customizer_popover(
+                ActivePicker::Font {
+                    field_id: "typography:body_font".to_string(),
+                },
+                shell_cx,
+            )
+        })
+    });
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-popover").is_some());
+
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("theme-customizer-popover").is_none(),
+        "Escape closed the inner popover"
+    );
+    assert!(
+        customizer_state(&app, cx).is_some(),
+        "the customizer stayed open"
+    );
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_customizer_popover(ActivePicker::SyntaxKey, shell_cx)
+        })
+    });
+    draw_frame(&app, cx);
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-popover").is_none());
+    assert!(customizer_state(&app, cx).is_some());
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_customizer_popover(
+                ActivePicker::Color {
+                    field_id: "chrome:accent".to_string(),
+                },
+                shell_cx,
+            )
+        })
+    });
+    draw_frame(&app, cx);
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(cx.debug_bounds("theme-customizer-popover").is_none());
+    assert!(customizer_state(&app, cx).is_some());
+
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        customizer_state(&app, cx).is_some(),
+        "Escape does not close the customizer"
+    );
+    let slot_accent = cx.update(|_, _| {
+        theme::active_user_theme()
+            .map(|theme| theme.resolve(VariantKind::Light).chrome.accent)
+            .flatten()
+    });
+    assert_eq!(slot_accent.as_deref(), Some("#ff0000"));
+
+    cancel_customizer(&app, cx);
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(settings_open(&app, cx));
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "Escape closes Settings");
+}
+
 // ---------------------------------------------------------------------------
 // Issue #149: the `Install from GitHub…` flow and the manual `Update`
 // action — headless UI tests over a scripted mock `HttpTransport`

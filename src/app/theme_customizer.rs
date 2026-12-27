@@ -22,6 +22,12 @@
 //! and `Duplicate & Edit` on the built-in row, the Settings panel gains
 //! a `Customize…` row, and opening the panel closes the mutually
 //! exclusive menus (Themes, File, PDF, context menu).
+//!
+//! Issue #173 (M2, REQ-004/REQ-005/REQ-006): the panel is framed as
+//! collapsible accordion sections, overridden typography/color/syntax
+//! fields expose `Reset`, `← Settings` returns to the Settings slot
+//! without silently discarding dirty edits, and Escape closes an inner
+//! popover first while leaving an open customizer in place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -53,15 +59,6 @@ impl ColorBlock {
             Self::Chrome => "chrome",
             Self::Editor => "editor",
             Self::Syntax => "syntax",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Preview => "Preview colors",
-            Self::Chrome => "Chrome colors",
-            Self::Editor => "Editor colors",
-            Self::Syntax => "Syntax colors",
         }
     }
 
@@ -144,6 +141,76 @@ const META_KEYS: [(&str, &str); 3] = [
     ("description", "Description"),
 ];
 
+/// Issue #173 (REQ-005): the six accordion sections, in panel order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CustomizerSection {
+    Typography,
+    Preview,
+    Chrome,
+    Editor,
+    Syntax,
+    Details,
+}
+
+impl CustomizerSection {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Typography,
+        Self::Preview,
+        Self::Chrome,
+        Self::Editor,
+        Self::Syntax,
+        Self::Details,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Typography => "typography",
+            Self::Preview => "preview",
+            Self::Chrome => "chrome",
+            Self::Editor => "editor",
+            Self::Syntax => "syntax",
+            Self::Details => "details",
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Typography => "Typography",
+            Self::Preview => "Preview Colors",
+            Self::Chrome => "Chrome Colors",
+            Self::Editor => "Editor Colors",
+            Self::Syntax => "Syntax Colors",
+            Self::Details => "Details",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Typography => "Fonts, size, and line height for the rendered document",
+            Self::Preview => "Colors of the rendered Markdown document",
+            Self::Chrome => "Colors of the app chrome, explorer, and panels",
+            Self::Editor => "Colors of the source editor",
+            Self::Syntax => "Syntax highlight colors for source and code blocks",
+            Self::Details => "Theme name and metadata",
+        }
+    }
+}
+
+/// Issue #173 (REQ-006) / design §2: at most one customizer popover is
+/// open. M3 fills in the real font/color/syntax pickers; Escape already
+/// closes whichever picker is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActivePicker {
+    Font { field_id: String },
+    Color { field_id: String },
+    SyntaxKey,
+}
+
+/// Default open sections on customizer launch (REQ-005).
+pub(crate) fn default_expanded_sections() -> BTreeSet<CustomizerSection> {
+    BTreeSet::from([CustomizerSection::Typography, CustomizerSection::Preview])
+}
+
 /// The fixed field ids (name, typography, meta, static color blocks).
 /// Syntax keys and the dynamic `syntax:<key>` inputs are added at open.
 fn static_field_ids() -> Vec<String> {
@@ -223,6 +290,17 @@ pub(crate) struct CustomizerState {
     /// The "add syntax key" pair at the bottom of the syntax section.
     pub(crate) syntax_key_input: Entity<InputState>,
     pub(crate) syntax_value_input: Entity<InputState>,
+    /// Issue #173 (REQ-005): which accordion sections are expanded.
+    pub(crate) expanded_sections: BTreeSet<CustomizerSection>,
+    /// Issue #173 (REQ-006): the innermost customizer popover, if any.
+    pub(crate) active_popover: Option<ActivePicker>,
+    /// Issue #173 (REQ-004): `← Settings` on a dirty draft waits for an
+    /// explicit discard so unsaved edits are never dropped silently.
+    pub(crate) pending_return_to_settings: bool,
+    /// True after a successful Save in this customizer session. A clean
+    /// `← Settings` then keeps the committed draft instead of restoring
+    /// the open-time slot.
+    pub(crate) saved_in_session: bool,
 }
 
 impl CustomizerState {
@@ -526,6 +604,148 @@ fn field_value_for(draft: &Theme, edit_variant: VariantKind, field_id: &str) -> 
     }
 }
 
+/// The draft variant for `kind`, if the theme file carries one.
+fn draft_variant(draft: &Theme, kind: VariantKind) -> Option<&Variant> {
+    match kind {
+        VariantKind::Light => draft.light.as_ref(),
+        VariantKind::Dark => draft.dark.as_ref(),
+    }
+}
+
+/// The explicit color override of one key in the draft's `kind` variant,
+/// or `None` when the field is showing a resolved default.
+fn color_override(
+    draft: &Theme,
+    kind: VariantKind,
+    block: ColorBlock,
+    key: &str,
+) -> Option<String> {
+    let variant = draft_variant(draft, kind)?;
+    match block {
+        ColorBlock::Preview => {
+            let preview = variant.preview.as_ref()?;
+            match key {
+                "bg" => preview.bg.clone(),
+                "ink" => preview.ink.clone(),
+                "ink_dim" => preview.ink_dim.clone(),
+                "accent" => preview.accent.clone(),
+                "code_bg" => preview.code_bg.clone(),
+                "code_ink" => preview.code_ink.clone(),
+                "pre_bg" => preview.pre_bg.clone(),
+                "pre_border" => preview.pre_border.clone(),
+                "quote_bar" => preview.quote_bar.clone(),
+                "quote_ink" => preview.quote_ink.clone(),
+                "border" => preview.border.clone(),
+                "table_head_bg" => preview.table_head_bg.clone(),
+                _ => None,
+            }
+        }
+        ColorBlock::Chrome => {
+            let chrome = variant.chrome.as_ref()?;
+            match key {
+                "accent" => chrome.accent.clone(),
+                "active_keycap_bg" => chrome.active_keycap_bg.clone(),
+                "active_keycap_fg" => chrome.active_keycap_fg.clone(),
+                "active_keycap_border" => chrome.active_keycap_border.clone(),
+                "panel_bg" => chrome.panel_bg.clone(),
+                "hairline" => chrome.hairline.clone(),
+                "control_border" => chrome.control_border.clone(),
+                "surface" => chrome.surface.clone(),
+                "ink" => chrome.ink.clone(),
+                "hover_wash" => chrome.hover_wash.clone(),
+                "keycap_bg" => chrome.keycap_bg.clone(),
+                "keycap_fg" => chrome.keycap_fg.clone(),
+                "muted" => chrome.muted.clone(),
+                _ => None,
+            }
+        }
+        ColorBlock::Editor => {
+            let editor = variant.editor.as_ref()?;
+            match key {
+                "background" => editor.background.clone(),
+                "foreground" => editor.foreground.clone(),
+                "selection" => editor.selection.clone(),
+                "caret" => editor.caret.clone(),
+                "active_line" => editor.active_line.clone(),
+                "gutter_background" => editor.gutter_background.clone(),
+                "line_number" => editor.line_number.clone(),
+                "active_line_number" => editor.active_line_number.clone(),
+                _ => None,
+            }
+        }
+        ColorBlock::Syntax => variant
+            .syntax
+            .as_ref()
+            .and_then(|syntax| syntax.0.get(key).cloned()),
+    }
+}
+
+/// Issue #173 (REQ-006): true when the active draft carries an explicit
+/// override for `field_id` in `edit_variant`.
+pub(crate) fn is_field_overridden(
+    draft: &Theme,
+    edit_variant: VariantKind,
+    field_id: &str,
+) -> bool {
+    if let Some(key) = field_id.strip_prefix("typography:") {
+        return draft
+            .typography
+            .as_ref()
+            .is_some_and(|typography| match key {
+                "body_font" => typography.body_font.is_some(),
+                "heading_font" => typography.heading_font.is_some(),
+                "mono_font" => typography.mono_font.is_some(),
+                "body_size_px" => typography.body_size_px.is_some(),
+                "line_height" => typography.line_height.is_some(),
+                _ => false,
+            });
+    }
+    if let Some(key) = field_id.strip_prefix("syntax:") {
+        return color_override(draft, edit_variant, ColorBlock::Syntax, key).is_some();
+    }
+    let Some((block_id, key)) = field_id.split_once(':') else {
+        return false;
+    };
+    let Some(block) = ColorBlock::from_id(block_id) else {
+        return false;
+    };
+    color_override(draft, edit_variant, block, key).is_some()
+}
+
+/// Override count shown on a section badge for the current variant.
+fn section_override_count(
+    draft: &Theme,
+    edit_variant: VariantKind,
+    section: CustomizerSection,
+) -> usize {
+    match section {
+        CustomizerSection::Typography => TYPOGRAPHY_TEXT_KEYS
+            .iter()
+            .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
+            .filter(|(key, _)| {
+                is_field_overridden(draft, edit_variant, &format!("typography:{key}"))
+            })
+            .count(),
+        CustomizerSection::Preview => PREVIEW_KEYS
+            .iter()
+            .filter(|(key, _)| is_field_overridden(draft, edit_variant, &format!("preview:{key}")))
+            .count(),
+        CustomizerSection::Chrome => CHROME_KEYS
+            .iter()
+            .filter(|(key, _)| is_field_overridden(draft, edit_variant, &format!("chrome:{key}")))
+            .count(),
+        CustomizerSection::Editor => EDITOR_KEYS
+            .iter()
+            .filter(|(key, _)| is_field_overridden(draft, edit_variant, &format!("editor:{key}")))
+            .count(),
+        CustomizerSection::Syntax => draft_variant(draft, edit_variant)
+            .and_then(|variant| variant.syntax.as_ref())
+            .map(|syntax| syntax.0.len())
+            .unwrap_or(0),
+        CustomizerSection::Details => 1 + META_KEYS.len(),
+    }
+}
+
 /// Paths recorded by [`open_path_with_default_app`] while tests run
 /// (PR #159 finding G1): the test harness must not spawn desktop
 /// processes (`xdg-open` / `open` / `explorer`) — it records the
@@ -644,6 +864,10 @@ impl SlateApp {
             inputs: BTreeMap::new(),
             syntax_key_input,
             syntax_value_input,
+            expanded_sections: default_expanded_sections(),
+            active_popover: None,
+            pending_return_to_settings: false,
+            saved_in_session: false,
         });
         self.spawn_field_inputs(window, cx);
         self.apply_customizer_preview(cx);
@@ -1046,6 +1270,8 @@ impl SlateApp {
             state.original = state.draft.clone();
             state.dirty = false;
             state.external_conflict = None;
+            state.pending_return_to_settings = false;
+            state.saved_in_session = true;
             state.message = Some(format!("Saved {id}"));
         }
         // The commit: the slot holds the saved draft, the #91
@@ -1193,6 +1419,140 @@ impl SlateApp {
         open_path_with_default_app(&path);
     }
 
+    /// Issue #173 (REQ-005): expand or collapse one accordion section.
+    /// Field values and dirty state stay untouched.
+    pub(crate) fn toggle_customizer_section(
+        &mut self,
+        section: CustomizerSection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.theme_customizer.as_mut() else {
+            return;
+        };
+        if !state.expanded_sections.remove(&section) {
+            state.expanded_sections.insert(section);
+        }
+        cx.notify();
+    }
+
+    /// Issue #173 (REQ-006): close the innermost customizer popover.
+    pub(crate) fn close_customizer_popover(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.active_popover = None;
+        }
+        cx.notify();
+    }
+
+    /// Test seam: mark an inner picker open so layered Escape can be
+    /// asserted before M3 ships the real popover UI.
+    #[cfg(test)]
+    pub(crate) fn open_customizer_popover(&mut self, picker: ActivePicker, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.active_popover = Some(picker);
+        }
+        cx.notify();
+    }
+
+    /// Issue #173 (REQ-006): clear one override, resync its input to the
+    /// resolved default, mark the draft dirty, and live-preview.
+    pub(crate) fn reset_customizer_field(
+        &mut self,
+        field_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return;
+            };
+            if !is_field_overridden(&state.draft, state.edit_variant, field_id) {
+                return;
+            }
+            if let Some(key) = field_id.strip_prefix("typography:") {
+                apply_typography_field(&mut state.draft, key, None);
+            } else if let Some(key) = field_id.strip_prefix("syntax:") {
+                apply_color_override(
+                    &mut state.draft,
+                    state.edit_variant,
+                    ColorBlock::Syntax,
+                    key,
+                    None,
+                );
+            } else if let Some((block_id, key)) = field_id.split_once(':') {
+                let Some(block) = ColorBlock::from_id(block_id) else {
+                    return;
+                };
+                apply_color_override(&mut state.draft, state.edit_variant, block, key, None);
+            } else {
+                return;
+            }
+            state.dirty = true;
+            state.message = None;
+        }
+        self.apply_customizer_preview(cx);
+        let update = self.theme_customizer.as_ref().and_then(|state| {
+            state.inputs.get(field_id).cloned().map(|input| {
+                (
+                    input,
+                    field_value_for(&state.draft, state.edit_variant, field_id),
+                )
+            })
+        });
+        if let Some((input, value)) = update {
+            input.update(cx, |input_state, input_cx| {
+                input_state.set_value(value, window, input_cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Issue #173 (REQ-004): `← Settings`. A clean draft closes the
+    /// customizer and opens Settings. A dirty draft shows an inline
+    /// confirmation instead of discarding edits.
+    pub(crate) fn request_return_to_settings(&mut self, cx: &mut Context<Self>) {
+        let dirty = match self.theme_customizer.as_ref() {
+            Some(state) => state.dirty,
+            None => return,
+        };
+        if dirty {
+            if let Some(state) = self.theme_customizer.as_mut() {
+                state.pending_return_to_settings = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.leave_customizer_for_settings(false, cx);
+    }
+
+    /// Dismiss the dirty `← Settings` confirmation and keep editing.
+    pub(crate) fn keep_editing_customizer(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.pending_return_to_settings = false;
+        }
+        cx.notify();
+    }
+
+    /// Confirm discarding unsaved customizer edits and return to Settings.
+    pub(crate) fn discard_and_return_to_settings(&mut self, cx: &mut Context<Self>) {
+        self.leave_customizer_for_settings(true, cx);
+    }
+
+    /// Close the customizer and open Settings. Discard, and a clean exit
+    /// that never saved, restore the open-time slot the same way Cancel
+    /// does. After a successful Save the committed draft stays active.
+    fn leave_customizer_for_settings(&mut self, discard: bool, cx: &mut Context<Self>) {
+        let keep_saved = self
+            .theme_customizer
+            .as_ref()
+            .is_some_and(|state| state.saved_in_session && !state.dirty);
+        if discard || !keep_saved {
+            self.cancel_customizer(cx);
+        } else if self.theme_customizer.take().is_some() {
+            cx.notify();
+        }
+        self.open_settings(cx);
+    }
+
     /// Sets the inline message line (the save/validation/error row).
     fn set_customizer_message(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(state) = self.theme_customizer.as_mut() {
@@ -1316,6 +1676,7 @@ impl SlateApp {
 
         let save_entity = self.entity.clone();
         let cancel_entity = self.entity.clone();
+        let back_entity = self.entity.clone();
 
         let mut panel = div()
             .id("theme-customizer-panel")
@@ -1332,20 +1693,103 @@ impl SlateApp {
             .bg(rgb(c.panel_bg))
             .text_color(rgb(c.ink));
 
-        // ----- Header: the edited theme + the dirty marker -----
+        // ----- Header: ← Settings + the edited theme + the dirty marker -----
         panel = panel.child(
             div()
-                .id("theme-customizer-title")
-                .debug_selector(|| "theme-customizer-title".to_string())
+                .id("theme-customizer-header")
+                .debug_selector(|| "theme-customizer-header".to_string())
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .px_2()
                 .pb(px(4.))
-                .text_sm()
-                .child(format!(
-                    "Customize: {}{}",
-                    state.draft.name,
-                    if state.dirty { " •" } else { "" }
-                )),
+                .child(customizer_button(
+                    "theme-customizer-back".to_string(),
+                    "← Settings",
+                    false,
+                    &c,
+                    Box::new(move |_, cx| {
+                        back_entity.update(cx, |this, cx| this.request_return_to_settings(cx))
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("theme-customizer-title")
+                        .debug_selector(|| "theme-customizer-title".to_string())
+                        .text_sm()
+                        .child(format!(
+                            "Customize: {}{}",
+                            state.draft.name,
+                            if state.dirty { " •" } else { "" }
+                        )),
+                ),
         );
+
+        if state.active_popover.is_some() {
+            panel = panel.child(
+                div()
+                    .id("theme-customizer-popover")
+                    .debug_selector(|| "theme-customizer-popover".to_string())
+                    .mx_2()
+                    .mb(px(4.))
+                    .px_2()
+                    .py(px(4.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(c.control_border))
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child("Picker open"),
+            );
+        }
+
+        if state.pending_return_to_settings {
+            let discard_entity = self.entity.clone();
+            let keep_entity = self.entity.clone();
+            let mut confirm_actions = div()
+                .id("theme-customizer-return-actions")
+                .debug_selector(|| "theme-customizer-return-actions".to_string())
+                .flex()
+                .flex_row()
+                .gap(px(4.));
+            confirm_actions = confirm_actions.child(customizer_button(
+                "theme-customizer-return-discard".to_string(),
+                "Discard edits",
+                true,
+                &c,
+                Box::new(move |_, cx| {
+                    discard_entity.update(cx, |this, cx| this.discard_and_return_to_settings(cx))
+                }),
+            ));
+            confirm_actions = confirm_actions.child(customizer_button(
+                "theme-customizer-return-keep".to_string(),
+                "Keep editing",
+                false,
+                &c,
+                Box::new(move |_, cx| {
+                    keep_entity.update(cx, |this, cx| this.keep_editing_customizer(cx))
+                }),
+            ));
+            panel = panel.child(
+                div()
+                    .id("theme-customizer-return-confirm")
+                    .debug_selector(|| "theme-customizer-return-confirm".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .mx_2()
+                    .mb(px(4.))
+                    .px_2()
+                    .py(px(4.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(c.accent))
+                    .bg(rgb(c.hover_wash))
+                    .text_xs()
+                    .child("Unsaved edits — discard them and return to Settings?")
+                    .child(confirm_actions),
+            );
+        }
 
         // ----- Conflict banner (issue #150, REQ-006 / design §3) -----
         // At the top of the panel: the external change is named, the
@@ -1508,89 +1952,207 @@ impl SlateApp {
             );
         }
 
-        // ----- Typography (REQ-003: [typography] controls) -----
-        panel = panel.child(customizer_section("Typography", &c));
-        for (key, label) in TYPOGRAPHY_TEXT_KEYS
-            .iter()
-            .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
-        {
-            let field_id = format!("typography:{key}");
-            panel = panel.child(self.customizer_text_row(&field_id, label, &c));
-        }
-
-        // ----- Meta (REQ-003: [meta] controls) -----
-        panel = panel.child(customizer_section("Details", &c));
-        panel = panel.child(self.customizer_text_row("name", "Display name", &c));
-        for (key, label) in META_KEYS.iter() {
-            let field_id = format!("meta:{key}");
-            panel = panel.child(self.customizer_text_row(&field_id, label, &c));
-        }
-
-        // ----- The four color blocks -----
-        for block in [
-            ColorBlock::Preview,
-            ColorBlock::Chrome,
-            ColorBlock::Editor,
-            ColorBlock::Syntax,
-        ] {
-            panel = panel.child(customizer_section(block.label(), &c));
-            let keys: &[(&str, &str)] = match block {
-                ColorBlock::Preview => &PREVIEW_KEYS,
-                ColorBlock::Chrome => &CHROME_KEYS,
-                ColorBlock::Editor => &EDITOR_KEYS,
-                ColorBlock::Syntax => &[],
-            };
-            for (key, label) in keys {
-                let field_id = format!("{}:{key}", block.id());
-                let value = field_value_for(&state.draft, state.edit_variant, &field_id);
-                let swatch = theme::parse_hex_color(&value);
-                panel = panel.child(self.customizer_color_row(&field_id, label, swatch, &c));
+        // ----- Accordion sections (issue #173, REQ-005) -----
+        for section in CustomizerSection::ALL {
+            let expanded = state.expanded_sections.contains(&section);
+            let count = section_override_count(&state.draft, state.edit_variant, section);
+            panel = panel.child(self.customizer_accordion_header(section, expanded, count, &c));
+            if !expanded {
+                continue;
             }
-            if block == ColorBlock::Syntax {
-                // The open-ended map: one row per resolved key plus the
-                // add row at the bottom.
-                for key in resolved.syntax.0.keys() {
-                    let field_id = format!("syntax:{key}");
-                    let value = field_value_for(&state.draft, state.edit_variant, &field_id);
-                    let swatch = theme::parse_hex_color(&value);
-                    panel = panel.child(self.customizer_color_row(&field_id, key, swatch, &c));
+            let body_id = format!("theme-customizer-section-body-{}", section.id());
+            let mut body = div()
+                .id(body_id.clone())
+                .debug_selector({
+                    let body_id = body_id.clone();
+                    move || body_id.clone()
+                })
+                .flex()
+                .flex_col()
+                .mx_2()
+                .mb(px(6.))
+                .border_1()
+                .border_color(rgb(c.hairline))
+                .rounded_sm();
+            match section {
+                CustomizerSection::Typography => {
+                    for (key, label) in TYPOGRAPHY_TEXT_KEYS
+                        .iter()
+                        .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
+                    {
+                        let field_id = format!("typography:{key}");
+                        body = body.child(self.customizer_text_row(&field_id, label, &c));
+                    }
                 }
-                let add_entity = self.entity.clone();
-                let add_row = div()
-                    .id("theme-customizer-syntax-add")
-                    .debug_selector(|| "theme-customizer-syntax-add".to_string())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_2()
-                    .py(px(2.))
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .id("theme-customizer-syntax-key")
-                            .w(px(120.))
-                            .child(Input::new(&state.syntax_key_input).w_full()),
-                    )
-                    .child(
-                        div()
-                            .id("theme-customizer-syntax-value")
-                            .w(px(90.))
-                            .child(Input::new(&state.syntax_value_input).w_full()),
-                    )
-                    .child(customizer_button(
-                        "theme-customizer-syntax-add-button".to_string(),
-                        "Add",
-                        false,
-                        &c,
-                        Box::new(move |window, cx| {
-                            add_entity.update(cx, |this, cx| this.commit_syntax_add(window, cx))
-                        }),
-                    ));
-                panel = panel.child(add_row);
+                CustomizerSection::Details => {
+                    body = body.child(self.customizer_text_row("name", "Display name", &c));
+                    for (key, label) in META_KEYS.iter() {
+                        let field_id = format!("meta:{key}");
+                        body = body.child(self.customizer_text_row(&field_id, label, &c));
+                    }
+                }
+                CustomizerSection::Preview
+                | CustomizerSection::Chrome
+                | CustomizerSection::Editor
+                | CustomizerSection::Syntax => {
+                    let block = match section {
+                        CustomizerSection::Preview => ColorBlock::Preview,
+                        CustomizerSection::Chrome => ColorBlock::Chrome,
+                        CustomizerSection::Editor => ColorBlock::Editor,
+                        CustomizerSection::Syntax => ColorBlock::Syntax,
+                        CustomizerSection::Typography | CustomizerSection::Details => {
+                            unreachable!("color sections only")
+                        }
+                    };
+                    let keys: &[(&str, &str)] = match block {
+                        ColorBlock::Preview => &PREVIEW_KEYS,
+                        ColorBlock::Chrome => &CHROME_KEYS,
+                        ColorBlock::Editor => &EDITOR_KEYS,
+                        ColorBlock::Syntax => &[],
+                    };
+                    for (key, label) in keys {
+                        let field_id = format!("{}:{key}", block.id());
+                        let value = field_value_for(&state.draft, state.edit_variant, &field_id);
+                        let swatch = theme::parse_hex_color(&value);
+                        body = body.child(self.customizer_color_row(&field_id, label, swatch, &c));
+                    }
+                    if block == ColorBlock::Syntax {
+                        for key in resolved.syntax.0.keys() {
+                            let field_id = format!("syntax:{key}");
+                            let value =
+                                field_value_for(&state.draft, state.edit_variant, &field_id);
+                            let swatch = theme::parse_hex_color(&value);
+                            body =
+                                body.child(self.customizer_color_row(&field_id, key, swatch, &c));
+                        }
+                        let add_entity = self.entity.clone();
+                        let add_row = div()
+                            .id("theme-customizer-syntax-add")
+                            .debug_selector(|| "theme-customizer-syntax-add".to_string())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .px_2()
+                            .py(px(2.))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .id("theme-customizer-syntax-key")
+                                    .w(px(120.))
+                                    .child(Input::new(&state.syntax_key_input).w_full()),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-customizer-syntax-value")
+                                    .w(px(90.))
+                                    .child(Input::new(&state.syntax_value_input).w_full()),
+                            )
+                            .child(customizer_button(
+                                "theme-customizer-syntax-add-button".to_string(),
+                                "Add",
+                                false,
+                                &c,
+                                Box::new(move |window, cx| {
+                                    add_entity
+                                        .update(cx, |this, cx| this.commit_syntax_add(window, cx))
+                                }),
+                            ));
+                        body = body.child(add_row);
+                    }
+                }
             }
+            panel = panel.child(body);
         }
 
         panel.into_any_element()
+    }
+
+    /// One framed accordion header: chevron, title, description, count.
+    fn customizer_accordion_header(
+        &self,
+        section: CustomizerSection,
+        expanded: bool,
+        count: usize,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let entity = self.entity.clone();
+        let selector = format!("theme-customizer-section-{}", section.id());
+        let chevron = if expanded { "▾" } else { "▸" };
+        div()
+            .id(selector.clone())
+            .debug_selector({
+                let selector = selector.clone();
+                move || selector.clone()
+            })
+            .flex()
+            .flex_col()
+            .mx_2()
+            .mt(px(6.))
+            .px_2()
+            .py(px(4.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(c.hover_wash)))
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |this, cx| this.toggle_customizer_section(section, cx))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(c.ink))
+                            .child(format!("{chevron} {}", section.title())),
+                    )
+                    .child(
+                        div()
+                            .id(format!("theme-customizer-section-count-{}", section.id()))
+                            .debug_selector({
+                                let selector =
+                                    format!("theme-customizer-section-count-{}", section.id());
+                                move || selector.clone()
+                            })
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child(count.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(section.description().to_string()),
+            )
+            .into_any_element()
+    }
+
+    /// The per-field Reset control, shown only for an explicit override.
+    fn customizer_reset_button(&self, field_id: &str, c: &ThemeColors) -> Option<AnyElement> {
+        let state = self.theme_customizer.as_ref()?;
+        if !is_field_overridden(&state.draft, state.edit_variant, field_id) {
+            return None;
+        }
+        let entity = self.entity.clone();
+        let field_id = field_id.to_string();
+        Some(customizer_button(
+            format!("theme-customizer-reset-{field_id}"),
+            "Reset",
+            false,
+            c,
+            Box::new(move |window, cx| {
+                let field_id = field_id.clone();
+                entity.update(cx, |this, cx| {
+                    this.reset_customizer_field(&field_id, window, cx)
+                })
+            }),
+        ))
     }
 
     /// One label + input row for a text/number field.
@@ -1605,7 +2167,7 @@ impl SlateApp {
                 .into_any_element();
         };
         let input = input.clone();
-        div()
+        let mut row = div()
             .id(format!("theme-customizer-row-{field_id}"))
             .debug_selector(move || format!("theme-customizer-row-{field_id}"))
             .flex()
@@ -1622,8 +2184,11 @@ impl SlateApp {
                     .text_color(rgb(c.ink))
                     .child(label.to_string()),
             )
-            .child(div().w(px(140.)).child(Input::new(&input).w_full()))
-            .into_any_element()
+            .child(div().w(px(140.)).child(Input::new(&input).w_full()));
+        if let Some(reset) = self.customizer_reset_button(field_id, c) {
+            row = row.child(reset);
+        }
+        row.into_any_element()
     }
 
     /// One label + swatch + hex input row for a color field.
@@ -1655,7 +2220,7 @@ impl SlateApp {
         if let Some(value) = swatch_color {
             swatch = swatch.bg(rgb(value));
         }
-        div()
+        let mut row = div()
             .id(selector.clone())
             .debug_selector(move || selector.clone())
             .flex()
@@ -1672,8 +2237,11 @@ impl SlateApp {
                     .text_color(rgb(c.ink))
                     .child(label.to_string()),
             )
-            .child(div().w(px(90.)).child(Input::new(&input).w_full()))
-            .into_any_element()
+            .child(div().w(px(90.)).child(Input::new(&input).w_full()));
+        if let Some(reset) = self.customizer_reset_button(field_id, c) {
+            row = row.child(reset);
+        }
+        row.into_any_element()
     }
 }
 
@@ -1689,19 +2257,6 @@ fn normalize_number(raw: &str) -> Result<Option<String>, String> {
         Ok(_) => Ok(Some(trimmed.to_string())),
         Err(_) => Err(format!("invalid number {trimmed:?}")),
     }
-}
-
-/// One muted section label (the settings panel's pattern).
-fn customizer_section(label: &str, c: &ThemeColors) -> AnyElement {
-    div()
-        .id(format!("theme-customizer-section-{label}"))
-        .px_2()
-        .pt(px(8.))
-        .pb(px(2.))
-        .text_xs()
-        .text_color(rgb(c.muted))
-        .child(label.to_string())
-        .into_any_element()
 }
 
 /// One panel button — the primary (Save) takes the accent fill, the
@@ -1742,9 +2297,10 @@ mod tests {
     // and a glob here would make every plain `#[test]` resolve back to
     // `#[gpui::test]` (the headless_tests.rs import-rule rationale).
     use super::{
-        CHROME_KEYS, ColorBlock, EDITOR_KEYS, PREVIEW_KEYS, apply_color_override, apply_meta_field,
-        apply_typography_field, color_field_ids, field_value_for, normalize_color, resolved_colors,
-        sha256_hex, static_field_ids, upgrade_schema_to_v2,
+        CHROME_KEYS, ColorBlock, CustomizerSection, EDITOR_KEYS, PREVIEW_KEYS,
+        apply_color_override, apply_meta_field, apply_typography_field, color_field_ids,
+        default_expanded_sections, field_value_for, is_field_overridden, normalize_color,
+        resolved_colors, sha256_hex, static_field_ids, upgrade_schema_to_v2,
     };
     use crate::theme::{self, Meta, SCHEMA_V2, Theme, Typography, VariantKind};
 
@@ -1909,6 +2465,77 @@ mod tests {
         assert_ne!(
             field_value_for(&draft, VariantKind::Dark, "chrome:accent"),
             "#111111"
+        );
+    }
+
+    #[test]
+    fn default_accordion_opens_typography_and_preview() {
+        let expanded = default_expanded_sections();
+        assert!(expanded.contains(&CustomizerSection::Typography));
+        assert!(expanded.contains(&CustomizerSection::Preview));
+        assert!(!expanded.contains(&CustomizerSection::Chrome));
+        assert!(!expanded.contains(&CustomizerSection::Editor));
+        assert!(!expanded.contains(&CustomizerSection::Syntax));
+        assert!(!expanded.contains(&CustomizerSection::Details));
+    }
+
+    #[test]
+    fn field_override_detects_explicit_values_only() {
+        let mut draft = base_theme();
+        assert!(is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "chrome:accent"
+        ));
+        assert!(!is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "chrome:muted"
+        ));
+        assert!(!is_field_overridden(
+            &draft,
+            VariantKind::Dark,
+            "chrome:accent"
+        ));
+        assert!(!is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "typography:body_font"
+        ));
+        apply_typography_field(&mut draft, "body_font", Some("Inter".to_string()));
+        assert!(is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "typography:body_font"
+        ));
+        apply_color_override(
+            &mut draft,
+            VariantKind::Light,
+            ColorBlock::Syntax,
+            "keyword",
+            Some("#abcdef".to_string()),
+        );
+        assert!(is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "syntax:keyword"
+        ));
+        apply_color_override(
+            &mut draft,
+            VariantKind::Light,
+            ColorBlock::Chrome,
+            "accent",
+            None,
+        );
+        assert!(!is_field_overridden(
+            &draft,
+            VariantKind::Light,
+            "chrome:accent"
+        ));
+        assert_eq!(
+            field_value_for(&draft, VariantKind::Light, "chrome:accent"),
+            "#2563eb",
+            "clearing the override restores the built-in light accent"
         );
     }
 }
