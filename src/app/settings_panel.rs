@@ -92,6 +92,20 @@ impl SlateApp {
             ));
         }
 
+        // ----- Customize… (issue #148, REQ-004: the settings-panel
+        // entry point — the committed user theme opens in the live
+        // customizer; the built-in goes through Duplicate & Edit) -----
+        let customize_entity = entity.clone();
+        theme_rows.push(settings_row(
+            "settings-theme-customize".to_string(),
+            "Customize…",
+            false,
+            &c,
+            Box::new(move |window, cx| {
+                customize_entity.update(cx, |this, cx| this.customize_active_theme(window, cx))
+            }),
+        ));
+
         // ----- Light/Dark (the issue #82 switch contract) -----------
         let mut variant_rows = Vec::new();
         for kind in [VariantKind::Light, VariantKind::Dark] {

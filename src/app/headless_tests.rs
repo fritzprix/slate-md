@@ -51,8 +51,9 @@ use crate::{
 
 use super::preview_view::RENDER_WAKE_POLL;
 use super::{
-    ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind, SEARCH_SCAN_DEBOUNCE, SlateApp,
-    TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS, ThemeColors, ToastAction, ToastMark,
+    ColorBlock, ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind,
+    SEARCH_SCAN_DEBOUNCE, SlateApp, TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS,
+    ThemeColors, ToastAction, ToastMark, clear_recorded_opens, recorded_opens, sha256_hex,
 };
 
 /// Unique suffix for per-test temp dirs.
@@ -6787,4 +6788,487 @@ fn zoom_viewer_reopens_in_the_new_theme(cx: &mut TestAppContext) {
     );
 
     cleanup_temp_md(&file);
+}
+// ---------------------------------------------------------------------------
+// Issue #148: the live Theme Customizer panel (REQ-003/REQ-004/REQ-010).
+// The handlers are the test seam (the theme_menu.rs contract): every
+// flow below calls the real handler the UI button would.
+// ---------------------------------------------------------------------------
+
+/// The customizer's `(theme_id, dirty)` when open.
+fn customizer_state(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<(String, bool)> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .map(|state| (state.theme_id.clone(), state.dirty))
+    })
+}
+
+/// The customizer's inline message line.
+fn customizer_message(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.message.clone())
+    })
+}
+
+/// Runs the real `Edit` entry point on a user theme.
+fn edit_theme_customizer(app: &Entity<SlateApp>, id: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        let id = id.to_string();
+        app.update(app_cx, |shell, shell_cx| {
+            shell.edit_theme(id, window, shell_cx)
+        })
+    });
+}
+
+/// Runs the real Settings-panel `Customize…` entry point.
+fn customize_active_theme(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.customize_active_theme(window, shell_cx)
+        })
+    });
+}
+
+/// Runs the real Cancel path.
+fn cancel_customizer(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.cancel_customizer(shell_cx)));
+}
+
+/// Runs the real Save path.
+fn save_customizer(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Result<(), String> {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.save_customizer(shell_cx)))
+}
+
+/// Runs one color edit through the real apply path.
+fn set_draft_color(
+    app: &Entity<SlateApp>,
+    block: ColorBlock,
+    key: &str,
+    raw: &str,
+    cx: &mut VisualTestContext,
+) -> Result<(), String> {
+    cx.update(|_, app_cx| {
+        let key = key.to_string();
+        let raw = raw.to_string();
+        app.update(app_cx, move |shell, shell_cx| {
+            shell.set_draft_color(block, &key, &raw, shell_cx)
+        })
+    })
+}
+
+/// Runs one `[typography]` edit through the real apply path.
+fn set_draft_typography(
+    app: &Entity<SlateApp>,
+    field: &str,
+    raw: &str,
+    cx: &mut VisualTestContext,
+) -> Result<(), String> {
+    cx.update(|_, app_cx| {
+        let field = field.to_string();
+        let raw = raw.to_string();
+        app.update(app_cx, move |shell, shell_cx| {
+            shell.set_draft_typography(&field, &raw, shell_cx)
+        })
+    })
+}
+
+/// Runs one `[meta]` edit through the real apply path.
+fn set_draft_meta(
+    app: &Entity<SlateApp>,
+    field: &str,
+    raw: &str,
+    cx: &mut VisualTestContext,
+) -> Result<(), String> {
+    cx.update(|_, app_cx| {
+        let field = field.to_string();
+        let raw = raw.to_string();
+        app.update(app_cx, move |shell, shell_cx| {
+            shell.set_draft_meta(&field, &raw, shell_cx)
+        })
+    })
+}
+
+/// Runs one theme-name edit through the real apply path.
+fn set_draft_name(
+    app: &Entity<SlateApp>,
+    raw: &str,
+    cx: &mut VisualTestContext,
+) -> Result<(), String> {
+    cx.update(|_, app_cx| {
+        let raw = raw.to_string();
+        app.update(app_cx, move |shell, shell_cx| {
+            shell.set_draft_name(&raw, shell_cx)
+        })
+    })
+}
+
+/// Runs the real in-panel variant switcher.
+fn set_edit_variant(app: &Entity<SlateApp>, kind: VariantKind, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.set_edit_variant(kind, window, shell_cx)
+        })
+    });
+}
+
+/// Issue #148 entry point 1: `Edit` on a user theme opens the panel and
+/// closes the mutually exclusive menus (Themes, File, PDF, context).
+#[gpui::test]
+fn customizer_edit_entry_opens_panel_and_closes_menus(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+
+    open_theme_menu(&app, cx);
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_file_menu(shell_cx);
+            shell.pdf_menu_open = true;
+        })
+    });
+
+    edit_theme_customizer(&app, "nord", cx);
+
+    let (theme_id, dirty) = customizer_state(&app, cx).expect("the panel opened");
+    assert_eq!(theme_id, "nord");
+    assert!(!dirty);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(shell.theme_menu.is_none(), "the picker closed");
+        assert!(!shell.file_menu_open, "the File dropdown closed");
+        assert!(!shell.pdf_menu_open, "the PDF popover closed");
+    });
+    // The live preview holds the edited theme from the first frame.
+    let slot = cx.update(|_, _| theme::active_user_theme());
+    assert_eq!(slot.map(|theme| theme.id).as_deref(), Some("nord"));
+}
+
+/// Issue #148 entry point 2: the Settings panel's `Customize…` opens
+/// the committed user theme directly; the built-in goes through
+/// `Duplicate & Edit` into a unique user copy.
+#[gpui::test]
+fn customizer_settings_entry_points(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+
+    // Built-in committed → a fresh `builtin-light` copy opens.
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.toggle_settings(shell_cx)));
+    customize_active_theme(&app, cx);
+    let (theme_id, _) = customizer_state(&app, cx).expect("the panel opened");
+    assert_eq!(theme_id, "builtin-light");
+    assert!(
+        themes_dir()
+            .join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX))
+            .is_file(),
+        "the duplicate's file exists"
+    );
+
+    // Cancel, then commit a user theme → `Customize…` opens it directly.
+    cancel_customizer(&app, cx);
+    assert!(customizer_state(&app, cx).is_none());
+    write_user_theme("nord", "Nord", "#2e3440");
+    select_theme(&app, Some("nord"), cx);
+    customize_active_theme(&app, cx);
+    let (theme_id, _) = customizer_state(&app, cx).expect("the panel opened");
+    assert_eq!(theme_id, "nord");
+}
+
+/// Issue #148 live preview: every edit swaps the theme slot and
+/// repaints the chrome without touching the theme file or
+/// `theme-state.toml`.
+#[gpui::test]
+fn customizer_live_preview_writes_nothing(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    let file = themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+    let before = fs::read(&file).unwrap();
+
+    edit_theme_customizer(&app, "nord", cx);
+    let result = set_draft_color(&app, ColorBlock::Chrome, "accent", "#ff0000", cx);
+    assert!(result.is_ok(), "{:?}", result);
+
+    let (theme_id, dirty) = customizer_state(&app, cx).unwrap();
+    assert_eq!(theme_id, "nord");
+    assert!(dirty, "the edit marked the draft dirty");
+    // The chrome follows the draft immediately.
+    cx.update(|_, app_cx| {
+        let colors = ThemeColors::active(app_cx);
+        assert_eq!(colors.accent, 0xff0000);
+    });
+    // Zero disk writes: the file and the state file are untouched.
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let dir = recent::config_dir().expect("config dir under test override");
+    assert!(!dir.join(THEME_STATE_FILE).exists());
+}
+
+/// Issue #148 Save: validates, upgrades `schema = 1` → `2` when v2
+/// fields are present, writes atomically, records the hash, and
+/// persists the active theme through `theme-state.toml`.
+#[gpui::test]
+fn customizer_save_upgrades_schema_and_persists(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    let file = themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_typography(&app, "body_size_px", "18", cx).unwrap();
+    set_draft_meta(&app, "author", "Slate User", cx).unwrap();
+    set_draft_name(&app, "Nord Edited", cx).unwrap();
+    let result = save_customizer(&app, cx);
+    assert!(result.is_ok(), "{:?}", result);
+
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("schema = 2"), "the v2 upgrade landed: {text}");
+    assert!(text.contains("body_size_px = 18.0"), "{text}");
+    assert!(text.contains("name = \"Nord Edited\""), "{text}");
+    assert!(text.contains("author = \"Slate User\""), "{text}");
+    // The hash records the written bytes; the draft is clean.
+    let hash = sha256_hex(&fs::read(&file).unwrap());
+    cx.update(|_, app_cx| {
+        let state = app.read(app_cx).theme_customizer.as_ref().expect("open");
+        assert_eq!(state.last_saved_hash, Some(hash));
+        assert!(!state.dirty);
+        assert_eq!(state.original, state.draft);
+    });
+    // The #91 commit contract: `theme-state.toml` records the theme.
+    let dir = recent::config_dir().expect("config dir under test override");
+    let state = ThemeState::load(&dir).expect("theme-state.toml saved");
+    assert_eq!(state.theme_id, "nord");
+    assert_eq!(state.variant, VariantKind::Light);
+}
+
+/// Issue #148 Cancel: the slot and the mode return to their open-time
+/// state with zero file and `theme-state.toml` writes.
+#[gpui::test]
+fn customizer_cancel_restores_without_writes(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    let file = themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+    let before = fs::read(&file).unwrap();
+
+    // The built-in is committed: the slot starts `None`.
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#ff0000", cx).unwrap();
+    set_edit_variant(&app, VariantKind::Dark, cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#00ff00", cx).unwrap();
+
+    cancel_customizer(&app, cx);
+
+    assert!(customizer_state(&app, cx).is_none(), "the panel closed");
+    let slot = cx.update(|_, _| theme::active_user_theme());
+    assert!(slot.is_none(), "the slot returned to the built-in");
+    cx.update(|_, app_cx| {
+        assert!(
+            !Theme::global(app_cx).mode.is_dark(),
+            "the mode returned to Light"
+        );
+        let colors = ThemeColors::active(app_cx);
+        assert_ne!(colors.accent, 0x00ff00, "the dark draft is gone");
+    });
+    assert_eq!(fs::read(&file).unwrap(), before);
+    let dir = recent::config_dir().expect("config dir under test override");
+    assert!(!dir.join(THEME_STATE_FILE).exists());
+}
+
+/// Issue #148 variant switcher: editing the second mood adds its
+/// override cleanly — Save keeps both variants' blocks intact.
+#[gpui::test]
+fn customizer_variant_switch_keeps_both_variants(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    let file = themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+
+    edit_theme_customizer(&app, "nord", cx);
+    set_edit_variant(&app, VariantKind::Dark, cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#00ff00", cx).unwrap();
+    save_customizer(&app, cx).unwrap();
+
+    let reloaded = theme::Theme::from_toml(&fs::read_to_string(&file).unwrap()).expect("valid");
+    let dark = reloaded.dark.expect("the dark override landed");
+    let dark_chrome = dark.chrome.expect("dark chrome block");
+    assert_eq!(dark_chrome.accent.as_deref(), Some("#00ff00"));
+    let light = reloaded.light.expect("the light variant survived");
+    let light_chrome = light.chrome.expect("light chrome block");
+    assert_eq!(light_chrome.accent.as_deref(), Some("#2e3440"));
+}
+
+/// Issue #148 diagnostics (REQ-010): the WCAG AA contrast warnings and
+/// the validation errors render live, and contrast never blocks Save.
+#[gpui::test]
+fn customizer_contrast_warnings_are_non_blocking(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_color(&app, ColorBlock::Preview, "bg", "#ffffff", cx).unwrap();
+    set_draft_color(&app, ColorBlock::Preview, "ink", "#eeeeee", cx).unwrap();
+
+    let (contrast, errors) = cx.update(|_, app_cx| {
+        let state = app.read(app_cx).theme_customizer.as_ref().expect("open");
+        (state.contrast_warnings(), state.validation_errors())
+    });
+    assert!(
+        !contrast.is_empty(),
+        "the near-identical ink/bg pair warns: {contrast:?}"
+    );
+    assert!(
+        errors.is_empty(),
+        "contrast is a warning, not an error: {errors:?}"
+    );
+    assert!(
+        save_customizer(&app, cx).is_ok(),
+        "the warnings never block Save"
+    );
+}
+
+/// Issue #148 diagnostics: an out-of-range numeric value blocks Save
+/// with an inline message; fixing it lets the next Save through.
+#[gpui::test]
+fn customizer_validation_error_blocks_save(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+    let file = themes_dir().join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+    let before = fs::read(&file).unwrap();
+
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_typography(&app, "body_size_px", "99", cx).unwrap();
+    let result = save_customizer(&app, cx);
+    assert!(result.is_err(), "99px is outside 11..=28");
+    let message = customizer_message(&app, cx).unwrap_or_default();
+    assert!(
+        message.contains("body_size_px"),
+        "the error names the field: {message}"
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        before,
+        "the blocked Save wrote nothing"
+    );
+
+    set_draft_typography(&app, "body_size_px", "16", cx).unwrap();
+    assert!(save_customizer(&app, cx).is_ok());
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("body_size_px = 16.0")
+    );
+}
+
+/// Issue #148 REQ-004: `Open Themes Folder` creates the directory when
+/// absent; `Open in External Editor` opens the committed theme's file —
+/// the built-in goes through the duplicate first. PR #159 finding G1:
+/// under `#[cfg(test)]` the OS launcher records instead of spawning, so
+/// the test asserts the recorded paths and no desktop process starts.
+#[gpui::test]
+fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = themes_dir();
+    assert!(
+        !dir.exists(),
+        "the isolation seed does not create the themes dir"
+    );
+    clear_recorded_opens();
+
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.open_themes_folder(shell_cx)));
+    assert!(dir.is_dir(), "the folder action created the themes dir");
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone()],
+        "Open Themes Folder recorded the themes dir instead of spawning"
+    );
+
+    // The built-in is committed → the duplicate's copy opens.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_theme_file_externally(shell_cx)
+        })
+    });
+    let builtin_copy = dir.join(format!("builtin-light{}", theme_manage::THEME_FILE_SUFFIX));
+    assert!(
+        builtin_copy.is_file(),
+        "the built-in duplicate landed for the external editor"
+    );
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone(), builtin_copy.clone()],
+        "the external-editor open recorded the duplicate's file"
+    );
+
+    // A committed user theme opens its own file (no new file created).
+    select_theme(&app, Some("builtin-light"), cx);
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_theme_file_externally(shell_cx)
+        })
+    });
+    let count = fs::read_dir(&dir).unwrap().count();
+    assert_eq!(count, 1, "the user-theme path creates nothing new");
+    assert_eq!(
+        recorded_opens(),
+        vec![dir.clone(), builtin_copy.clone(), builtin_copy],
+        "the committed theme's own file was recorded, untouched"
+    );
+}
+
+/// Issue #148: the syntax section's add row writes an override into
+/// the draft and clears both inputs.
+#[gpui::test]
+fn customizer_adds_syntax_key(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    write_user_theme("nord", "Nord", "#2e3440");
+
+    edit_theme_customizer(&app, "nord", cx);
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            let (key_input, value_input) = {
+                let state = shell.theme_customizer.as_ref().expect("open");
+                (
+                    state.syntax_key_input.clone(),
+                    state.syntax_value_input.clone(),
+                )
+            };
+            key_input.update(shell_cx, |input, input_cx| {
+                input.set_value("keyword".to_string(), window, input_cx)
+            });
+            value_input.update(shell_cx, |input, input_cx| {
+                input.set_value("#abcdef".to_string(), window, input_cx)
+            });
+            shell.commit_syntax_add(window, shell_cx);
+        })
+    });
+
+    let keyword = cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.draft.light.as_ref())
+            .and_then(|variant| variant.syntax.as_ref())
+            .and_then(|syntax| syntax.0.get("keyword").cloned())
+    });
+    assert_eq!(keyword.as_deref(), Some("#abcdef"));
+    let cleared = cx.update(|_, app_cx| {
+        let state = app.read(app_cx).theme_customizer.as_ref().expect("open");
+        (
+            state.syntax_key_input.read(app_cx).value().to_string(),
+            state.syntax_value_input.read(app_cx).value().to_string(),
+        )
+    });
+    assert_eq!(
+        cleared,
+        (String::new(), String::new()),
+        "the inputs cleared"
+    );
 }

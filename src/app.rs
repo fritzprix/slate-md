@@ -43,7 +43,7 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_base::input::Position;
 use gpui_component::input::{Editor, EditorState, GutterStyle, InputEvent, InputState};
-use gpui_component::{h_resizable, resizable_panel, ResizableState, Theme, ThemeMode};
+use gpui_component::{ResizableState, Theme, ThemeMode, h_resizable, resizable_panel};
 
 use crate::cli::CliTarget;
 use crate::doc::Document;
@@ -65,13 +65,16 @@ use crate::theme_state::ThemeState;
 use crate::ui_state;
 use crate::view_mode::ViewMode;
 use crate::workspace::{self, DirNode};
-use crate::{CancelMenu, CloseFile, ExportPdf, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder, QuitApp, SaveFile, ToggleExplorer};
+use crate::{
+    CancelMenu, CloseFile, ExportPdf, ModeRaw, ModeRendered, ModeSplit, NewFile, OpenFolder,
+    QuitApp, SaveFile, ToggleExplorer,
+};
 
 use crate::close_flow::{
-    decide_close, dialog_title, CloseDecision, CloseIntent, DialogChoice, PendingClose,
-    DOCBAR_NO_DOCUMENT, DOC_EMPTY_KEYCAP, DOC_EMPTY_PREFIX, DOC_EMPTY_SECOND_LINE,
-    DOC_EMPTY_SUFFIX, DIALOG_CANCEL, DIALOG_DISCARD, DIALOG_SAVE, EXPLORER_EMPTY_ACTION,
-    EXPLORER_EMPTY_HINT, EXPLORER_RECENT_HEADING,
+    CloseDecision, CloseIntent, DIALOG_CANCEL, DIALOG_DISCARD, DIALOG_SAVE, DOC_EMPTY_KEYCAP,
+    DOC_EMPTY_PREFIX, DOC_EMPTY_SECOND_LINE, DOC_EMPTY_SUFFIX, DOCBAR_NO_DOCUMENT, DialogChoice,
+    EXPLORER_EMPTY_ACTION, EXPLORER_EMPTY_HINT, EXPLORER_RECENT_HEADING, PendingClose,
+    decide_close, dialog_title,
 };
 
 mod block_edit;
@@ -89,6 +92,7 @@ mod search;
 mod settings_panel;
 #[cfg(test)]
 mod tests;
+mod theme_customizer;
 mod theme_menu;
 mod zoom_viewer;
 
@@ -98,6 +102,7 @@ pub(crate) use folder_menu::*;
 pub(crate) use panes::*;
 pub(crate) use preview_view::*;
 pub(crate) use search::*;
+pub(crate) use theme_customizer::*;
 pub(crate) use theme_menu::*;
 pub(crate) use zoom_viewer::*;
 
@@ -217,6 +222,10 @@ pub struct SlateApp {
     /// theme list, the per-file rescan errors, and the last operation
     /// message. `None` = menu closed.
     theme_menu: Option<ThemeMenu>,
+    /// Issue #148: the open live Theme Customizer (design §2) — the
+    /// right-side non-modal panel editing one user theme. `None` =
+    /// closed.
+    theme_customizer: Option<CustomizerState>,
     /// Issue #113: the File dropdown (menu bar) is open.
     file_menu_open: bool,
     /// Issue #113: the "Open Recent ▸" submenu inside the File
@@ -331,8 +340,7 @@ impl SlateApp {
         // theme's monospace face, design doc §5.4/§6) with the Markdown
         // language set, so both source surfaces are syntax-highlighted
         // (issue #9).
-        let editor_state =
-            cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
+        let editor_state = cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
         // Issue #72: the app-owned highlighter parses with the same scopes,
         // names, and fold candidates as the built-in syntect backend, but
         // runs the full parse as a debounced background task for every
@@ -368,25 +376,27 @@ impl SlateApp {
         // The `_in` subscription carries the `Window`, so blur and
         // Ctrl/Cmd+Enter (`PressEnter { secondary: true }`) can splice
         // the edited block straight back into the source buffer.
-        let block_editor =
-            cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
+        let block_editor = cx.new(|cx| EditorState::new(window, cx).language(EDITOR_LANGUAGE));
         // Issue #72: same background-parse highlighter as `editor_state`.
         block_editor.update(cx, |state, cx| {
             state.set_highlighter_factory(editor_highlight::factory(), cx);
         });
-        cx.subscribe_in(&block_editor, window, |this, _, ev: &InputEvent, window, cx| {
-            let commits = match ev {
-                InputEvent::Blur => true,
-                InputEvent::PressEnter {
-                    secondary: true,
-                    ..
-                } => true,
-                _ => false,
-            };
-            if commits && this.editing_block.is_some() {
-                this.commit_block_edit(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &block_editor,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                let commits = match ev {
+                    InputEvent::Blur => true,
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => true,
+                    _ => false,
+                };
+                if commits && this.editing_block.is_some() {
+                    this.commit_block_edit(window, cx);
+                }
+            },
+        )
         .detach();
         let resize_state = cx.new(|_| ResizableState::default());
         // Issue #71: the Split Edit preview is a cached child view of
@@ -395,8 +405,7 @@ impl SlateApp {
         // engines, and heading anchors. The weak shell handle keeps
         // the ownership graph acyclic.
         let app_handle = cx.entity().downgrade();
-        let preview_view =
-            cx.new(|cx| PreviewView::new(app_handle, editor_state.clone(), cx));
+        let preview_view = cx.new(|cx| PreviewView::new(app_handle, editor_state.clone(), cx));
 
         Self {
             entity: cx.entity(),
@@ -458,6 +467,8 @@ impl SlateApp {
             pending_close: None,
             context_menu: None,
             theme_menu: None,
+            // Issue #148: the live customizer starts closed.
+            theme_customizer: None,
             // Issue #113: the File menu and its recent submenu start
             // closed.
             file_menu_open: false,
@@ -556,12 +567,7 @@ impl SlateApp {
         self.set_mode(ViewMode::RawMarkdown, window, cx);
     }
 
-    fn on_mode_rendered(
-        &mut self,
-        _: &ModeRendered,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_mode_rendered(&mut self, _: &ModeRendered, window: &mut Window, cx: &mut Context<Self>) {
         self.set_mode(ViewMode::FullRendered, window, cx);
     }
 
@@ -605,6 +611,14 @@ impl SlateApp {
         // the earlier items (new-file input, zoom viewer) have had
         // their turn; the remaining cleanups below keep their order —
         // each is a no-op when its element is not open.
+        // Issue #148: the live customizer takes Escape before the
+        // Settings panel — dismissing it without saving is the cancel
+        // path (design §2: zero disk writes, the slot and mode return
+        // to their open-time state).
+        if self.theme_customizer.is_some() {
+            self.cancel_customizer(cx);
+            return;
+        }
         if self.settings_open {
             self.settings_open = false;
             cx.notify();
@@ -823,10 +837,9 @@ impl SlateApp {
                 // cached preview view now; Full Rendered keeps its own
                 // standalone store.
                 ViewMode::FullRendered => self.rendered_store.scroll_to(&id, window, cx),
-                _ => {
-                    self.preview_view
-                        .update(cx, |pv, cx| pv.split_store.scroll_to(&id, window, cx))
-                }
+                _ => self
+                    .preview_view
+                    .update(cx, |pv, cx| pv.split_store.scroll_to(&id, window, cx)),
             },
             LinkTarget::LocalFile { path, fragment } => {
                 // Queue the fragment with its target path: the
@@ -1116,7 +1129,6 @@ impl SlateApp {
             .child(resizable_panel().child(self.document_column(dirty, preview)))
             .into_any_element()
     }
-
 }
 
 impl Focusable for SlateApp {
@@ -1330,6 +1342,13 @@ impl Render for SlateApp {
             .child(div().id("document-area").flex_1().min_w_0().child(split));
         if self.settings_open {
             body = body.child(self.settings_panel(cx));
+        }
+        // Issue #148: the live Theme Customizer is a second in-flow
+        // right column (the settings panel's pattern — no backdrop, no
+        // click catcher), so the document stays visible and usable
+        // beside it while every edit previews live.
+        if self.theme_customizer.is_some() {
+            body = body.child(self.customizer_panel(cx));
         }
         root = root.child(body.into_any_element());
         if let Some(menu) = menu_overlay {
