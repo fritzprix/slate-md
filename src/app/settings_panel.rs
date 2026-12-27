@@ -15,6 +15,7 @@
 
 use super::*;
 use crate::theme_manage;
+use crate::theme_presets;
 
 impl SlateApp {
     /// Issue #100 item 1: the `⚙` button handler — toggles the panel.
@@ -75,6 +76,28 @@ impl SlateApp {
                 builtin_entity.update(cx, |this, cx| this.select_theme(None, cx))
             }),
         ));
+        // Issue #158 (REQ-008): the four built-in presets — one-click
+        // selection through the same `select_theme` contract (its
+        // preset branch resolves the id from the compiled-in registry);
+        // the active preset carries the accent `✓` like every other
+        // row. Duplicating/exporting a preset stays in the Themes
+        // picker (the preset rows' `Duplicate`/`Export…` actions).
+        for preset in theme_presets::builtin_presets() {
+            let id = preset.id.clone();
+            let active = selected_theme.as_deref() == Some(preset.id.as_str());
+            let label = preset.name.clone();
+            let row_entity = entity.clone();
+            let click_id = id.clone();
+            theme_rows.push(settings_row(
+                format!("settings-theme-{id}"),
+                &label,
+                active,
+                &c,
+                Box::new(move |_, cx| {
+                    row_entity.update(cx, |this, cx| this.select_theme(Some(click_id.clone()), cx))
+                }),
+            ));
+        }
         for theme in &self.settings_themes {
             let id = theme.id.clone();
             let active = selected_theme.as_deref() == Some(theme.id.as_str());
