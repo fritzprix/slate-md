@@ -388,4 +388,13 @@ impl PlantumlEngine {
     pub fn take_done(&mut self) -> bool {
         std::mem::take(&mut self.done)
     }
+
+    /// Whether any submission is still in flight — submitted by
+    /// `ensure_requests` but not finished by the worker thread (or not
+    /// drained by `poll`) yet. Issue #151: the preview's render-wake
+    /// task uses this to decide whether to keep polling; when it goes
+    /// false the wake disarms itself.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
 }

@@ -49,6 +49,7 @@ use crate::{
     QuitApp, SaveFile, ToggleExplorer,
 };
 
+use super::preview_view::RENDER_WAKE_POLL;
 use super::{
     ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind, SEARCH_SCAN_DEBOUNCE, SlateApp,
     TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS, ThemeColors, ToastAction, ToastMark,
@@ -1765,6 +1766,179 @@ fn reading_width_setter_persists_to_temp_config_dir(cx: &mut TestAppContext) {
 /// newline, so [`open_zoom_viewer`] must keep the fence content
 /// byte-identical to this constant.
 const ZOOM_SRC: &str = "@startuml\nA->B\n@enduml";
+
+/// Issue #151: a plantuml completion that lands after the submitting
+/// frame must reach the cached Split Edit preview through the render
+/// wake alone. The loop below never calls the engine's `poll()`
+/// itself — the manual pump [`settle_plantuml_png`] uses is exactly
+/// what masked the bug: one real `draw_frame` submits the job and
+/// arms the wake, then only the executor clock advances until the
+/// wake's own poll settles the render and repaints.
+#[gpui::test]
+fn plantuml_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("wake151.md", &format!("```plantuml\n{ZOOM_SRC}\n```\n"));
+    open_file(&app, cx, &file);
+
+    // One real frame: `PreviewView::render` (the default Split Edit
+    // mode) feeds the engine and arms the render wake.
+    draw_frame(&app, cx);
+    let pending_after_submit = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell
+                .preview_view
+                .update(shell_cx, |pv, _| pv.plantuml.has_pending())
+        })
+    });
+    assert!(
+        pending_after_submit,
+        "the plantuml job must be in flight after the submitting frame"
+    );
+
+    // No further frames and no manual `poll()`: only the wake task —
+    // fired by advancing the executor clock — can drain the engine.
+    let mut settled = false;
+    for _ in 0..SETTLE_LIMIT_ATTEMPTS {
+        cx.background_executor
+            .advance_clock(RENDER_WAKE_POLL + Duration::from_millis(10));
+        cx.run_until_parked();
+        let image = cx.update(|_, app_cx| {
+            app.update(app_cx, |shell, shell_cx| {
+                shell.preview_view.update(shell_cx, |pv, pv_cx| {
+                    let theme = pv.diagram_theme(pv_cx);
+                    matches!(
+                        pv.plantuml.snapshot(&theme).view(ZOOM_SRC),
+                        DiagramView::Image(_)
+                    )
+                })
+            })
+        });
+        if image {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settled,
+        "the plantuml render never reached the preview through the wake"
+    );
+
+    // One final wake tick: whichever ordering produced the settle —
+    // the wake's own poll drained the engine, or a repaint's inline
+    // pump got there first — the wake now observes the drained
+    // engines, disarms (a stale `Some` would block re-arming for the
+    // next submission), and exits. A subsequent real frame then
+    // repaints the settled image without panic.
+    cx.background_executor
+        .advance_clock(RENDER_WAKE_POLL + Duration::from_millis(10));
+    cx.run_until_parked();
+    let state = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.preview_view.update(shell_cx, |pv, _| {
+                (
+                    pv.render_wake.is_none(),
+                    pv.plantuml.has_pending(),
+                    pv.surfaces.has_pending(),
+                )
+            })
+        })
+    });
+    assert!(
+        state.0,
+        "the render wake must disarm itself once nothing is pending"
+    );
+    assert!(
+        !state.1 && !state.2,
+        "both engines must be drained after settling"
+    );
+    draw_frame(&app, cx);
+    cx.run_until_parked();
+
+    cleanup_temp_md(&file);
+}
+
+/// Issue #151 (surfaces side): the same wake-driven settle for the
+/// offline math engine — no manual `poll()` anywhere, so the render
+/// wake alone must deliver the completion to the cached preview.
+#[gpui::test]
+fn math_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let source = "x^2";
+    let file = write_temp_md("wake151-math.md", &format!("$${source}$$\n"));
+    open_file(&app, cx, &file);
+
+    draw_frame(&app, cx);
+    let pending_after_submit = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell
+                .preview_view
+                .update(shell_cx, |pv, _| pv.surfaces.has_pending())
+        })
+    });
+    assert!(
+        pending_after_submit,
+        "the math job must be in flight after the submitting frame"
+    );
+
+    let mut settled = false;
+    for _ in 0..SETTLE_LIMIT_ATTEMPTS {
+        cx.background_executor
+            .advance_clock(RENDER_WAKE_POLL + Duration::from_millis(10));
+        cx.run_until_parked();
+        let image = cx.update(|_, app_cx| {
+            app.update(app_cx, |shell, shell_cx| {
+                shell.preview_view.update(shell_cx, |pv, pv_cx| {
+                    let theme = pv.diagram_theme(pv_cx);
+                    matches!(
+                        pv.surfaces
+                            .snapshot(&theme)
+                            .view(SurfaceKind::MathDisplay, source),
+                        RenderView::Image(_)
+                    )
+                })
+            })
+        });
+        if image {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settled,
+        "the math render never reached the preview through the wake"
+    );
+
+    // One final wake tick (same ordering argument as the plantuml
+    // test), then the wake must be disarmed and both engines drained.
+    cx.background_executor
+        .advance_clock(RENDER_WAKE_POLL + Duration::from_millis(10));
+    cx.run_until_parked();
+    let state = cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.preview_view.update(shell_cx, |pv, _| {
+                (
+                    pv.render_wake.is_none(),
+                    pv.plantuml.has_pending(),
+                    pv.surfaces.has_pending(),
+                )
+            })
+        })
+    });
+    assert!(
+        state.0,
+        "the render wake must disarm itself once nothing is pending"
+    );
+    assert!(
+        !state.1 && !state.2,
+        "both engines must be drained after settling"
+    );
+
+    cleanup_temp_md(&file);
+}
 
 /// Drives the app's PlantUML engine until `source` resolves to PNG
 /// bytes — the same `ensure_requests` → `poll` → `snapshot` pump

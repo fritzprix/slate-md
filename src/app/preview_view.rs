@@ -17,6 +17,10 @@
 //!   [`Task`] cancels the previous one;
 //! - the local PlantUML daemon feed and the offline math/Mermaid
 //!   surfaces (issues #4/#5), pumped once per preview render;
+//! - the render wake (issue #151): one background task polls the two
+//!   engines while any submission is in flight, so a completion that
+//!   lands between frames still repaints this cached view and the
+//!   shell instead of leaving a stale "Rendering…" placeholder;
 //! - the heading anchor store for the split pane (issue #64),
 //!   including the consumption of a queued `#fragment` — which can
 //!   only happen here, because the anchors are registered while this
@@ -33,6 +37,13 @@ use gpui::{
 };
 
 use super::*;
+
+/// Issue #151: the render-wake poll interval — how often the wake task
+/// checks the engines for completions while a submission is in flight.
+/// Short enough that a landed render repaints within ~50 ms, long
+/// enough to stay cheap while idle; the wake disarms itself as soon as
+/// both engines report no pending work.
+pub(crate) const RENDER_WAKE_POLL: Duration = Duration::from_millis(50);
 
 /// The Split Edit preview view (issue #71). See the module header for
 /// the ownership layout; every field is owned here so the shell's
@@ -81,6 +92,12 @@ pub(crate) struct PreviewView {
     /// task drops the previous one, and dropping a `Task` cancels it,
     /// so a typing burst never accumulates timers.
     debounce_task: Option<Task<()>>,
+    /// Issue #151: the single pending render wake — a background task
+    /// that polls the diagram/math engines while submissions are in
+    /// flight and notifies this view plus the shell when completions
+    /// land; `None` = no wake armed. [`Self::ensure_render_wake`]
+    /// arms it whenever `has_pending` goes true.
+    pub(crate) render_wake: Option<Task<()>>,
 }
 
 impl PreviewView {
@@ -105,6 +122,7 @@ impl PreviewView {
             last_edit_at: None,
             parse_now: false,
             debounce_task: None,
+            render_wake: None,
         }
     }
 
@@ -127,6 +145,77 @@ impl PreviewView {
                 let _ = weak.update(cx, |_, cx| cx.notify());
             });
         }));
+    }
+
+    /// Issue #151: arm the render wake when a diagram/math submission
+    /// is in flight and no wake is pending. Completions land on worker
+    /// threads, and [`Entity::cached`] suppresses the shell's
+    /// incidental redraws of this subtree — without the wake, a render
+    /// that finishes after the frame that submitted it would leave the
+    /// "Rendering…" placeholder on screen until an unrelated edit
+    /// repaints. One task is ever armed; it disarms itself (clears
+    /// [`Self::render_wake`]) once both engines report no pending
+    /// work, so a typing burst never accumulates wakes.
+    pub(crate) fn ensure_render_wake(&mut self, cx: &mut Context<Self>) {
+        if self.render_wake.is_some()
+            || !(self.plantuml.has_pending() || self.surfaces.has_pending())
+        {
+            return;
+        }
+        self.render_wake = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(RENDER_WAKE_POLL).await;
+                // Drain the engines on the main thread; a completion
+                // notifies this view and the shell so the new image
+                // paints without waiting for an unrelated edit.
+                let pending = cx.update(|app| {
+                    let Ok(pending) = weak.update(app, |this, cx| {
+                        this.pump_engines(cx);
+                        let pending = this.plantuml.has_pending() || this.surfaces.has_pending();
+                        if !pending {
+                            // The engines went idle: clear the field
+                            // so the next frame can re-arm (a stale
+                            // `Some` would block this wake's arming).
+                            this.render_wake = None;
+                        }
+                        pending
+                    }) else {
+                        // The view is gone — nothing left to wake.
+                        return false;
+                    };
+                    pending
+                });
+                if !pending {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Issue #151: the wake's poll step — drains both engines'
+    /// completion channels and notifies on new results: this view
+    /// (via `cx.notify`) and the shell through the weak `app` handle
+    /// (the Full Rendered pane renders outside this subtree, so its
+    /// pump only sees new images on the next shell repaint). Returns
+    /// whether at least one result landed.
+    fn pump_engines(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut done = false;
+        self.plantuml.poll();
+        if self.plantuml.take_done() {
+            done = true;
+            cx.notify();
+        }
+        self.surfaces.poll();
+        if self.surfaces.take_done() {
+            done = true;
+            cx.notify();
+        }
+        if done {
+            if let Some(app) = self.app.upgrade() {
+                let _ = app.update(cx, |_, app_cx| app_cx.notify());
+            }
+        }
+        done
     }
 
     /// Issue #64/#71: the per-frame link dispatcher handed to the
@@ -242,6 +331,12 @@ impl Render for PreviewView {
             cx.notify();
         }
         let surf = self.surfaces.snapshot(&theme);
+        // Issue #151: arm the render wake — both engines were just fed
+        // above, and their completions land on worker threads with no
+        // other notify path. Without the wake, this cached view would
+        // keep showing its "Rendering…" placeholders until an
+        // unrelated edit repaints it.
+        self.ensure_render_wake(cx);
         // Issue #64: per-frame link dispatch and heading anchors for
         // the split preview; the store wraps `preview_scroll`, the
         // handle this view's root tracks below.
