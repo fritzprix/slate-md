@@ -30,8 +30,9 @@
 //!   acceptance: a highlighter crate in `Cargo.toml`): the info
 //!   string's first token selects a bundled syntax, colored runs render
 //!   as monospace chips, and unknown languages fall back to plain text.
-//! - Raw HTML renders as dimmed monospace source text; images render as
-//!   a `[image: alt]` chip (no image pipeline is in #2's scope).
+//! - Raw HTML renders as dimmed monospace source text; images render
+//!   from the issue #169 surface pipeline (decoded PNG/JPEG) or degrade
+//!   to the `[image: alt]` chip plus a one-line reason.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

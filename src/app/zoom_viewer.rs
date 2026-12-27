@@ -188,10 +188,11 @@ impl SlateApp {
             // theme — the click path must resolve the same cache keys
             // the render path wrote.
             let theme = pv.diagram_theme(cx);
+            let base_dir = pv.document_base_dir(cx);
             (
                 blocks,
                 pv.plantuml.snapshot(&theme),
-                pv.surfaces.snapshot(&theme),
+                pv.surfaces.snapshot(&theme, base_dir.as_deref()),
             )
         });
         let block = blocks.get(i)?;

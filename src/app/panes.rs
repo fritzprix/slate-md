@@ -55,7 +55,9 @@ impl SlateApp {
             pv.plantuml.ensure_requests(&blocks, &theme);
             pv.plantuml.poll();
             let done = pv.plantuml.take_done();
-            pv.surfaces.ensure_requests(&blocks, &theme);
+            let base_dir = pv.document_base_dir(cx);
+            pv.surfaces
+                .ensure_requests(&blocks, &theme, base_dir.as_deref());
             pv.surfaces.poll();
             let done2 = pv.surfaces.take_done();
             engines_done = done || done2;
@@ -68,7 +70,7 @@ impl SlateApp {
             (
                 blocks,
                 pv.plantuml.snapshot(&theme),
-                pv.surfaces.snapshot(&theme),
+                pv.surfaces.snapshot(&theme, base_dir.as_deref()),
             )
         });
         if engines_done {

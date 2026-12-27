@@ -29,6 +29,7 @@ mod editor_highlight;
 mod editor_theme;
 mod explorer_search;
 mod fs_ops;
+mod image_surface;
 mod link_routing;
 mod markdown;
 mod markdown_render;

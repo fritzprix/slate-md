@@ -1139,6 +1139,7 @@ impl SlateApp {
                 self.selected_folder = Some(parent.to_path_buf());
             }
         }
+        let image_base_dir = path.parent().map(Path::to_path_buf);
         self.document = Some(Document::open(path, text.clone()));
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(text, window, state_cx);
@@ -1151,6 +1152,7 @@ impl SlateApp {
         self.preview_view.update(cx, |pv, cx| {
             pv.last_edit_at = None;
             pv.parse_now = true;
+            pv.base_dir = image_base_dir;
             cx.notify();
         });
         cx.notify();
@@ -1181,6 +1183,7 @@ impl SlateApp {
         self.preview_view.update(cx, |pv, cx| {
             pv.last_edit_at = None;
             pv.parse_now = true;
+            pv.base_dir = None;
             cx.notify();
         });
         cx.notify();
@@ -1393,6 +1396,15 @@ impl Render for SlateApp {
         // the chrome but leave the cached preview stale, so nothing may
         // rely on it for a variant switch (#82 owns the switcher).
         self.theme_colors = ThemeColors::active(cx);
+        // Issue #169: keep the preview's image base dir in sync with
+        // the open document without a nested `SlateApp` read.
+        let image_base_dir = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.path.parent().map(Path::to_path_buf));
+        self.preview_view.update(cx, |pv, _| {
+            pv.base_dir = image_base_dir.clone();
+        });
         // Issue #133: the preview palette follows the same single theme
         // source every frame — the zoom viewer's modal body and scrim
         // read this snapshot (design §5.3), so a flip while the viewer

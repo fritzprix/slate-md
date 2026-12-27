@@ -420,6 +420,13 @@ impl SlateApp {
                     Ok(new_path) => {
                         self.pending_inline_input = None;
                         self.finish_rename(&path, &new_path);
+                        let image_base_dir = self
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.path.parent().map(Path::to_path_buf));
+                        self.preview_view.update(cx, |pv, _| {
+                            pv.base_dir = image_base_dir;
+                        });
                         cx.notify();
                     }
                     Err(_) => {
@@ -761,6 +768,7 @@ impl SlateApp {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.selected_folder = Some(parent.to_path_buf());
         }
+        let image_base_dir = path.parent().map(Path::to_path_buf);
         self.document = Some(Document::open(path, document.saved_text));
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(document.live_text, window, state_cx);
@@ -768,6 +776,7 @@ impl SlateApp {
         self.preview_view.update(cx, |pv, cx| {
             pv.last_edit_at = None;
             pv.parse_now = true;
+            pv.base_dir = image_base_dir;
             cx.notify();
         });
     }

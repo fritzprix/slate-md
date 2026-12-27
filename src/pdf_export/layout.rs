@@ -9,11 +9,14 @@
 //! px ladder scaled by `BODY_PT / 16`, the quote bar is 3pt, and the
 //! code-block and table hairlines are 1pt (design lines 233–235).
 //!
-//! Pure logic — no GPUI, no I/O. Diagram resolution is injected as a
+//! Pure logic — no GPUI. Diagram resolution is injected as a
 //! callback and memoized per `(kind, source)`, so a document that
-//! repeats the same fence renders one PNG.
+//! repeats the same fence renders one PNG. Issue #169: inline images
+//! decode through [`crate::image_surface`] using `base_dir` (file I/O
+//! stays on the export worker, never the UI thread).
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::fonts::{StyleKey, font_book};
@@ -190,6 +193,9 @@ struct Seg {
     chip: bool,
     /// Set for resolved inline math; the text is empty.
     image: Option<Arc<DecodedPng>>,
+    /// Issue #169: a document image (not inline math) — scaled to the
+    /// column, never upscaled, never capped to math line height.
+    document_image: bool,
 }
 
 /// A placed item on a wrapped line.
@@ -271,6 +277,7 @@ fn collect_inlines(
     out: &mut Vec<Seg>,
     cache: &mut DiagramCache,
     resolve: &mut dyn FnMut(DiagramKind, &str) -> DiagramOutcome,
+    base_dir: Option<&Path>,
 ) {
     let text_seg = |text: String, key: StyleKey, size: f32, color: u32, chip: bool| Seg {
         text,
@@ -284,6 +291,7 @@ fn collect_inlines(
         strike: style.strike,
         chip,
         image: None,
+        document_image: false,
     };
     let body = StyleKey::body(style.bold, style.italic);
     for inline in inlines {
@@ -324,38 +332,62 @@ fn collect_inlines(
             Inline::Emphasis(children) => {
                 let mut inner = style;
                 inner.italic = true;
-                collect_inlines(children, inner, palette, base_ink, out, cache, resolve);
+                collect_inlines(
+                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                );
             }
             Inline::Strong(children) => {
                 let mut inner = style;
                 inner.bold = true;
-                collect_inlines(children, inner, palette, base_ink, out, cache, resolve);
+                collect_inlines(
+                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                );
             }
             Inline::Strikethrough(children) => {
                 let mut inner = style;
                 inner.strike = true;
-                collect_inlines(children, inner, palette, base_ink, out, cache, resolve);
+                collect_inlines(
+                    children, inner, palette, base_ink, out, cache, resolve, base_dir,
+                );
             }
             Inline::Link { children, .. } => {
                 // Links keep the accent color plus an underline so a
                 // printed page retains the affordance.
                 let before = out.len();
-                collect_inlines(children, style, palette, base_ink, out, cache, resolve);
+                collect_inlines(
+                    children, style, palette, base_ink, out, cache, resolve, base_dir,
+                );
                 for seg in &mut out[before..] {
                     seg.color = palette.accent;
                     seg.underline = true;
                 }
             }
-            Inline::Image { alt, .. } => {
-                // Offline export never fetches remote images: render
-                // the preview's muted "[image: alt]" chip.
-                out.push(text_seg(
-                    format!("[image: {alt}]"),
-                    body,
-                    BODY_PT,
-                    palette.ink_dim,
-                    true,
-                ));
+            Inline::Image { dest, alt } => {
+                // Issue #169: embed a decoded local/`data:` image; any
+                // failure keeps the muted chip plus the REQ-006 reason.
+                match decode_document_image(dest, base_dir) {
+                    Ok(decoded) => out.push(Seg {
+                        image: Some(decoded),
+                        document_image: true,
+                        ..text_seg(String::new(), body, BODY_PT, base_ink, false)
+                    }),
+                    Err(reason) => {
+                        out.push(text_seg(
+                            format!("[image: {alt}]"),
+                            body,
+                            BODY_PT,
+                            palette.ink_dim,
+                            true,
+                        ));
+                        out.push(text_seg(
+                            format!(" {reason}"),
+                            body,
+                            BODY_PT,
+                            palette.ink_dim,
+                            false,
+                        ));
+                    }
+                }
             }
             Inline::RawHtml(text) => {
                 out.push(text_seg(
@@ -511,7 +543,11 @@ fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
     for seg in segs {
         if let Some(png) = &seg.image {
             flush_pending!();
-            let (h, w) = fit_inline(png, x, x1);
+            let (h, w) = if seg.document_image {
+                fit_document_image(png, x, x1)
+            } else {
+                fit_inline(png, x, x1)
+            };
             if !items.is_empty() && x + w > x1 {
                 lines.push(PlacedLine {
                     items: std::mem::take(&mut items),
@@ -618,6 +654,29 @@ fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
 
 /// Fits an inline image into the remaining line width and a sane
 /// height band; a too-wide image shrinks, never splits.
+fn decode_document_image(dest: &str, base_dir: Option<&Path>) -> Result<Arc<DecodedPng>, String> {
+    let rgba = crate::image_surface::load_and_decode(dest, base_dir)
+        .map_err(|reason| reason.user_message().to_string())?;
+    let (width, height, color, alpha) = crate::image_surface::rgba_to_pdf_planes(&rgba);
+    Ok(Arc::new(DecodedPng {
+        width,
+        height,
+        color,
+        gray: false,
+        alpha,
+    }))
+}
+
+/// Document images scale to the remaining column width and never
+/// upscale past source size (SPEC REQ-005 / REQ-007).
+fn fit_document_image(png: &DecodedPng, x: f32, x1: f32) -> (f32, f32) {
+    let h_pt = (png.height.max(1) as f32) * IMG_PX_TO_PT;
+    let w_pt = (png.width.max(1) as f32) * IMG_PX_TO_PT;
+    let room = (x1 - x).max(BODY_PT);
+    let scale = (room / w_pt).min(1.0);
+    (h_pt * scale, w_pt * scale)
+}
+
 fn fit_inline(png: &DecodedPng, x: f32, x1: f32) -> (f32, f32) {
     let h_pt = (png.height.max(1) as f32) * IMG_PX_TO_PT;
     let w_pt = (png.width.max(1) as f32) * IMG_PX_TO_PT;
@@ -684,6 +743,7 @@ struct Paginator<'a> {
     cache: DiagramCache,
     header_footer: bool,
     title: String,
+    base_dir: Option<PathBuf>,
     /// The background region currently open, if any. [`Paginator::ensure`]
     /// closes and re-opens it across every page break automatically.
     seg_anchor: Option<Anchor>,
@@ -696,6 +756,7 @@ impl<'a> Paginator<'a> {
         margins: [f32; 4],
         header_footer: bool,
         title: &str,
+        base_dir: Option<&Path>,
     ) -> Self {
         let (page_w, page_h) = page;
         let [mt, mr, mb, ml] = margins;
@@ -713,6 +774,7 @@ impl<'a> Paginator<'a> {
             cache: DiagramCache::new(),
             header_footer,
             title: title.to_string(),
+            base_dir: base_dir.map(Path::to_path_buf),
             seg_anchor: None,
         }
     }
@@ -920,6 +982,7 @@ impl<'a> Paginator<'a> {
             &mut segs,
             &mut self.cache,
             resolve,
+            self.base_dir.as_deref(),
         );
         segs
     }
@@ -1470,8 +1533,9 @@ pub(crate) fn layout(
     header_footer: bool,
     title: &str,
     resolve: &mut dyn FnMut(DiagramKind, &str) -> DiagramOutcome,
+    base_dir: Option<&Path>,
 ) -> Vec<Vec<Op>> {
-    let mut paginator = Paginator::new(palette, page, margins, header_footer, title);
+    let mut paginator = Paginator::new(palette, page, margins, header_footer, title, base_dir);
     paginator.run(blocks, resolve);
     paginator.pages
 }
@@ -1492,6 +1556,7 @@ mod tests {
             strike: false,
             chip: false,
             image: None,
+            document_image: false,
         }
     }
 
@@ -1587,6 +1652,7 @@ mod tests {
             &mut out,
             &mut cache,
             &mut resolve,
+            None,
         );
         assert_eq!(out.len(), 1);
         assert!(out[0].strike, "strikethrough flag lost");
@@ -1601,6 +1667,7 @@ mod tests {
             &mut out2,
             &mut cache,
             &mut resolve,
+            None,
         );
         assert!(!out2[0].underline && !out2[0].strike);
     }

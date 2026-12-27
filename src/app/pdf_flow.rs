@@ -83,6 +83,7 @@ impl SlateApp {
             return;
         };
         let title = document.file_name();
+        let base_dir = document.path.parent().map(Path::to_path_buf);
         // The parser takes a `&str`; copy the buffer once (the same
         // pattern `preview_view` uses) rather than re-reading per call.
         let source_text = self.editor_state.read(cx).text().to_string();
@@ -106,9 +107,9 @@ impl SlateApp {
         // exactly the (Send) arguments — the engines the sync worker
         // builds stay thread-local by construction.
         let reveal_path = path.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { run_export_sync(blocks, options, title, palette, theme, path) });
+        let task = cx.background_executor().spawn(async move {
+            run_export_sync(blocks, options, title, palette, theme, path, base_dir)
+        });
         let entity = self.entity.clone();
         cx.spawn(async move |_entity, cx| {
             let outcome = task.await;
@@ -203,6 +204,7 @@ fn run_export_sync(
     palette: PdfPalette,
     theme: DiagramTheme,
     path: PathBuf,
+    base_dir: Option<PathBuf>,
 ) -> Result<PdfExport, String> {
     let mut engines = crate::surfaces::build_engines();
     let mut memo: HashMap<(DiagramKind, String), Result<Vec<u8>, String>> = HashMap::new();
@@ -242,6 +244,7 @@ fn run_export_sync(
         title: &title,
         palette,
         resolve: &mut resolve,
+        base_dir: base_dir.as_deref(),
     };
     let export = export_pdf(&mut request).map_err(|e| e.to_string())?;
     write_atomic(&path, &export.bytes).map_err(|e| format!("write failed: {e}"))?;

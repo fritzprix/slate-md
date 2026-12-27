@@ -1,7 +1,7 @@
+use crate::markdown::Inline;
+use crate::surfaces::{ImageView, RenderView, SurfaceKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::markdown::Inline;
-use crate::surfaces::{RenderView, SurfaceKind};
 
 use super::*;
 
@@ -103,15 +103,13 @@ pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
         // via the full-width zero-height spacer.
         Inline::SoftBreak => div().flex_shrink_0().child(" ").into_any_element(),
         Inline::HardBreak => div().w_full().into_any_element(),
-        Inline::Emphasis(children) => {
-            inline_container(children, ctx).italic().into_any_element()
-        }
+        Inline::Emphasis(children) => inline_container(children, ctx).italic().into_any_element(),
         Inline::Strong(children) => inline_container(children, ctx)
             .font_weight(FontWeight::BOLD)
             .into_any_element(),
-        Inline::Strikethrough(children) => {
-            inline_container(children, ctx).line_through().into_any_element()
-        }
+        Inline::Strikethrough(children) => inline_container(children, ctx)
+            .line_through()
+            .into_any_element(),
         Inline::Link { dest, children } => {
             // Issue #64: links are click targets — a unique per-frame
             // element id, a pointer cursor, and an `on_click` that
@@ -134,17 +132,7 @@ pub(crate) fn inline_element(inline: &Inline, ctx: &Ctx) -> AnyElement {
                 })
                 .into_any_element()
         }
-        Inline::Image { alt, .. } => {
-            let label = if alt.is_empty() {
-                "[image]".to_string()
-            } else {
-                format!("[image: {alt}]")
-            };
-            div()
-                .text_color(rgb(ctx.pal.ink_dim))
-                .child(label)
-                .into_any_element()
-        }
+        Inline::Image { dest, alt } => image_inline(dest, alt, ctx),
         Inline::RawHtml(html) => div()
             .font_family(ctx.mono.clone())
             .text_size(px(12.5))
@@ -168,4 +156,47 @@ pub(crate) fn inline_container(children: &[Inline], ctx: &Ctx) -> Div {
         container = container.child(inline_element(inline, ctx));
     }
     container
+}
+
+/// Issue #169: render a decoded inline image, or the chip plus reason.
+fn image_inline(dest: &str, alt: &str, ctx: &Ctx) -> AnyElement {
+    let label = if alt.is_empty() {
+        "[image]".to_string()
+    } else {
+        format!("[image: {alt}]")
+    };
+    let chip = div().text_color(rgb(ctx.pal.ink_dim)).child(label);
+    match ctx.surfaces.image_view(dest) {
+        ImageView::Ready(image) => {
+            let preview_w = ctx.width.cap().unwrap_or(WIDE_MAX);
+            let scale = crate::image_surface::display_scale(preview_w, image.width as f32);
+            let w = (image.width as f32) * scale;
+            let h = (image.height as f32) * scale;
+            img(ImageSource::Render(rgba_to_render_image(&image.rgba)))
+                .w(px(w.max(1.0)))
+                .h(px(h.max(1.0)))
+                .into_any_element()
+        }
+        ImageView::Pending => chip.into_any_element(),
+        ImageView::Failed(reason) => div()
+            .flex()
+            .flex_col()
+            .child(chip)
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(ctx.pal.ink_dim))
+                    .child(reason),
+            )
+            .into_any_element(),
+    }
+}
+
+/// GPUI `RenderImage` stores BGRA; decoded surfaces are RGBA.
+fn rgba_to_render_image(rgba: &image::RgbaImage) -> Arc<RenderImage> {
+    let mut bgra = rgba.clone();
+    for pixel in bgra.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(bgra)]))
 }

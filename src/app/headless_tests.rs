@@ -1622,10 +1622,12 @@ fn settle_math_png(app: &Entity<SlateApp>, cx: &mut VisualTestContext, source: &
             app.update(app_cx, |shell, shell_cx| {
                 shell.preview_view.update(shell_cx, |pv, pv_cx| {
                     let theme = pv.diagram_theme(pv_cx);
-                    pv.surfaces.ensure_requests(&blocks, &theme);
+                    let base_dir = pv.document_base_dir(pv_cx);
+                    pv.surfaces
+                        .ensure_requests(&blocks, &theme, base_dir.as_deref());
                     pv.surfaces.poll();
                     pv.surfaces
-                        .snapshot(&theme)
+                        .snapshot(&theme, base_dir.as_deref())
                         .view(SurfaceKind::MathDisplay, source)
                 })
             })
@@ -2502,9 +2504,10 @@ fn math_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext) {
             app.update(app_cx, |shell, shell_cx| {
                 shell.preview_view.update(shell_cx, |pv, pv_cx| {
                     let theme = pv.diagram_theme(pv_cx);
+                    let base_dir = pv.document_base_dir(pv_cx);
                     matches!(
                         pv.surfaces
-                            .snapshot(&theme)
+                            .snapshot(&theme, base_dir.as_deref())
                             .view(SurfaceKind::MathDisplay, source),
                         RenderView::Image(_)
                     )

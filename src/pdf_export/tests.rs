@@ -32,6 +32,7 @@ fn run_export(
         title: "test doc",
         palette,
         resolve,
+        base_dir: None,
     };
     export_pdf(&mut req)
 }
@@ -435,6 +436,7 @@ fn tall_image_never_splits() {
         false,
         "",
         &mut |_, _| DiagramOutcome::Png(png.clone()),
+        None,
     );
     assert_eq!(pages.len(), 1, "a scaled image stays on one page");
     let content_h = 841.89 - 2.0 * 56.69;
@@ -525,6 +527,7 @@ fn heading_keeps_with_its_first_line() {
         false,
         "",
         &mut no_diagrams,
+        None,
     );
     assert_eq!(pages.len(), 2, "the fixture must split exactly once");
 
@@ -567,6 +570,7 @@ fn header_and_footer_strings_render() {
         title: "report.md",
         palette: PdfPalette::light(),
         resolve: &mut no_diagrams,
+        base_dir: None,
     };
     let export = super::export_pdf(&mut req).expect("export");
     let content = inflated_str(&export.bytes);
@@ -628,18 +632,65 @@ fn rich_blocks_render_with_design_colors() {
     assert!(content.contains("[x]"), "task marker");
 }
 
-/// Inline images degrade to the muted "[image: alt]" chip (offline
-/// export never fetches), and inline code paints its chip background.
+/// A missing inline image degrades to the muted "[image: alt]" chip
+/// plus the REQ-006 reason, and inline code paints its chip background.
 #[test]
 fn inline_images_and_code_chip() {
     let export = export_light("see ![a diagram](pic.png) and `code`\n");
     let content = inflated_str(&export.bytes);
     assert!(content.contains("[image: a diagram]"), "image chip text");
+    assert!(content.contains("file not found"), "missing-image reason");
     // code_bg #f3f4f6 → the chip pill.
     assert!(
         content.contains("0.9529 0.9569 0.9647 rg"),
         "chip background"
     );
+}
+
+/// Issue #169: a local PNG embeds as an `/Im` XObject and the page
+/// content stream references it.
+#[test]
+fn local_png_embeds_in_pdf() {
+    let dir = std::env::temp_dir().join(format!(
+        "slate-md-pdf-img-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let png_path = dir.join("pic.png");
+    let mut img = image::RgbaImage::new(4, 3);
+    for pixel in img.pixels_mut() {
+        *pixel = image::Rgba([255, 0, 0, 255]);
+    }
+    img.save(&png_path).expect("write png");
+
+    let blocks = crate::markdown::parse("![dot](pic.png)\n");
+    let options = default_options();
+    let mut req = ExportRequest {
+        blocks: &blocks,
+        options: &options,
+        title: "test doc",
+        palette: PdfPalette::light(),
+        resolve: &mut no_diagrams,
+        base_dir: Some(&dir),
+    };
+    let export = export_pdf(&mut req).expect("export");
+    let raw = String::from_utf8_lossy(&export.bytes);
+    assert!(raw.contains("/Subtype /Image"), "image XObject");
+    assert!(raw.contains("/Width 4"), "embedded width");
+    let content = inflated_str(&export.bytes);
+    assert!(
+        content.contains("Do Q"),
+        "content stream references the image"
+    );
+    assert!(
+        !content.contains("[image: dot]"),
+        "resolved image must not degrade to the chip"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ----- AC: atomic write -----
