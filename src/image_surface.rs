@@ -740,7 +740,7 @@ mod tests {
         // One byte over the cap: the capped read stays at MAX_BYTES + 1
         // and the file degrades with TooLarge before decode (REQ-005).
         fs::write(&path, vec![0u8; MAX_BYTES + 1]).expect("write big file");
-        let err = load_and_decode("big.png", Some(&dir)).unwrap_err();
+        let err = load_and_decode("big.png", Some(&dir), false).unwrap_err();
         assert_eq!(
             err,
             ImageReason::TooLarge {
