@@ -996,6 +996,21 @@ mod tests {
         assert!(rgba.width() < 8000 && rgba.height() < 8000);
     }
 
+    /// Issue #171 (REQ-010): a raster past the pixel cap takes the
+    /// post-decode resize path — the byte cap already passed (a solid
+    /// 4097×4096 PNG is only a few KB), so the worker's memory bound
+    /// holds via the downscale instead of a render transform.
+    #[test]
+    fn oversized_raster_downscales_to_the_pixel_cap() {
+        let bytes = solid_png(4097, 4096, [0, 128, 255, 255]);
+        let rgba = decode_bytes(&bytes).expect("oversized raster decode");
+        let pixels = u64::from(rgba.width()) * u64::from(rgba.height());
+        assert!(pixels <= MAX_PIXELS, "cap breached: {pixels}");
+        assert!(rgba.width() < 4097 && rgba.height() < 4096);
+        // The solid fill survives the Triangle-filter downscale.
+        assert_eq!(rgba.get_pixel(0, 0).0, [0, 128, 255, 255]);
+    }
+
     /// WebP decodes through the `image` crate's pure-Rust codec
     /// (issue #170): the lossless encoder round-trips exact colors.
     #[test]
@@ -1081,6 +1096,26 @@ mod tests {
         let rgba = load_and_decode(&dest, None, false).expect("data uri");
         assert_eq!(rgba.dimensions(), (1, 1));
         assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    /// Issue #171 (REQ-010): a `data:` body past the byte cap is
+    /// rejected as `TooLarge` before the image codec sees the decoded
+    /// bytes — 14M base64 `A` characters decode to 10.5 MB of zeros,
+    /// past the 10 MB cap. (The codec would reject zeros as an
+    /// unsupported format, so `TooLarge` proves the cap fires first.)
+    #[test]
+    fn data_uri_oversized_body_is_too_large_before_decode() {
+        let payload = "A".repeat(14_000_000);
+        let dest = format!("data:image/png;base64,{payload}");
+        let err = load_and_decode(&dest, None, false).unwrap_err();
+        assert_eq!(
+            err,
+            ImageReason::TooLarge {
+                bytes: 10_500_000,
+                pixels: 0
+            }
+        );
+        assert_eq!(err.user_message(), "too large");
     }
 
     #[test]

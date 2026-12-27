@@ -516,9 +516,14 @@ cargo build --release --locked
 - [GitHub 저장소](https://github.com/fritzprix/slate-md)
 - [테마 작성 가이드](features/theme-customization/GUIDE.md)
 
-### 4.7 이미지와 원시 HTML (현재 동작)
+### 4.7 이미지와 원시 HTML
 
-![쇼케이스 이미지](assets/showcase.png)
+![쇼케이스 이미지](../assets/showcase.png)
+
+위 이미지는 `scripts/gen-showcase-image.py`가 생성한 플레이스홀더입니다. 아래 참조는
+**의도적으로 깨진 경로**로, 파일이 없으면 `[image: alt]` 칩과 실패 사유가 표시됩니다:
+
+![의도적으로 깨진 참조](assets/no-such-showcase-image.png)
 
 <div class="note"><b>원시 HTML</b>은 v1에서는 어두운 소스 텍스트로 표시됩니다.</div>
 
@@ -526,8 +531,9 @@ cargo build --release --locked
 
 ## 5. 알려진 한계 (정직하게)
 
-- **이미지는 로드하지 않습니다** — `![alt](path)`는 미리보기에서 `[image: alt]` 라벨로
-  표시됩니다(v1 범위). 위 예시의 이미지도 라벨로 보이면 정상입니다.
+- **이미지 로드 실패는 칩으로 표시됩니다** — 파일이 없거나 디코딩에 실패한 `![alt](path)`는
+  미리보기에서 `[image: alt]` 칩과 사유 텍스트로 표시됩니다(4.7 절의 깨진 참조가 그 예시).
+  원격 URL은 설정으로 켜기 전까지 로드하지 않습니다(기본 off).
 - **원시 HTML은 렌더하지 않습니다** — 태그는 어두운 소스 텍스트로 표시됩니다.
 - **각주·헤더 앵커 미지원** — `pulldown-cmark` 옵션은 표·취소선·체크리스트만 활성화
   (`[^1]` 각주는 일반 텍스트로 보임).
