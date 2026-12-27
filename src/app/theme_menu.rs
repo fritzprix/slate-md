@@ -140,7 +140,9 @@ impl SlateApp {
     /// (every window refreshes, the cached `PreviewView` included, and
     /// the editor/syntax overlay re-applies) plus the best-effort
     /// `theme-state.toml` write of the selected theme id + variant.
-    fn refresh_theme(&mut self, cx: &mut Context<Self>) {
+    /// `pub(crate)` for issue #148: the customizer's Save commits the
+    /// active theme through this same contract.
+    pub(crate) fn refresh_theme(&mut self, cx: &mut Context<Self>) {
         let variant = editor_theme::active_variant(cx);
         self.repaint_theme(cx);
         if let Some(dir) = recent::config_dir() {
@@ -155,7 +157,8 @@ impl SlateApp {
     /// every window (the cached `PreviewView` included) and
     /// `apply_active_editor_theme` re-applies the editor/syntax overlay
     /// the change reloaded over.
-    fn repaint_theme(&mut self, cx: &mut Context<Self>) {
+    #[allow(dead_code)]
+    pub(crate) fn repaint_theme(&mut self, cx: &mut Context<Self>) {
         let variant = editor_theme::active_variant(cx);
         let mode = match variant {
             VariantKind::Light => ThemeMode::Light,
@@ -448,32 +451,44 @@ impl SlateApp {
         });
 
         // The built-in row — active whenever no user theme is shown;
-        // hovering previews the built-in (issue #92 item 2).
+        // hovering previews the built-in (issue #92 item 2). Issue
+        // #148 (REQ-004): the row also carries `Duplicate & Edit` —
+        // the built-in itself has no file, so the action duplicates it
+        // (the collision rule makes the copy unique) and opens the
+        // fresh copy in the live customizer.
         let entity = self.entity.clone();
         let hover_entity = self.entity.clone();
-        list = list.child(theme_menu_row(
-            "theme-menu-builtin",
-            THEME_MENU_BUILTIN,
+        let dup_entity = self.entity.clone();
+        list = list.child(builtin_theme_row(
             selected_id.is_none(),
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.select_theme(None, cx)),
+            move |_, window, cx| {
+                dup_entity.update(cx, |this, cx| {
+                    let kind = editor_theme::active_variant(cx);
+                    this.duplicate_and_edit_builtin(kind, window, cx)
+                })
+            },
             Some(Box::new(move |_, cx| {
                 hover_entity.update(cx, |this, cx| this.preview_theme(None, cx))
             })),
         ));
 
-        // One row per valid user theme: name selects, Export…/Delete act,
-        // hover previews (issue #92 item 2).
+        // One row per valid user theme: name selects, Edit/Duplicate…/
+        // Export…/Delete act, hover previews (issue #92 item 2).
+        // Issue #148: `Edit` opens the live customizer on the file.
         for theme in &menu.themes {
             let theme_id = theme.id.clone();
             let active = selected_id.as_deref() == Some(theme.id.as_str());
             let entity = self.entity.clone();
             let select_id = theme_id.clone();
             let entity2 = self.entity.clone();
-            let export_id = theme_id.clone();
+            let edit_id = theme_id.clone();
             let entity3 = self.entity.clone();
-            let delete_id = theme_id.clone();
+            let export_id = theme_id.clone();
             let entity4 = self.entity.clone();
+            let delete_id = theme_id.clone();
+            let entity5 = self.entity.clone();
             let preview_id = theme_id.clone();
             list = list.child(user_theme_row(
                 theme,
@@ -484,16 +499,19 @@ impl SlateApp {
                         this.select_theme(Some(select_id.clone()), cx)
                     })
                 },
+                move |_, window, cx| {
+                    entity2.update(cx, |this, cx| this.edit_theme(edit_id.clone(), window, cx))
+                },
                 move |_, _, cx| {
-                    entity2.update(cx, |this, cx| {
+                    entity3.update(cx, |this, cx| {
                         this.prompt_export_theme(export_id.clone(), cx)
                     })
                 },
                 move |_, _, cx| {
-                    entity3.update(cx, |this, cx| this.delete_theme(delete_id.clone(), cx))
+                    entity4.update(cx, |this, cx| this.delete_theme(delete_id.clone(), cx))
                 },
                 Box::new(move |_, cx| {
-                    entity4.update(cx, |this, cx| {
+                    entity5.update(cx, |this, cx| {
                         this.preview_theme(Some(preview_id.clone()), cx)
                     })
                 }),
@@ -542,6 +560,28 @@ impl SlateApp {
                 None,
             ));
         }
+        // Issue #148 (REQ-004): one-click access to the underlying
+        // files — both create the themes dir when absent and hand the
+        // path to the OS default handler.
+        let entity = self.entity.clone();
+        panel = panel.child(theme_menu_row(
+            "theme-menu-open-folder",
+            "Open Themes Folder",
+            false,
+            &c,
+            move |_, _, cx| entity.update(cx, |this, cx| this.open_themes_folder(cx)),
+            None,
+        ));
+        let entity = self.entity.clone();
+        panel = panel.child(theme_menu_row(
+            "theme-menu-open-external",
+            "Open in External Editor",
+            false,
+            &c,
+            move |_, _, cx| entity.update(cx, |this, cx| this.open_theme_file_externally(cx)),
+            None,
+        ));
+
         let entity = self.entity.clone();
         panel = panel.child(theme_menu_row(
             "theme-menu-rescan",
@@ -639,14 +679,16 @@ fn theme_menu_row(
     }
 }
 
-/// A user theme row: the name (click selects) plus Export…/Delete
-/// action buttons on the right. Issue #92: hovering anywhere on the
+/// A user theme row: the name (click selects) plus Edit/Export…/Delete
+/// action buttons on the right (issue #148 adds `Edit` — the live
+/// customizer's entry point). Issue #92: hovering anywhere on the
 /// row previews the theme (`on_preview`).
 fn user_theme_row(
     theme: &Theme,
     active: bool,
     colors: &ThemeColors,
     on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_edit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_export: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_preview: Box<dyn Fn(&mut Window, &mut App) + 'static>,
@@ -674,6 +716,12 @@ fn user_theme_row(
                 .on_click(on_select),
         )
         .child(theme_action_button(
+            format!("theme-edit-{}", theme.id),
+            "Edit",
+            colors,
+            on_edit,
+        ))
+        .child(theme_action_button(
             format!("theme-export-{}", theme.id),
             "Export…",
             colors,
@@ -690,6 +738,55 @@ fn user_theme_row(
             on_preview(window, app_cx);
         }
     })
+}
+
+/// Issue #148: the built-in row — the label selects the built-in and
+/// the `Duplicate & Edit` action duplicates it into a unique user copy
+/// that opens in the live customizer (REQ-003: built-ins are never
+/// overwritten in place). The hover preview keeps the #92 contract.
+fn builtin_theme_row(
+    active: bool,
+    colors: &ThemeColors,
+    on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_duplicate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_preview: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
+) -> impl IntoElement {
+    let row = div()
+        .id("theme-menu-builtin")
+        .flex()
+        .items_center()
+        .px_3()
+        .py_1()
+        .text_sm()
+        .text_color(rgb(if active { 0xffffff } else { colors.ink }))
+        .bg(rgb(if active {
+            colors.accent
+        } else {
+            colors.surface
+        }))
+        .child(
+            div()
+                .id("theme-menu-builtin-name")
+                .flex_1()
+                .overflow_x_hidden()
+                .cursor_pointer()
+                .child(THEME_MENU_BUILTIN.to_string())
+                .on_click(on_select),
+        )
+        .child(theme_action_button(
+            "theme-menu-builtin-duplicate-edit".to_string(),
+            "Duplicate & Edit",
+            colors,
+            on_duplicate,
+        ));
+    match on_preview {
+        Some(preview) => row.on_hover(move |hovered, window, app_cx| {
+            if *hovered {
+                preview(window, app_cx);
+            }
+        }),
+        None => row,
+    }
 }
 
 /// A small action button inside a user theme row.

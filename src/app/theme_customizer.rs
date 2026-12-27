@@ -1,0 +1,1674 @@
+//! Issue #148 (M2, REQ-003/REQ-004/REQ-010; design §2): the right-side
+//! live Theme Customizer panel.
+//!
+//! The panel is a plain in-flow child of the body row (the settings
+//! panel's pattern — no backdrop, no click catcher), so the document
+//! stays visible and usable beside it while every edit previews live.
+//! [`CustomizerState`] follows the design §2 contract: `original` is the
+//! snapshot at open / last save (Cancel restores it), `draft` is the
+//! live edited copy, and every mutation swaps the theme slot and
+//! repaints without touching disk or `theme-state.toml`. Save validates
+//! the draft, upgrades `schema = 1` → `2` when v2 fields are present,
+//! writes atomically through [`theme_manage::write_theme_atomic`],
+//! records the SHA-256 of the written bytes in `last_saved_hash`
+//! (the #150 watcher's self-write suppression key), and commits the
+//! active theme through the #91 `refresh_theme` contract (repaint +
+//! `theme-state.toml`).
+//!
+//! [`ExternalChange`] is the design §3 conflict signal; the watcher
+//! that populates it lands with #150, so the field stays `None` here.
+//!
+//! Entry points (REQ-004): the Themes picker gains `Edit` on user rows
+//! and `Duplicate & Edit` on the built-in row, the Settings panel gains
+//! a `Customize…` row, and opening the panel closes the mutually
+//! exclusive menus (Themes, File, PDF, context menu).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::theme::{
+    self, Chrome, Editor, Meta, Preview, SCHEMA_V2, Syntax, Theme, Typography, Variant,
+};
+use crate::theme_manage;
+use gpui::{Entity, Window};
+use gpui_component::input::Input;
+use sha2::{Digest, Sha256};
+
+/// Which of the four per-variant color blocks a field belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorBlock {
+    Preview,
+    Chrome,
+    Editor,
+    Syntax,
+}
+
+impl ColorBlock {
+    /// The stable field-id prefix (`"<id>:<key>"`) and panel order key.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Chrome => "chrome",
+            Self::Editor => "editor",
+            Self::Syntax => "syntax",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview colors",
+            Self::Chrome => "Chrome colors",
+            Self::Editor => "Editor colors",
+            Self::Syntax => "Syntax colors",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "preview" => Some(Self::Preview),
+            "chrome" => Some(Self::Chrome),
+            "editor" => Some(Self::Editor),
+            "syntax" => Some(Self::Syntax),
+            _ => None,
+        }
+    }
+}
+
+/// The 12 [`Preview`] keys — the file key and its panel label. The order
+/// here is the panel order and the field-id order (deterministic for the
+/// headless tests).
+pub(crate) const PREVIEW_KEYS: [(&str, &str); 12] = [
+    ("bg", "Background"),
+    ("ink", "Ink"),
+    ("ink_dim", "Dim ink"),
+    ("accent", "Accent"),
+    ("code_bg", "Code background"),
+    ("code_ink", "Code ink"),
+    ("pre_bg", "Pre background"),
+    ("pre_border", "Pre border"),
+    ("quote_bar", "Quote bar"),
+    ("quote_ink", "Quote ink"),
+    ("border", "Border"),
+    ("table_head_bg", "Table head"),
+];
+
+/// The 13 [`Chrome`] keys (file key, panel label).
+pub(crate) const CHROME_KEYS: [(&str, &str); 13] = [
+    ("accent", "Accent"),
+    ("active_keycap_bg", "Active keycap bg"),
+    ("active_keycap_fg", "Active keycap fg"),
+    ("active_keycap_border", "Active keycap border"),
+    ("panel_bg", "Panel background"),
+    ("hairline", "Hairline"),
+    ("control_border", "Control border"),
+    ("surface", "Surface"),
+    ("ink", "Ink"),
+    ("hover_wash", "Hover wash"),
+    ("keycap_bg", "Keycap bg"),
+    ("keycap_fg", "Keycap fg"),
+    ("muted", "Muted"),
+];
+
+/// The 8 [`Editor`] keys (file key, panel label).
+pub(crate) const EDITOR_KEYS: [(&str, &str); 8] = [
+    ("background", "Background"),
+    ("foreground", "Foreground"),
+    ("selection", "Selection"),
+    ("caret", "Caret"),
+    ("active_line", "Active line"),
+    ("gutter_background", "Gutter background"),
+    ("line_number", "Line number"),
+    ("active_line_number", "Active line number"),
+];
+
+/// The three text `[typography]` keys (file key, panel label).
+const TYPOGRAPHY_TEXT_KEYS: [(&str, &str); 3] = [
+    ("body_font", "Body font"),
+    ("heading_font", "Heading font"),
+    ("mono_font", "Mono font"),
+];
+
+/// The two numeric `[typography]` keys (file key, panel label).
+const TYPOGRAPHY_NUMBER_KEYS: [(&str, &str); 2] = [
+    ("body_size_px", "Body size px"),
+    ("line_height", "Line height"),
+];
+
+/// The three editable `[meta]` keys (file key, panel label); `name` is
+/// the theme-level field and gets its own row above the meta block.
+const META_KEYS: [(&str, &str); 3] = [
+    ("author", "Author"),
+    ("version", "Version"),
+    ("description", "Description"),
+];
+
+/// The fixed field ids (name, typography, meta, static color blocks).
+/// Syntax keys and the dynamic `syntax:<key>` inputs are added at open.
+fn static_field_ids() -> Vec<String> {
+    let mut ids = vec!["name".to_string()];
+    ids.extend(
+        TYPOGRAPHY_TEXT_KEYS
+            .iter()
+            .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
+            .map(|(key, _)| format!("typography:{key}")),
+    );
+    ids.extend(META_KEYS.iter().map(|(key, _)| format!("meta:{key}")));
+    for block in [ColorBlock::Preview, ColorBlock::Chrome, ColorBlock::Editor] {
+        ids.extend(color_field_ids(block));
+    }
+    ids
+}
+
+/// The static color field ids of one block (unit-tested for completeness
+/// against the key tables).
+fn color_field_ids(block: ColorBlock) -> Vec<String> {
+    let keys: &[(&str, &str)] = match block {
+        ColorBlock::Preview => &PREVIEW_KEYS,
+        ColorBlock::Chrome => &CHROME_KEYS,
+        ColorBlock::Editor => &EDITOR_KEYS,
+        ColorBlock::Syntax => &[],
+    };
+    keys.iter()
+        .map(|(key, _)| format!("{}:{key}", block.id()))
+        .collect()
+}
+
+/// Design §3: an external change detected on the edited file while the
+/// customizer holds it. The #150 watcher populates this; the conflict
+/// banner (`Reload from Disk` / `Keep My Edits`) renders from it there.
+pub(crate) struct ExternalChange {
+    // #150 wires the watcher that constructs this and renders the
+    // conflict banner; the fields are intentionally unread until then.
+    #[allow(dead_code)]
+    pub(crate) path: PathBuf,
+    /// The disk content as a parsed theme — `Err` = invalid TOML/schema
+    /// (the decision matrix keeps the last valid theme on invalid input).
+    #[allow(dead_code)]
+    pub(crate) disk: Result<Theme, Vec<String>>,
+}
+
+/// Issue #148 / design §2: the live customizer state — the design
+/// contract fields plus the app-side capture the cancel path and the
+/// #91/#100 contracts need.
+pub(crate) struct CustomizerState {
+    pub(crate) theme_id: String,
+    pub(crate) file_path: PathBuf,
+    /// The snapshot at open / last save — Cancel restores it.
+    pub(crate) original: Theme,
+    /// The live edited copy — every mutation previews from this.
+    pub(crate) draft: Theme,
+    pub(crate) dirty: bool,
+    pub(crate) edit_variant: VariantKind,
+    /// Design §3 conflict signal (#150 wires the watcher).
+    pub(crate) external_conflict: Option<ExternalChange>,
+    /// SHA-256 of the last written bytes — the #150 self-write filter.
+    pub(crate) last_saved_hash: Option<[u8; 32]>,
+    // ---- Issue #148 app-side additions (not in the §2 sketch) ----
+    /// The theme slot exactly as it stood when the panel opened
+    /// (`None` = the built-in). Cancel restores this with zero writes.
+    pub(crate) slot_at_open: Option<Theme>,
+    /// The app variant at open — Cancel restores the mode without a
+    /// `theme-state.toml` write.
+    pub(crate) variant_at_open: VariantKind,
+    /// The committed theme id at open — the picker/settings sync key.
+    /// Unread until #150's watcher needs it to tell a self-induced
+    /// change from an external one.
+    #[allow(dead_code)]
+    pub(crate) committed_id_at_open: String,
+    /// The inline non-blocking message line (save errors, invalid
+    /// values on commit, warnings).
+    pub(crate) message: Option<String>,
+    /// One [`InputState`] per editable field, keyed by field id.
+    pub(crate) inputs: BTreeMap<String, Entity<InputState>>,
+    /// The "add syntax key" pair at the bottom of the syntax section.
+    pub(crate) syntax_key_input: Entity<InputState>,
+    pub(crate) syntax_value_input: Entity<InputState>,
+}
+
+impl CustomizerState {
+    /// WCAG AA contrast warnings of the live draft (design: inline,
+    /// non-blocking; `Resolved::contrast_warnings` is the #144 helper).
+    pub(crate) fn contrast_warnings(&self) -> Vec<String> {
+        self.draft.resolve(self.edit_variant).contrast_warnings()
+    }
+
+    /// The missing-font notices of the live draft (REQ-010).
+    pub(crate) fn font_warnings(&self, available: &dyn Fn(&str) -> bool) -> Vec<String> {
+        theme::font_warnings(&self.draft, available)
+            .into_iter()
+            .map(|warning| warning.to_string())
+            .collect()
+    }
+
+    /// The validation errors of the live draft — they block Save, never
+    /// the live preview.
+    pub(crate) fn validation_errors(&self) -> Vec<String> {
+        theme::validate(&self.draft)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (unit-tested below; no GPUI dependency)
+// ---------------------------------------------------------------------------
+
+/// `Ok(None)` = the field clears its override (empty input), `Ok(Some)`
+/// = the normalized `#rrggbb` value, `Err` = an invalid color the user
+/// must fix (the message names their input).
+fn normalize_color(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if trimmed.starts_with('#') {
+        trimmed.to_string()
+    } else {
+        format!("#{trimmed}")
+    };
+    match theme::parse_hex_color(&candidate) {
+        Some(_) => Ok(Some(candidate.to_lowercase())),
+        None => Err(format!("invalid color {trimmed:?}")),
+    }
+}
+
+/// Empty-after-trim text clears the override (`None`); otherwise the
+/// trimmed string.
+fn trim_to_none(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// SHA-256 of `bytes` — the `last_saved_hash` key (sha2 is already a
+/// direct dependency for the #145 installer). `pub(crate)` for the
+/// headless tests' save-hash assertion.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The design's save rule: a `schema = 1` draft that carries v2 fields
+/// (`[meta]` / `[typography]` / `[source]`) upgrades to `schema = 2`
+/// before serialization — `validate` rejects those tables on schema 1.
+fn upgrade_schema_to_v2(draft: &mut Theme) {
+    if draft.schema < SCHEMA_V2
+        && (draft.typography.is_some() || draft.meta.is_some() || draft.source.is_some())
+    {
+        draft.schema = SCHEMA_V2;
+    }
+}
+
+/// The effective (override-merged, built-in-filled) color map of one
+/// resolved block — the panel's display values.
+fn resolved_colors(resolved: &theme::Resolved, block: ColorBlock) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut push = |key: &str, value: &Option<String>| {
+        if let Some(value) = value {
+            map.insert(key.to_string(), value.clone());
+        }
+    };
+    match block {
+        ColorBlock::Preview => {
+            let p = &resolved.preview;
+            push("bg", &p.bg);
+            push("ink", &p.ink);
+            push("ink_dim", &p.ink_dim);
+            push("accent", &p.accent);
+            push("code_bg", &p.code_bg);
+            push("code_ink", &p.code_ink);
+            push("pre_bg", &p.pre_bg);
+            push("pre_border", &p.pre_border);
+            push("quote_bar", &p.quote_bar);
+            push("quote_ink", &p.quote_ink);
+            push("border", &p.border);
+            push("table_head_bg", &p.table_head_bg);
+        }
+        ColorBlock::Chrome => {
+            let c = &resolved.chrome;
+            push("accent", &c.accent);
+            push("active_keycap_bg", &c.active_keycap_bg);
+            push("active_keycap_fg", &c.active_keycap_fg);
+            push("active_keycap_border", &c.active_keycap_border);
+            push("panel_bg", &c.panel_bg);
+            push("hairline", &c.hairline);
+            push("control_border", &c.control_border);
+            push("surface", &c.surface);
+            push("ink", &c.ink);
+            push("hover_wash", &c.hover_wash);
+            push("keycap_bg", &c.keycap_bg);
+            push("keycap_fg", &c.keycap_fg);
+            push("muted", &c.muted);
+        }
+        ColorBlock::Editor => {
+            let e = &resolved.editor;
+            push("background", &e.background);
+            push("foreground", &e.foreground);
+            push("selection", &e.selection);
+            push("caret", &e.caret);
+            push("active_line", &e.active_line);
+            push("gutter_background", &e.gutter_background);
+            push("line_number", &e.line_number);
+            push("active_line_number", &e.active_line_number);
+        }
+        ColorBlock::Syntax => {
+            for (key, value) in &resolved.syntax.0 {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Writes (or clears, `None`) one color override into the draft's
+/// variant block for `kind` — the other variant is never touched (the
+/// design's "adds overrides for that mood without corrupting the
+/// existing variant").
+fn apply_color_override(
+    draft: &mut Theme,
+    kind: VariantKind,
+    block: ColorBlock,
+    key: &str,
+    value: Option<String>,
+) {
+    let variant = match kind {
+        VariantKind::Light => draft.light.get_or_insert_with(Variant::default),
+        VariantKind::Dark => draft.dark.get_or_insert_with(Variant::default),
+    };
+    match block {
+        ColorBlock::Preview => {
+            let block = variant.preview.get_or_insert_with(Preview::default);
+            match key {
+                "bg" => block.bg = value,
+                "ink" => block.ink = value,
+                "ink_dim" => block.ink_dim = value,
+                "accent" => block.accent = value,
+                "code_bg" => block.code_bg = value,
+                "code_ink" => block.code_ink = value,
+                "pre_bg" => block.pre_bg = value,
+                "pre_border" => block.pre_border = value,
+                "quote_bar" => block.quote_bar = value,
+                "quote_ink" => block.quote_ink = value,
+                "border" => block.border = value,
+                "table_head_bg" => block.table_head_bg = value,
+                _ => {}
+            }
+        }
+        ColorBlock::Chrome => {
+            let block = variant.chrome.get_or_insert_with(Chrome::default);
+            match key {
+                "accent" => block.accent = value,
+                "active_keycap_bg" => block.active_keycap_bg = value,
+                "active_keycap_fg" => block.active_keycap_fg = value,
+                "active_keycap_border" => block.active_keycap_border = value,
+                "panel_bg" => block.panel_bg = value,
+                "hairline" => block.hairline = value,
+                "control_border" => block.control_border = value,
+                "surface" => block.surface = value,
+                "ink" => block.ink = value,
+                "hover_wash" => block.hover_wash = value,
+                "keycap_bg" => block.keycap_bg = value,
+                "keycap_fg" => block.keycap_fg = value,
+                "muted" => block.muted = value,
+                _ => {}
+            }
+        }
+        ColorBlock::Editor => {
+            let block = variant.editor.get_or_insert_with(Editor::default);
+            match key {
+                "background" => block.background = value,
+                "foreground" => block.foreground = value,
+                "selection" => block.selection = value,
+                "caret" => block.caret = value,
+                "active_line" => block.active_line = value,
+                "gutter_background" => block.gutter_background = value,
+                "line_number" => block.line_number = value,
+                "active_line_number" => block.active_line_number = value,
+                _ => {}
+            }
+        }
+        ColorBlock::Syntax => {
+            let block = variant.syntax.get_or_insert_with(Syntax::default);
+            match value {
+                Some(value) => {
+                    block.0.insert(key.to_string(), value);
+                }
+                None => {
+                    block.0.remove(key);
+                }
+            }
+        }
+    }
+}
+
+/// Writes (or clears) one `[typography]` field of the draft.
+fn apply_typography_field(draft: &mut Theme, key: &str, value: Option<String>) {
+    let table = draft.typography.get_or_insert_with(Typography::default);
+    match key {
+        "body_font" => table.body_font = value,
+        "heading_font" => table.heading_font = value,
+        "mono_font" => table.mono_font = value,
+        "body_size_px" => table.body_size_px = value.and_then(|v| v.parse().ok()),
+        "line_height" => table.line_height = value.and_then(|v| v.parse().ok()),
+        _ => {}
+    }
+}
+
+/// Writes (or clears) one `[meta]` field of the draft.
+fn apply_meta_field(draft: &mut Theme, key: &str, value: Option<String>) {
+    let table = draft.meta.get_or_insert_with(Meta::default);
+    match key {
+        "author" => table.author = value,
+        "version" => table.version = value,
+        "description" => table.description = value,
+        _ => {}
+    }
+}
+
+/// The display value of one field id — what its input shows. Pure (no
+/// entities, no GPUI) so the unit tests exercise it directly.
+fn field_value_for(draft: &Theme, edit_variant: VariantKind, field_id: &str) -> String {
+    if let Some(key) = field_id.strip_prefix("syntax:") {
+        let resolved = draft.resolve(edit_variant);
+        return resolved.syntax.0.get(key).cloned().unwrap_or_default();
+    }
+    match field_id {
+        "name" => draft.name.clone(),
+        "typography:body_font" | "typography:heading_font" | "typography:mono_font" => {
+            let key = field_id
+                .strip_prefix("typography:")
+                .and_then(|k| k.split_once('_').map(|(head, _)| head))
+                .unwrap_or("body");
+            draft
+                .typography
+                .as_ref()
+                .and_then(|t| match key {
+                    "body" => t.body_font.clone(),
+                    "heading" => t.heading_font.clone(),
+                    _ => t.mono_font.clone(),
+                })
+                .unwrap_or_default()
+        }
+        "typography:body_size_px" => draft
+            .typography
+            .as_ref()
+            .and_then(|t| t.body_size_px)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| theme::DEFAULT_BODY_SIZE_PX.to_string()),
+        "typography:line_height" => draft
+            .typography
+            .as_ref()
+            .and_then(|t| t.line_height)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| theme::DEFAULT_LINE_HEIGHT.to_string()),
+        "meta:author" | "meta:version" | "meta:description" => draft
+            .meta
+            .as_ref()
+            .and_then(|m| match field_id {
+                "meta:author" => m.author.clone(),
+                "meta:version" => m.version.clone(),
+                _ => m.description.clone(),
+            })
+            .unwrap_or_default(),
+        other => {
+            let Some((block_id, key)) = other.split_once(':') else {
+                return String::new();
+            };
+            let Some(block) = ColorBlock::from_id(block_id) else {
+                return String::new();
+            };
+            let resolved = draft.resolve(edit_variant);
+            resolved_colors(&resolved, block)
+                .get(key)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// Opens `path` with the OS default handler (REQ-004 — the themes
+/// folder and the theme file itself). A failed spawn is silent, the
+/// same contract as [`crate::app::pdf_flow`]'s reveal helper.
+pub(crate) fn open_path_with_default_app(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(path.display().to_string());
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
+    };
+    let _ = command.spawn();
+}
+
+// ---------------------------------------------------------------------------
+// The SlateApp handlers
+// ---------------------------------------------------------------------------
+
+impl SlateApp {
+    /// The core open (design §2): close the mutually exclusive menus,
+    /// capture the cancel/restore state, spawn one input per field, and
+    /// start the live preview. `dir` is the themes dir the file lives
+    /// in; `theme` is the parsed file (user theme or a fresh duplicate).
+    fn open_customizer(
+        &mut self,
+        theme: Theme,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // REQ-004: opening the customizer dismisses the menus it
+        // competes with. `close_theme_menu` also ends any hover
+        // preview, so the slot capture below sees the committed state.
+        self.close_theme_menu(cx);
+        self.close_file_menu(cx);
+        self.close_pdf_menu(cx);
+        self.close_context_menu(cx);
+
+        let file_path = theme_manage::theme_file_path(&dir, &theme.id);
+        let slot_at_open = crate::theme::active_user_theme();
+        let variant = editor_theme::active_variant(cx);
+        let committed_id = crate::theme::active_theme_id(variant);
+        let last_saved_hash = fs::read(&file_path).ok().map(|bytes| sha256_hex(&bytes));
+        let draft = theme.clone();
+        let syntax_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("key"));
+        let syntax_value_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        self.theme_customizer = Some(CustomizerState {
+            theme_id: theme.id.clone(),
+            file_path,
+            original: theme,
+            draft: draft.clone(),
+            dirty: false,
+            edit_variant: variant,
+            external_conflict: None,
+            last_saved_hash,
+            slot_at_open,
+            variant_at_open: variant,
+            committed_id_at_open: committed_id,
+            message: None,
+            inputs: BTreeMap::new(),
+            syntax_key_input,
+            syntax_value_input,
+        });
+        self.spawn_field_inputs(window, cx);
+        self.apply_customizer_preview(cx);
+        cx.notify();
+    }
+
+    /// REQ-004 entry point — the Themes picker's `Edit` on a user row.
+    /// A vanished file (deleted between the rescan and the click)
+    /// toasts instead of opening.
+    pub(crate) fn edit_theme(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        match theme_manage::rescan(&dir)
+            .themes
+            .into_iter()
+            .find(|t| t.id == id)
+        {
+            Some(theme) => self.open_customizer(theme, dir, window, cx),
+            None => self.show_toast(format!("no theme file for id {id:?}"), cx),
+        }
+    }
+
+    /// REQ-003 entry point — `Duplicate & Edit` on a built-in: the
+    /// built-in stays pristine, the unique user copy
+    /// ([`theme_manage::duplicate_builtin`]'s collision rule) opens in
+    /// the customizer.
+    pub(crate) fn duplicate_and_edit_builtin(
+        &mut self,
+        kind: VariantKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        match theme_manage::duplicate_builtin(&dir, kind) {
+            Ok(theme) => self.open_customizer(theme, dir, window, cx),
+            Err(err) => self.show_toast(err.to_string(), cx),
+        }
+    }
+
+    /// REQ-004 entry point — the Settings panel's `Customize…` row:
+    /// the committed user theme opens directly; the built-in goes
+    /// through `Duplicate & Edit` (a built-in has no file to edit).
+    pub(crate) fn customize_active_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let variant = editor_theme::active_variant(cx);
+        let id = crate::theme::active_theme_id(variant);
+        if id.starts_with("builtin-") {
+            self.duplicate_and_edit_builtin(variant, window, cx);
+        } else {
+            self.edit_theme(id, window, cx);
+        }
+    }
+
+    /// Design §2 Cancel: restore the slot and the mode exactly as they
+    /// stood at open — zero disk writes, zero `theme-state.toml`
+    /// writes. The inputs die with the state.
+    pub(crate) fn cancel_customizer(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.theme_customizer.take() else {
+            return;
+        };
+        crate::theme::set_active_user_theme(state.slot_at_open);
+        let mode = match state.variant_at_open {
+            VariantKind::Light => ThemeMode::Light,
+            VariantKind::Dark => ThemeMode::Dark,
+        };
+        gpui_component::Theme::change(mode, None, cx);
+        editor_theme::apply_active_editor_theme(cx);
+        cx.notify();
+    }
+
+    /// The panel's variant switcher: switches which mood the draft edits
+    /// **and** what the app live-previews (the document repaints in the
+    /// new mood without a `theme-state.toml` write), then re-syncs every
+    /// input to the new variant's effective values.
+    pub(crate) fn set_edit_variant(
+        &mut self,
+        kind: VariantKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return;
+            };
+            if state.edit_variant == kind {
+                return;
+            }
+            state.edit_variant = kind;
+            state.message = None;
+        }
+        self.apply_customizer_preview(cx);
+        self.resync_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// The live-preview half of every mutation (design §2): the slot
+    /// holds the draft and every window repaints — no disk write, no
+    /// state write. The mode follows `edit_variant` so the panel's
+    /// variant switcher previews that mood on the document.
+    fn apply_customizer_preview(&mut self, cx: &mut Context<Self>) {
+        let (draft, variant) = match self.theme_customizer.as_ref() {
+            Some(state) => (state.draft.clone(), state.edit_variant),
+            None => return,
+        };
+        let mode = match variant {
+            VariantKind::Light => ThemeMode::Light,
+            VariantKind::Dark => ThemeMode::Dark,
+        };
+        crate::theme::set_active_user_theme(Some(draft));
+        gpui_component::Theme::change(mode, None, cx);
+        editor_theme::apply_active_editor_theme(cx);
+        cx.notify();
+    }
+
+    /// Applies one field's raw input text to the draft and live-previews
+    /// it. `Err` = the value did not apply (invalid color/number) — the
+    /// subscription surfaces it inline on Enter/Blur; the `Change`
+    /// subscription ignores it silently while the user is mid-typing.
+    pub(crate) fn apply_field(
+        &mut self,
+        field_id: &str,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return Err("the customizer is closed".to_string());
+            };
+            if field_id == "name" {
+                state.draft.name = raw.trim().to_string();
+                state.dirty = true;
+                Ok(())
+            } else if let Some(key) = field_id.strip_prefix("typography:") {
+                match key {
+                    "body_font" | "heading_font" | "mono_font" => {
+                        apply_typography_field(&mut state.draft, key, trim_to_none(raw));
+                        state.dirty = true;
+                        Ok(())
+                    }
+                    "body_size_px" | "line_height" => match normalize_number(raw) {
+                        Ok(Some(value)) => {
+                            apply_typography_field(&mut state.draft, key, Some(value));
+                            state.dirty = true;
+                            Ok(())
+                        }
+                        Ok(None) => {
+                            apply_typography_field(&mut state.draft, key, None);
+                            state.dirty = true;
+                            Ok(())
+                        }
+                        Err(message) => Err(message),
+                    },
+                    _ => Ok(()),
+                }
+            } else if let Some(key) = field_id.strip_prefix("meta:") {
+                apply_meta_field(&mut state.draft, key, trim_to_none(raw));
+                state.dirty = true;
+                Ok(())
+            } else {
+                let Some((block_id, key)) = field_id.split_once(':') else {
+                    return Err(format!("unknown field {field_id:?}"));
+                };
+                let Some(block) = ColorBlock::from_id(block_id) else {
+                    return Err(format!("unknown color block {block_id:?}"));
+                };
+                match normalize_color(raw) {
+                    Ok(value) => {
+                        apply_color_override(
+                            &mut state.draft,
+                            state.edit_variant,
+                            block,
+                            key,
+                            value,
+                        );
+                        state.dirty = true;
+                        Ok(())
+                    }
+                    Err(message) => Err(message),
+                }
+            }
+        };
+        if result.is_ok() {
+            self.apply_customizer_preview(cx);
+        }
+        result
+    }
+
+    /// The test seam for one color edit (the subscription routes
+    /// through the same path): empty clears the override, a bare hex
+    /// gains its `#`, invalid input is `Err`.
+    #[cfg(test)]
+    pub(crate) fn set_draft_color(
+        &mut self,
+        block: ColorBlock,
+        key: &str,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let field_id = format!("{}:{key}", block.id());
+        self.apply_field(&field_id, raw, cx)
+    }
+
+    /// The test seam for one `[typography]` edit.
+    #[cfg(test)]
+    pub(crate) fn set_draft_typography(
+        &mut self,
+        field: &str,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_field(&format!("typography:{field}"), raw, cx)
+    }
+
+    /// The test seam for one `[meta]` edit (the UI goes through
+    /// [`apply_field`](Self::apply_field)'s `meta:<key>` ids).
+    #[cfg(test)]
+    pub(crate) fn set_draft_meta(
+        &mut self,
+        field: &str,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_field(&format!("meta:{field}"), raw, cx)
+    }
+
+    /// The test seam for the theme name edit.
+    #[cfg(test)]
+    pub(crate) fn set_draft_name(
+        &mut self,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_field("name", raw, cx)
+    }
+
+    /// The syntax section's add row: validates the pair, writes the
+    /// override into the draft, clears both inputs, and live-previews.
+    pub(crate) fn commit_syntax_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (key, value) = {
+            let Some(state) = self.theme_customizer.as_ref() else {
+                return;
+            };
+            (
+                state.syntax_key_input.read(cx).value().to_string(),
+                state.syntax_value_input.read(cx).value().to_string(),
+            )
+        };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            self.set_customizer_message("the syntax key must not be empty".to_string(), cx);
+            return;
+        }
+        let normalized = match normalize_color(&value) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                self.set_customizer_message("the syntax color must not be empty".to_string(), cx);
+                return;
+            }
+            Err(message) => {
+                self.set_customizer_message(message, cx);
+                return;
+            }
+        };
+        {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return;
+            };
+            apply_color_override(
+                &mut state.draft,
+                state.edit_variant,
+                ColorBlock::Syntax,
+                &key,
+                Some(normalized),
+            );
+            state.dirty = true;
+            state.message = None;
+        }
+        let key_input = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.syntax_key_input.clone());
+        let value_input = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.syntax_value_input.clone());
+        if let Some(input) = key_input {
+            input.update(cx, |state, state_cx| {
+                state.set_value(String::new(), window, state_cx)
+            });
+        }
+        if let Some(input) = value_input {
+            input.update(cx, |state, state_cx| {
+                state.set_value(String::new(), window, state_cx)
+            });
+        }
+        self.apply_customizer_preview(cx);
+        // The added key needs its own input row (spawn skips existing
+        // ids and subscribes the new one).
+        self.spawn_field_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Design §2 Save: validate → schema upgrade → serialize → atomic
+    /// write → record the hash → `original = draft`, `dirty = false` →
+    /// commit the active theme (repaint + `theme-state.toml`). Validation
+    /// errors block the write and surface inline; contrast/font warnings
+    /// never do (REQ-010).
+    pub(crate) fn save_customizer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (id, dir, text) = {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return Err("the customizer is closed".to_string());
+            };
+            if state.draft.name.trim().is_empty() {
+                let message = "name must not be empty".to_string();
+                state.message = Some(message.clone());
+                cx.notify();
+                return Err(message);
+            }
+            // The v2 upgrade runs **before** validation: a `schema = 1`
+            // file that gains its first `[typography]`/`[meta]` edit is
+            // a valid v2 theme, and `theme::validate` would otherwise
+            // reject the v2 fields on the stale `schema = 1`.
+            upgrade_schema_to_v2(&mut state.draft);
+            let errors = theme::validate(&state.draft);
+            if !errors.is_empty() {
+                state.message = Some(errors.join("; "));
+                cx.notify();
+                return Err(errors.join("; "));
+            }
+            let text = toml::to_string(&state.draft).map_err(|err| format!("serialize: {err}"))?;
+            let dir = state
+                .file_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (state.theme_id.clone(), dir, text)
+        };
+        if let Err(err) = theme_manage::write_theme_atomic(&dir, &id, &text) {
+            let message = err.to_string();
+            self.set_customizer_message(message.clone(), cx);
+            return Err(message);
+        }
+        {
+            let Some(state) = self.theme_customizer.as_mut() else {
+                return Ok(());
+            };
+            state.last_saved_hash = Some(sha256_hex(text.as_bytes()));
+            state.original = state.draft.clone();
+            state.dirty = false;
+            state.external_conflict = None;
+            state.message = Some(format!("Saved {id}"));
+        }
+        // The commit: the slot holds the saved draft, the #91
+        // `refresh_theme` contract repaints every window and persists
+        // `theme-state.toml` (the acceptance criterion "persists across
+        // restarts").
+        if let Some(draft) = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.draft.clone())
+        {
+            crate::theme::set_active_user_theme(Some(draft));
+        }
+        self.refresh_theme(cx);
+        // The Settings panel's theme list follows a renamed theme.
+        if self.settings_open {
+            if let Some(dir) = theme_manage::themes_dir() {
+                self.settings_themes = theme_manage::rescan(&dir).themes;
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// REQ-004 — `Open Themes Folder`: create the directory when absent
+    /// and reveal it with the OS default handler.
+    pub(crate) fn open_themes_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        if let Err(err) = fs::create_dir_all(&dir) {
+            self.show_toast(format!("cannot create the themes dir: {err}"), cx);
+            return;
+        }
+        open_path_with_default_app(&dir);
+    }
+
+    /// REQ-004 — `Open in External Editor`: open the committed theme's
+    /// file with the OS default handler. The built-in has no file, so
+    /// the established built-in-edit path runs first (`Duplicate &
+    /// Edit`'s duplicate) and the fresh copy opens.
+    pub(crate) fn open_theme_file_externally(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = theme_manage::themes_dir() else {
+            self.show_toast("theme directory unavailable", cx);
+            return;
+        };
+        let variant = editor_theme::active_variant(cx);
+        let id = crate::theme::active_theme_id(variant);
+        let mut path = theme_manage::theme_file_path(&dir, &id);
+        if !path.is_file() {
+            match theme_manage::duplicate_builtin(&dir, variant) {
+                Ok(theme) => path = theme_manage::theme_file_path(&dir, &theme.id),
+                Err(err) => {
+                    self.show_toast(err.to_string(), cx);
+                    return;
+                }
+            }
+        }
+        open_path_with_default_app(&path);
+    }
+
+    /// Sets the inline message line (the save/validation/error row).
+    fn set_customizer_message(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.message = Some(message);
+        }
+        cx.notify();
+    }
+
+    /// Spawns one [`InputState`] per field id (static fields + the
+    /// union of both variants' resolved syntax keys), seeds each with
+    /// the effective display value, and subscribes it to the draft.
+    fn spawn_field_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut field_ids = static_field_ids();
+        let mut syntax_keys: BTreeSet<String> = BTreeSet::new();
+        if let Some(state) = self.theme_customizer.as_ref() {
+            for kind in [VariantKind::Light, VariantKind::Dark] {
+                syntax_keys.extend(state.draft.resolve(kind).syntax.0.keys().cloned());
+            }
+        }
+        field_ids.extend(syntax_keys.iter().map(|key| format!("syntax:{key}")));
+        for field_id in field_ids {
+            let exists = self
+                .theme_customizer
+                .as_ref()
+                .is_some_and(|state| state.inputs.contains_key(&field_id));
+            if exists {
+                continue;
+            }
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let value = match self.theme_customizer.as_ref() {
+                Some(state) => field_value_for(&state.draft, state.edit_variant, &field_id),
+                None => String::new(),
+            };
+            input.update(cx, |state, state_cx| {
+                state.set_value(value, window, state_cx)
+            });
+            self.subscribe_field(&input, field_id.clone(), window, cx);
+            if let Some(state) = self.theme_customizer.as_mut() {
+                state.inputs.insert(field_id, input);
+            }
+        }
+    }
+
+    /// One field's subscription (the folder-menu inline-input pattern):
+    /// the emitter-identity guard drops events from inputs a variant
+    /// switch or a re-open replaced. `Change` applies live and ignores
+    /// mid-typing errors silently; Enter/Blur surface them inline.
+    fn subscribe_field(
+        &mut self,
+        input: &Entity<InputState>,
+        field_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            input,
+            window,
+            move |this, emitter, ev: &InputEvent, _window, cx| {
+                let stale = this
+                    .theme_customizer
+                    .as_ref()
+                    .and_then(|state| state.inputs.get(&field_id))
+                    .map(|current| current.entity_id())
+                    != Some(emitter.entity_id());
+                if stale {
+                    return;
+                }
+                let text = emitter.read(cx).value().to_string();
+                match ev {
+                    InputEvent::Change => {
+                        let _ = this.apply_field(&field_id, &text, cx);
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        if let Err(message) = this.apply_field(&field_id, &text, cx) {
+                            this.set_customizer_message(message, cx);
+                        }
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// Re-seeds every input from the live state (the variant switcher
+    /// changes the effective values behind every field).
+    fn resync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let updates: Vec<(Entity<InputState>, String)> = match self.theme_customizer.as_ref() {
+            Some(state) => state
+                .inputs
+                .iter()
+                .map(|(field_id, input)| {
+                    (
+                        input.clone(),
+                        field_value_for(&state.draft, state.edit_variant, field_id),
+                    )
+                })
+                .collect(),
+            None => return,
+        };
+        for (input, value) in updates {
+            input.update(cx, |state, state_cx| {
+                state.set_value(value, window, state_cx)
+            });
+        }
+    }
+
+    /// Issue #148: the right-side panel (design §2/§3 layout) — the
+    /// settings panel's in-flow pattern: a fixed column beside the
+    /// document, no backdrop. Every row is a `debug_selector` probe.
+    pub(crate) fn customizer_panel(&self, cx: &App) -> AnyElement {
+        let Some(state) = self.theme_customizer.as_ref() else {
+            return div().id("theme-customizer-none").into_any_element();
+        };
+        let c = self.theme_colors;
+        let resolved = state.draft.resolve(state.edit_variant);
+        let errors = state.validation_errors();
+        let mut contrast = state.contrast_warnings();
+        contrast
+            .extend(state.font_warnings(&|name| markdown_render::family_is_installed(cx, name)));
+
+        let save_entity = self.entity.clone();
+        let cancel_entity = self.entity.clone();
+
+        let mut panel = div()
+            .id("theme-customizer-panel")
+            .debug_selector(|| "theme-customizer-panel".to_string())
+            .flex_none()
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .px_2()
+            .py_2()
+            .border_l_1()
+            .border_color(rgb(c.hairline))
+            .bg(rgb(c.panel_bg))
+            .text_color(rgb(c.ink));
+
+        // ----- Header: the edited theme + the dirty marker -----
+        panel = panel.child(
+            div()
+                .id("theme-customizer-title")
+                .debug_selector(|| "theme-customizer-title".to_string())
+                .px_2()
+                .pb(px(4.))
+                .text_sm()
+                .child(format!(
+                    "Customize: {}{}",
+                    state.draft.name,
+                    if state.dirty { " •" } else { "" }
+                )),
+        );
+
+        // ----- The variant switcher (REQ-003: toggleable inside the panel) -----
+        let mut variant_row = div()
+            .id("theme-customizer-variant-row")
+            .debug_selector(|| "theme-customizer-variant-row".to_string())
+            .flex()
+            .flex_row()
+            .px_2()
+            .pb(px(4.))
+            .gap(px(4.));
+        for kind in [VariantKind::Light, VariantKind::Dark] {
+            let active = state.edit_variant == kind;
+            let variant_entity = self.entity.clone();
+            variant_row = variant_row.child(customizer_button(
+                format!("theme-customizer-variant-{}", kind.as_str()),
+                kind.as_str(),
+                active,
+                &c,
+                Box::new(move |window, cx| {
+                    variant_entity.update(cx, |this, cx| this.set_edit_variant(kind, window, cx))
+                }),
+            ));
+        }
+        panel = panel.child(variant_row);
+
+        // ----- Save / Cancel (design §2) -----
+        let mut action_row = div()
+            .id("theme-customizer-actions")
+            .debug_selector(|| "theme-customizer-actions".to_string())
+            .flex()
+            .flex_row()
+            .px_2()
+            .pb(px(4.))
+            .gap(px(4.));
+        action_row = action_row.child(customizer_button(
+            "theme-customizer-save".to_string(),
+            "Save",
+            true,
+            &c,
+            Box::new(move |_, cx| {
+                save_entity.update(cx, |this, cx| {
+                    // Errors surface inline (`state.message`); the
+                    // button has nowhere else to report them.
+                    this.save_customizer(cx).ok();
+                })
+            }),
+        ));
+        action_row = action_row.child(customizer_button(
+            "theme-customizer-cancel".to_string(),
+            "Cancel",
+            false,
+            &c,
+            Box::new(move |_, cx| cancel_entity.update(cx, |this, cx| this.cancel_customizer(cx))),
+        ));
+        panel = panel.child(action_row);
+
+        // ----- The inline message line -----
+        if let Some(message) = &state.message {
+            panel = panel.child(
+                div()
+                    .id("theme-customizer-message")
+                    .debug_selector(|| "theme-customizer-message".to_string())
+                    .px_3()
+                    .py(px(2.))
+                    .text_xs()
+                    .text_color(rgb(c.accent))
+                    .child(message.clone()),
+            );
+        }
+
+        // ----- Warnings (REQ-010: non-blocking, never gate Save) -----
+        for (index, warning) in contrast.iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .id(format!("theme-customizer-warning-{index}"))
+                    .debug_selector(move || format!("theme-customizer-warning-{index}"))
+                    .px_3()
+                    .py(px(1.))
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(warning.clone()),
+            );
+        }
+
+        // ----- Validation errors (block Save only) -----
+        for (index, error) in errors.iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .id(format!("theme-customizer-error-{index}"))
+                    .debug_selector(move || format!("theme-customizer-error-{index}"))
+                    .px_3()
+                    .py(px(1.))
+                    .text_xs()
+                    .text_color(rgb(0xe06c75))
+                    .child(error.clone()),
+            );
+        }
+
+        // ----- Typography (REQ-003: [typography] controls) -----
+        panel = panel.child(customizer_section("Typography", &c));
+        for (key, label) in TYPOGRAPHY_TEXT_KEYS
+            .iter()
+            .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
+        {
+            let field_id = format!("typography:{key}");
+            panel = panel.child(self.customizer_text_row(&field_id, label, &c));
+        }
+
+        // ----- Meta (REQ-003: [meta] controls) -----
+        panel = panel.child(customizer_section("Details", &c));
+        panel = panel.child(self.customizer_text_row("name", "Display name", &c));
+        for (key, label) in META_KEYS.iter() {
+            let field_id = format!("meta:{key}");
+            panel = panel.child(self.customizer_text_row(&field_id, label, &c));
+        }
+
+        // ----- The four color blocks -----
+        for block in [
+            ColorBlock::Preview,
+            ColorBlock::Chrome,
+            ColorBlock::Editor,
+            ColorBlock::Syntax,
+        ] {
+            panel = panel.child(customizer_section(block.label(), &c));
+            let keys: &[(&str, &str)] = match block {
+                ColorBlock::Preview => &PREVIEW_KEYS,
+                ColorBlock::Chrome => &CHROME_KEYS,
+                ColorBlock::Editor => &EDITOR_KEYS,
+                ColorBlock::Syntax => &[],
+            };
+            for (key, label) in keys {
+                let field_id = format!("{}:{key}", block.id());
+                let value = field_value_for(&state.draft, state.edit_variant, &field_id);
+                let swatch = theme::parse_hex_color(&value);
+                panel = panel.child(self.customizer_color_row(&field_id, label, swatch, &c));
+            }
+            if block == ColorBlock::Syntax {
+                // The open-ended map: one row per resolved key plus the
+                // add row at the bottom.
+                for key in resolved.syntax.0.keys() {
+                    let field_id = format!("syntax:{key}");
+                    let value = field_value_for(&state.draft, state.edit_variant, &field_id);
+                    let swatch = theme::parse_hex_color(&value);
+                    panel = panel.child(self.customizer_color_row(&field_id, key, swatch, &c));
+                }
+                let add_entity = self.entity.clone();
+                let add_row = div()
+                    .id("theme-customizer-syntax-add")
+                    .debug_selector(|| "theme-customizer-syntax-add".to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px_2()
+                    .py(px(2.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("theme-customizer-syntax-key")
+                            .w(px(120.))
+                            .child(Input::new(&state.syntax_key_input).w_full()),
+                    )
+                    .child(
+                        div()
+                            .id("theme-customizer-syntax-value")
+                            .w(px(90.))
+                            .child(Input::new(&state.syntax_value_input).w_full()),
+                    )
+                    .child(customizer_button(
+                        "theme-customizer-syntax-add-button".to_string(),
+                        "Add",
+                        false,
+                        &c,
+                        Box::new(move |window, cx| {
+                            add_entity.update(cx, |this, cx| this.commit_syntax_add(window, cx))
+                        }),
+                    ));
+                panel = panel.child(add_row);
+            }
+        }
+
+        panel.into_any_element()
+    }
+
+    /// One label + input row for a text/number field.
+    fn customizer_text_row(&self, field_id: &str, label: &str, c: &ThemeColors) -> AnyElement {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(field_id))
+        else {
+            return div()
+                .id(format!("theme-customizer-row-{field_id}"))
+                .into_any_element();
+        };
+        let input = input.clone();
+        div()
+            .id(format!("theme-customizer-row-{field_id}"))
+            .debug_selector(move || format!("theme-customizer-row-{field_id}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py(px(2.))
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(c.ink))
+                    .child(label.to_string()),
+            )
+            .child(div().w(px(140.)).child(Input::new(&input).w_full()))
+            .into_any_element()
+    }
+
+    /// One label + swatch + hex input row for a color field.
+    fn customizer_color_row(
+        &self,
+        field_id: &str,
+        label: &str,
+        swatch_color: Option<u32>,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(field_id))
+        else {
+            return div()
+                .id(format!("theme-customizer-row-{field_id}"))
+                .into_any_element();
+        };
+        let input = input.clone();
+        let selector = format!("theme-customizer-row-{field_id}");
+        let mut swatch = div()
+            .id(format!("theme-customizer-swatch-{field_id}"))
+            .w(px(12.))
+            .h(px(12.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.control_border));
+        if let Some(value) = swatch_color {
+            swatch = swatch.bg(rgb(value));
+        }
+        div()
+            .id(selector.clone())
+            .debug_selector(move || selector.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .px_2()
+            .py(px(2.))
+            .gap(px(4.))
+            .child(swatch)
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(c.ink))
+                    .child(label.to_string()),
+            )
+            .child(div().w(px(90.)).child(Input::new(&input).w_full()))
+            .into_any_element()
+    }
+}
+
+/// Parses a numeric field's raw text: empty clears, otherwise `f32`
+/// (range violations are `validate`'s job at Save time, not here — the
+/// live preview must keep working while the value is fixed).
+fn normalize_number(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<f32>() {
+        Ok(_) => Ok(Some(trimmed.to_string())),
+        Err(_) => Err(format!("invalid number {trimmed:?}")),
+    }
+}
+
+/// One muted section label (the settings panel's pattern).
+fn customizer_section(label: &str, c: &ThemeColors) -> AnyElement {
+    div()
+        .id(format!("theme-customizer-section-{label}"))
+        .px_2()
+        .pt(px(8.))
+        .pb(px(2.))
+        .text_xs()
+        .text_color(rgb(c.muted))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+/// One panel button — the primary (Save) takes the accent fill, the
+/// rest carry the control border (the picker action buttons' pattern).
+fn customizer_button(
+    id: String,
+    label: &str,
+    primary: bool,
+    colors: &ThemeColors,
+    on_click: Box<dyn Fn(&mut Window, &mut App)>,
+) -> AnyElement {
+    let selector = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .px_2()
+        .py(px(2.))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(colors.control_border))
+        .text_xs()
+        .cursor_pointer()
+        .when(primary, |button| {
+            button.bg(rgb(colors.accent)).text_color(rgb(0xffffff))
+        })
+        .when(!primary, |button| {
+            button.hover(|style| style.bg(rgb(colors.hover_wash)))
+        })
+        .child(label.to_string())
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    // Import by name — no `use super::*;`: the parent's `use super::*;`
+    // (app.rs → `gpui::*`) re-exports gpui's `test` attribute macro,
+    // and a glob here would make every plain `#[test]` resolve back to
+    // `#[gpui::test]` (the headless_tests.rs import-rule rationale).
+    use super::{
+        CHROME_KEYS, ColorBlock, EDITOR_KEYS, PREVIEW_KEYS, apply_color_override, apply_meta_field,
+        apply_typography_field, color_field_ids, field_value_for, normalize_color, resolved_colors,
+        sha256_hex, static_field_ids, upgrade_schema_to_v2,
+    };
+    use crate::theme::{self, Meta, SCHEMA_V2, Theme, Typography, VariantKind};
+
+    /// A minimal schema-1 theme with one light chrome override.
+    fn base_theme() -> Theme {
+        Theme::from_toml(
+            "schema = 1\nid = \"t\"\nname = \"T\"\n\n[light]\n\n[light.chrome]\naccent = \"#111111\"\n",
+        )
+        .expect("valid fixture")
+    }
+
+    #[test]
+    fn upgrade_schema_only_when_v2_fields_present() {
+        let mut plain = base_theme();
+        upgrade_schema_to_v2(&mut plain);
+        assert_eq!(plain.schema, 1);
+
+        let mut with_typography = base_theme();
+        with_typography.typography = Some(Typography {
+            body_font: Some("Inter".to_string()),
+            ..Default::default()
+        });
+        upgrade_schema_to_v2(&mut with_typography);
+        assert_eq!(with_typography.schema, 2);
+
+        let mut with_meta = base_theme();
+        with_meta.meta = Some(Meta::default());
+        upgrade_schema_to_v2(&mut with_meta);
+        assert_eq!(with_meta.schema, 2);
+
+        let mut already_v2 = base_theme();
+        already_v2.schema = SCHEMA_V2;
+        upgrade_schema_to_v2(&mut already_v2);
+        assert_eq!(already_v2.schema, 2);
+    }
+
+    #[test]
+    fn normalize_color_forms() {
+        assert_eq!(
+            normalize_color("#2E3440").unwrap(),
+            Some("#2e3440".to_string())
+        );
+        assert_eq!(
+            normalize_color(" 2e3440 ").unwrap(),
+            Some("#2e3440".to_string())
+        );
+        assert_eq!(normalize_color("").unwrap(), None);
+        assert_eq!(normalize_color("   ").unwrap(), None);
+        assert!(normalize_color("not-a-color").is_err());
+        assert!(normalize_color("#12345").is_err());
+    }
+
+    #[test]
+    fn sha256_hex_matches_the_known_vector() {
+        let digest = sha256_hex(b"abc");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn color_override_roundtrip_and_variant_isolation() {
+        let mut draft = base_theme();
+        apply_color_override(
+            &mut draft,
+            VariantKind::Dark,
+            ColorBlock::Chrome,
+            "accent",
+            Some("#ff0000".to_string()),
+        );
+        // The dark override landed; the light variant is untouched.
+        let dark = draft.dark.as_ref().expect("dark variant created");
+        let dark_chrome = dark.chrome.as_ref().expect("dark chrome created");
+        assert_eq!(dark_chrome.accent.as_deref(), Some("#ff0000"));
+        let light = draft.light.as_ref().expect("light variant kept");
+        let light_chrome = light.chrome.as_ref().expect("light chrome kept");
+        assert_eq!(light_chrome.accent.as_deref(), Some("#111111"));
+
+        // The resolved map shows the override for dark and the built-in
+        // elsewhere; clearing falls back.
+        let resolved = draft.resolve(VariantKind::Dark);
+        let map = resolved_colors(&resolved, ColorBlock::Chrome);
+        assert_eq!(map.get("accent").map(String::as_str), Some("#ff0000"));
+        apply_color_override(
+            &mut draft,
+            VariantKind::Dark,
+            ColorBlock::Chrome,
+            "accent",
+            None,
+        );
+        let resolved = draft.resolve(VariantKind::Dark);
+        let map = resolved_colors(&resolved, ColorBlock::Chrome);
+        assert_ne!(map.get("accent").map(String::as_str), Some("#ff0000"));
+    }
+
+    #[test]
+    fn syntax_and_typography_and_meta_overrides() {
+        let mut draft = base_theme();
+        apply_color_override(
+            &mut draft,
+            VariantKind::Light,
+            ColorBlock::Syntax,
+            "keyword",
+            Some("#abcdef".to_string()),
+        );
+        apply_typography_field(&mut draft, "body_font", Some("Inter".to_string()));
+        apply_typography_field(&mut draft, "body_size_px", Some("18".to_string()));
+        apply_meta_field(&mut draft, "author", Some("Jane".to_string()));
+
+        let syntax = draft.light.as_ref().unwrap().syntax.as_ref().unwrap();
+        assert_eq!(syntax.0.get("keyword").map(String::as_str), Some("#abcdef"));
+        let typography = draft.typography.as_ref().unwrap();
+        assert_eq!(typography.body_font.as_deref(), Some("Inter"));
+        assert_eq!(typography.body_size_px, Some(18.0));
+        assert_eq!(draft.meta.as_ref().unwrap().author.as_deref(), Some("Jane"));
+        // validate accepts the upgraded draft.
+        upgrade_schema_to_v2(&mut draft);
+        assert!(theme::validate(&draft).is_empty());
+    }
+
+    #[test]
+    fn key_tables_and_field_ids_are_complete() {
+        assert_eq!(PREVIEW_KEYS.len(), 12);
+        assert_eq!(CHROME_KEYS.len(), 13);
+        assert_eq!(EDITOR_KEYS.len(), 8);
+        let preview = color_field_ids(ColorBlock::Preview);
+        assert_eq!(preview.len(), 12);
+        assert!(preview.contains(&"preview:bg".to_string()));
+        let chrome = color_field_ids(ColorBlock::Chrome);
+        assert!(chrome.contains(&"chrome:active_line_number".to_string()) == false);
+        assert!(chrome.contains(&"chrome:muted".to_string()));
+        let editor = color_field_ids(ColorBlock::Editor);
+        assert!(editor.contains(&"editor:active_line_number".to_string()));
+        // The static id list carries name + 5 typography + 3 meta + 33 colors.
+        assert_eq!(static_field_ids().len(), 1 + 5 + 3 + 33);
+    }
+
+    #[test]
+    fn field_value_reads_draft_and_defaults() {
+        let draft = base_theme();
+        assert_eq!(field_value_for(&draft, VariantKind::Light, "name"), "T");
+        assert_eq!(
+            field_value_for(&draft, VariantKind::Light, "typography:body_size_px"),
+            theme::DEFAULT_BODY_SIZE_PX.to_string()
+        );
+        assert_eq!(
+            field_value_for(&draft, VariantKind::Light, "typography:line_height"),
+            theme::DEFAULT_LINE_HEIGHT.to_string()
+        );
+        assert_eq!(
+            field_value_for(&draft, VariantKind::Light, "meta:author"),
+            ""
+        );
+        assert_eq!(
+            field_value_for(&draft, VariantKind::Light, "chrome:accent"),
+            "#111111",
+            "the light override shows for the light variant"
+        );
+        // The same override is not visible through the dark variant.
+        assert_ne!(
+            field_value_for(&draft, VariantKind::Dark, "chrome:accent"),
+            "#111111"
+        );
+    }
+}
