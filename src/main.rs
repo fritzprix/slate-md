@@ -45,6 +45,7 @@ mod theme_github;
 mod theme_manage;
 mod theme_presets;
 mod theme_state;
+mod theme_watch;
 mod ui_state;
 mod view_mode;
 mod workspace;

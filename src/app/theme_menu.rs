@@ -336,8 +336,9 @@ impl SlateApp {
 
     /// Replaces the menu's scanned lists from a fresh rescan (issue #91
     /// item 8 — every management action ends here except selection).
-    /// `pub(crate)` for issue #149: the GitHub install and update
-    /// flows end in a rescan like every other management action.
+    /// `pub(crate)` for issues #149 and #150: the GitHub install and
+    /// update flows and the theme watcher's hot-reload end in a rescan
+    /// like every other management action.
     pub(crate) fn rescan_themes(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             return;

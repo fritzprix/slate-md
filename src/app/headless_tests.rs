@@ -44,6 +44,7 @@ use crate::theme::{self, VariantKind};
 use crate::theme_github::{GitHubError, HttpResponse, HttpTransport};
 use crate::theme_manage;
 use crate::theme_state::{THEME_STATE_FILE, ThemeState};
+use crate::theme_watch::{WATCH_DEBOUNCE, WatchEvent, WatchEventKind};
 use crate::ui_state::{UI_STATE_FILE, UiState};
 use crate::view_mode::ViewMode;
 use crate::{
@@ -6941,6 +6942,341 @@ fn set_edit_variant(app: &Entity<SlateApp>, kind: VariantKind, cx: &mut VisualTe
     });
 }
 
+// ----- Issue #150 helpers: hot-reload & conflict (design §3) ----------
+
+/// Issue #150: the customizer's conflict-banner presence.
+fn customizer_conflict(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<bool> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.external_conflict.is_some())
+    })
+}
+
+/// Issue #150: the customizer draft's light chrome accent.
+fn customizer_draft_accent(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.draft.light.as_ref())
+            .and_then(|variant| variant.chrome.as_ref())
+            .and_then(|chrome| chrome.accent.clone())
+    })
+}
+
+/// Issue #150: the active user-theme slot's light chrome accent.
+fn slot_accent(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, _| theme::active_user_theme())
+        .and_then(|slot| slot.light)
+        .and_then(|variant| variant.chrome)
+        .and_then(|chrome| chrome.accent)
+}
+
+/// Issue #150: inject one watcher event through the test seam.
+fn inject_watch_event(app: &Entity<SlateApp>, event: WatchEvent, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, _shell_cx| {
+            shell.inject_theme_watch_event(event)
+        })
+    });
+}
+
+/// Issue #150: advance past the pump's debounce window twice — the
+/// first pass processes the queued events, the second proves a
+/// coalesced burst does not loop (an empty channel changes nothing).
+fn pump_theme_watch(cx: &mut VisualTestContext) {
+    cx.background_executor
+        .advance_clock(WATCH_DEBOUNCE + Duration::from_millis(50));
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(WATCH_DEBOUNCE + Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+/// Issue #150: run the real **Keep My Edits** handler.
+fn keep_my_edits(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, shell_cx| shell.keep_my_edits(shell_cx)));
+}
+
+/// Issue #150: run the real **Reload from Disk** handler.
+fn reload_from_disk(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.reload_from_disk(window, shell_cx)
+        })
+    });
+}
+
+/// Issue #150 / REQ-005: an external edit to the active theme file
+/// hot-reloads the running app — and not before the debounce window
+/// has passed.
+#[gpui::test]
+fn theme_watch_external_edit_hot_reloads_active_theme_after_debounce(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    // The user theme serves the active slot.
+    let original = theme::Theme::from_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+    cx.update(|_, _| theme::set_active_user_theme(Some(original)));
+    assert_eq!(slot_accent(cx), Some("#2e3440".to_string()));
+
+    // An external editor saves new content; the watcher reports it.
+    fs::write(&path, theme_fixture("nord", "Nord", "#88c0d0")).unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Changed,
+            path: path.clone(),
+        },
+        cx,
+    );
+
+    // Inside the debounce window: nothing has happened yet.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(slot_accent(cx), Some("#2e3440".to_string()));
+
+    // Past the window: the new content is applied and repainted.
+    cx.background_executor
+        .advance_clock(WATCH_DEBOUNCE + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(slot_accent(cx), Some("#88c0d0".to_string()));
+    assert!(
+        cx.update(|_, app_cx| app.read(app_cx).toast.clone())
+            .is_none(),
+        "a valid external edit toasts nothing"
+    );
+}
+
+/// Issue #150 / REQ-005: saving from the in-app customizer never
+/// triggers a false conflict banner or a reload loop — the app's own
+/// write echoes back as watcher events and the self-write filter
+/// absorbs them.
+#[gpui::test]
+fn theme_watch_customizer_save_never_raises_a_false_conflict(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#88c0d0", cx).unwrap();
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+
+    save_customizer(&app, cx).expect("the save commits");
+
+    // The app's own write reaches the watcher as an event — twice,
+    // since one save can produce modify + attribute events.
+    let event = WatchEvent {
+        kind: WatchEventKind::Changed,
+        path: path.clone(),
+    };
+    inject_watch_event(&app, event.clone(), cx);
+    inject_watch_event(&app, event, cx);
+    pump_theme_watch(cx);
+
+    assert_eq!(
+        customizer_conflict(&app, cx),
+        Some(false),
+        "no false conflict banner"
+    );
+    assert_eq!(
+        customizer_state(&app, cx),
+        Some(("nord".to_string(), false)),
+        "the draft stayed clean — no reload loop"
+    );
+    assert_eq!(
+        customizer_draft_accent(&app, cx),
+        Some("#88c0d0".to_string())
+    );
+    assert!(
+        fs::read_to_string(&path).unwrap().contains("#88c0d0"),
+        "the save landed on disk"
+    );
+}
+
+/// Issue #150 / REQ-005: an externally introduced syntax/schema error
+/// keeps the last valid theme rendered and toasts the parser's
+/// field/line details — the UI never blanks.
+#[gpui::test]
+fn theme_watch_invalid_external_edit_keeps_last_valid_and_toasts(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let original = theme::Theme::from_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+    cx.update(|_, _| theme::set_active_user_theme(Some(original)));
+
+    // A broken edit lands on disk.
+    fs::write(&path, "schema = 1\nid = \"nord\"\n[light\nbroken = =\n").unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Changed,
+            path: path.clone(),
+        },
+        cx,
+    );
+    pump_theme_watch(cx);
+
+    // The last valid theme stays applied.
+    assert_eq!(slot_accent(cx), Some("#2e3440".to_string()));
+    // The non-blocking toast carries the parser's details.
+    let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
+    let message = toast.as_deref().unwrap_or_default().to_string();
+    assert!(
+        message.contains("did not validate"),
+        "unexpected toast: {message:?}"
+    );
+    assert!(
+        message.contains("nord"),
+        "the toast names the theme: {message:?}"
+    );
+}
+
+/// Issue #150 / REQ-005: deleting the active theme file externally
+/// falls back to the built-in cleanly and explains why.
+#[gpui::test]
+fn theme_watch_removed_active_file_falls_back_to_builtin(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let original = theme::Theme::from_toml(&fs::read_to_string(&path).unwrap()).unwrap();
+    cx.update(|_, _| theme::set_active_user_theme(Some(original)));
+
+    fs::remove_file(&path).unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Removed,
+            path: path.clone(),
+        },
+        cx,
+    );
+    pump_theme_watch(cx);
+
+    assert!(
+        cx.update(|_, _| theme::active_user_theme()).is_none(),
+        "the slot fell back to the built-in"
+    );
+    let toast = cx.update(|_, app_cx| app.read(app_cx).toast.clone());
+    let message = toast.as_deref().unwrap_or_default().to_string();
+    assert!(message.contains("deleted"), "unexpected toast: {message:?}");
+}
+
+/// Issue #150 / REQ-006: an external edit while the customizer holds
+/// unsaved changes raises the conflict banner and preserves the draft;
+/// **Keep My Edits** dismisses it (the draft stays dirty), and
+/// **Reload from Disk** replaces the draft with the disk version.
+#[gpui::test]
+fn theme_watch_dirty_customizer_conflict_banner_both_choices(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    edit_theme_customizer(&app, "nord", cx);
+    set_draft_color(&app, ColorBlock::Chrome, "accent", "#88c0d0", cx).unwrap();
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+
+    // The external editor saves over the file.
+    fs::write(&path, theme_fixture("nord", "Nord", "#a3be8c")).unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Changed,
+            path: path.clone(),
+        },
+        cx,
+    );
+    pump_theme_watch(cx);
+
+    // The banner is up and the draft survived untouched.
+    assert_eq!(customizer_conflict(&app, cx), Some(true));
+    assert_eq!(
+        customizer_draft_accent(&app, cx),
+        Some("#88c0d0".to_string())
+    );
+
+    // Keep My Edits: the banner goes away, the draft stays dirty.
+    keep_my_edits(&app, cx);
+    assert_eq!(customizer_conflict(&app, cx), Some(false));
+    assert_eq!(customizer_state(&app, cx), Some(("nord".to_string(), true)));
+    assert_eq!(
+        customizer_draft_accent(&app, cx),
+        Some("#88c0d0".to_string())
+    );
+
+    // Another external edit re-raises the banner.
+    fs::write(&path, theme_fixture("nord", "Nord", "#b48ead")).unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Changed,
+            path: path.clone(),
+        },
+        cx,
+    );
+    pump_theme_watch(cx);
+    assert_eq!(customizer_conflict(&app, cx), Some(true));
+
+    // Reload from Disk: the draft becomes the disk version, the banner
+    // and the dirty flag clear, and the live preview follows.
+    reload_from_disk(&app, cx);
+    assert_eq!(customizer_conflict(&app, cx), Some(false));
+    assert_eq!(
+        customizer_state(&app, cx),
+        Some(("nord".to_string(), false))
+    );
+    assert_eq!(
+        customizer_draft_accent(&app, cx),
+        Some("#b48ead".to_string())
+    );
+    assert_eq!(slot_accent(cx), Some("#b48ead".to_string()));
+}
+
+/// Issue #150 / REQ-006 + design §3: an external edit while the
+/// customizer holds the file with no unsaved changes reloads cleanly —
+/// no banner, and the draft follows the disk.
+#[gpui::test]
+fn theme_watch_clean_customizer_reloads_without_banner(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let path = write_user_theme("nord", "Nord", "#2e3440");
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    edit_theme_customizer(&app, "nord", cx);
+    assert_eq!(
+        customizer_state(&app, cx),
+        Some(("nord".to_string(), false))
+    );
+
+    fs::write(&path, theme_fixture("nord", "Nord", "#a3be8c")).unwrap();
+    inject_watch_event(
+        &app,
+        WatchEvent {
+            kind: WatchEventKind::Changed,
+            path: path.clone(),
+        },
+        cx,
+    );
+    pump_theme_watch(cx);
+
+    assert_eq!(
+        customizer_conflict(&app, cx),
+        Some(false),
+        "the clean path shows no banner"
+    );
+    assert_eq!(
+        customizer_state(&app, cx),
+        Some(("nord".to_string(), false))
+    );
+    assert_eq!(
+        customizer_draft_accent(&app, cx),
+        Some("#a3be8c".to_string())
+    );
+    assert_eq!(
+        customizer_message(&app, cx).as_deref(),
+        Some("Reloaded nord from disk")
+    );
+}
+
 /// Issue #148 entry point 1: `Edit` on a user theme opens the panel and
 /// closes the mutually exclusive menus (Themes, File, PDF, context).
 #[gpui::test]
@@ -7200,9 +7536,15 @@ fn customizer_open_folder_and_external_editor(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
     let dir = themes_dir();
+    // Issue #150: the startup theme watcher creates the themes dir —
+    // the isolation seed still does not.
     assert!(
-        !dir.exists(),
-        "the isolation seed does not create the themes dir"
+        dir.is_dir(),
+        "the startup theme watcher creates the themes dir"
+    );
+    assert!(
+        dir.read_dir().unwrap().next().is_none(),
+        "the startup watcher creates the themes dir empty"
     );
     clear_recorded_opens();
 

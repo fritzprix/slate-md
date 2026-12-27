@@ -177,15 +177,13 @@ fn color_field_ids(block: ColorBlock) -> Vec<String> {
 
 /// Design §3: an external change detected on the edited file while the
 /// customizer holds it. The #150 watcher populates this; the conflict
-/// banner (`Reload from Disk` / `Keep My Edits`) renders from it there.
+/// banner (`Reload from Disk` / `Keep My Edits`) renders from it.
 pub(crate) struct ExternalChange {
-    // #150 wires the watcher that constructs this and renders the
-    // conflict banner; the fields are intentionally unread until then.
-    #[allow(dead_code)]
+    /// The changed file — the banner names it (issue #150).
     pub(crate) path: PathBuf,
     /// The disk content as a parsed theme — `Err` = invalid TOML/schema
-    /// (the decision matrix keeps the last valid theme on invalid input).
-    #[allow(dead_code)]
+    /// (the decision matrix keeps the last valid theme on invalid
+    /// input, and the banner reports the parse errors).
     pub(crate) disk: Result<Theme, Vec<String>>,
 }
 
@@ -1020,6 +1018,89 @@ impl SlateApp {
         Ok(())
     }
 
+    // ----- Issue #150: hot-reload & conflict handlers (design §3) -------
+
+    /// Issue #150 (design §3): capture an external change on the
+    /// edited file while the customizer holds it and is dirty — the
+    /// disk version lands in [`ExternalChange`]; the conflict banner
+    /// renders from it and the draft stays untouched until the user
+    /// chooses (REQ-006: never silently overwrite either side).
+    pub(crate) fn watch_raise_conflict(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(state) = self.theme_customizer.as_mut() else {
+            return;
+        };
+        let disk = fs::read_to_string(path)
+            .map_err(|err| vec![format!("cannot read {}: {err}", path.display())])
+            .and_then(|text| Theme::from_toml(&text));
+        state.external_conflict = Some(ExternalChange {
+            path: path.to_path_buf(),
+            disk,
+        });
+        cx.notify();
+    }
+
+    /// Design §3: load the disk version into the open customizer —
+    /// `original = draft = disk`, the dirty flag and the conflict
+    /// banner clear, the inputs resync, and the live preview repaints.
+    /// `Err` = the disk version did not load; the draft, the message
+    /// line, and (when up) the banner stay untouched.
+    fn reload_customizer_from_disk(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (path, id) = match self.theme_customizer.as_ref() {
+            Some(state) => (state.file_path.clone(), state.theme_id.clone()),
+            None => return Ok(()),
+        };
+        let bytes = fs::read(&path).map_err(|err| format!("cannot read {id}: {err}"))?;
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| format!("{id} on disk is not valid UTF-8"))?;
+        let theme = Theme::from_toml(&text)
+            .map_err(|errors| format!("{id} on disk is invalid: {}", errors.join("; ")))?;
+        let hash = sha256_hex(&bytes);
+        {
+            let state = self
+                .theme_customizer
+                .as_mut()
+                .expect("the customizer is open");
+            state.original = theme.clone();
+            state.draft = theme.clone();
+            state.dirty = false;
+            state.external_conflict = None;
+            // The disk bytes become the self-write baseline: a later
+            // event carrying the same content is the app's own state,
+            // never a second external edit (design §3).
+            state.last_saved_hash = Some(hash);
+            state.message = Some(format!("Reloaded {id} from disk"));
+        }
+        self.apply_customizer_preview(cx);
+        self.resync_inputs(window, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// REQ-006 **Reload from Disk** — and the design §3 clean-path
+    /// reload the watcher drives when the customizer holds the changed
+    /// file with no unsaved edits. The disk version replaces the draft;
+    /// a disk version that still does not load keeps the banner (when
+    /// up) and explains inline.
+    pub(crate) fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(message) = self.reload_customizer_from_disk(window, cx) {
+            self.set_customizer_message(message, cx);
+        }
+    }
+
+    /// REQ-006 **Keep My Edits**: dismiss the banner; the draft stays
+    /// dirty and untouched — a later Save writes it over the disk
+    /// version.
+    pub(crate) fn keep_my_edits(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.external_conflict = None;
+        }
+        cx.notify();
+    }
+
     /// REQ-004 — `Open Themes Folder`: create the directory when absent
     /// and reveal it with the OS default handler.
     pub(crate) fn open_themes_folder(&mut self, cx: &mut Context<Self>) {
@@ -1211,6 +1292,70 @@ impl SlateApp {
                     if state.dirty { " •" } else { "" }
                 )),
         );
+
+        // ----- Conflict banner (issue #150, REQ-006 / design §3) -----
+        // At the top of the panel: the external change is named, the
+        // disk version's parse errors surface when it is invalid, and
+        // the two explicit choices never write until clicked.
+        if let Some(conflict) = &state.external_conflict {
+            let file_name = conflict
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "the theme file".to_string());
+            let detail = match &conflict.disk {
+                Ok(_) => String::new(),
+                Err(errors) => format!(
+                    " (invalid on disk: {})",
+                    errors.first().map(String::as_str).unwrap_or_default()
+                ),
+            };
+            let reload_entity = self.entity.clone();
+            let keep_entity = self.entity.clone();
+            let mut conflict_actions = div()
+                .id("theme-customizer-conflict-actions")
+                .debug_selector(|| "theme-customizer-conflict-actions".to_string())
+                .flex()
+                .flex_row()
+                .gap(px(4.));
+            conflict_actions = conflict_actions.child(customizer_button(
+                "theme-customizer-conflict-reload".to_string(),
+                "Reload from Disk",
+                true,
+                &c,
+                Box::new(move |window, cx| {
+                    reload_entity.update(cx, |this, cx| this.reload_from_disk(window, cx))
+                }),
+            ));
+            conflict_actions = conflict_actions.child(customizer_button(
+                "theme-customizer-conflict-keep".to_string(),
+                "Keep My Edits",
+                false,
+                &c,
+                Box::new(move |_, cx| keep_entity.update(cx, |this, cx| this.keep_my_edits(cx))),
+            ));
+            panel = panel.child(
+                div()
+                    .id("theme-customizer-conflict")
+                    .debug_selector(|| "theme-customizer-conflict".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .mx_2()
+                    .mb(px(4.))
+                    .px_2()
+                    .py(px(4.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(c.accent))
+                    .bg(rgb(c.hover_wash))
+                    .text_xs()
+                    .child(format!(
+                        "{file_name} changed on disk{detail} — reload it or keep your edits."
+                    ))
+                    .child(conflict_actions),
+            );
+        }
 
         // ----- The variant switcher (REQ-003: toggleable inside the panel) -----
         let mut variant_row = div()

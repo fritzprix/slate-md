@@ -6694,6 +6694,7 @@ dependencies = [
  "latex-rust",
  "merman",
  "merman-export",
+ "notify",
  "plantuml-core",
  "pulldown-cmark",
  "resvg",
