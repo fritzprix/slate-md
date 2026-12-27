@@ -1482,9 +1482,9 @@ mod tests {
             let mut failed: Vec<(String, String)> = Vec::new();
             for (kind, source) in &surfaces {
                 if *kind == SurfaceKind::Image {
-                    // Showcase images are M3; M1 only requires mermaid/math
-                    // surfaces here. Image settlement is covered by the
-                    // dedicated image tests below.
+                    // Image surfaces are asserted after the theme loop,
+                    // with the document folder as base_dir — settle_with
+                    // resolves relative paths against the crate root.
                     continue;
                 }
                 match snap.view(*kind, source) {
@@ -1532,6 +1532,50 @@ mod tests {
                 "showcase surfaces failed to render under {label}: {failed:#?}"
             );
         }
+
+        // Issue #171 (M3, REQ-011): the showcase's image references
+        // resolve against the document folder — the committed
+        // placeholder renders, and the intentionally dangling reference
+        // (docs/showcase.md §4.7) degrades to the "file not found"
+        // chip instead of breaking the document.
+        let docs_dir = std::path::Path::new(path)
+            .parent()
+            .expect("docs/showcase.md lives in docs/");
+        let mut image_engine = SurfaceEngine::new();
+        let img_snap = settle_images(&mut image_engine, &blocks, Some(docs_dir), false);
+        let mut dests = Vec::new();
+        collect_images(&blocks, &mut dests);
+        assert_eq!(
+            dests.len(),
+            2,
+            "the showcase carries one resolving and one dangling image reference"
+        );
+        let mut rendered = 0;
+        let mut dangling = 0;
+        for dest in &dests {
+            match img_snap.image_view(dest) {
+                ImageView::Ready(img) => {
+                    assert!(
+                        img.width > 0 && img.height > 0,
+                        "{dest} decoded to an empty surface"
+                    );
+                    rendered += 1;
+                }
+                ImageView::Failed(msg) => {
+                    assert_eq!(
+                        msg, "file not found",
+                        "only the intentional dangling reference may degrade ({dest}): {msg:?}"
+                    );
+                    dangling += 1;
+                }
+                ImageView::Pending => panic!("image {dest} should settle offline"),
+            }
+        }
+        assert_eq!(
+            (rendered, dangling),
+            (1, 1),
+            "the committed showcase image renders and exactly one dangling reference degrades"
+        );
     }
 
     // ----- issue #169: inline images -----
