@@ -279,6 +279,71 @@ mod tests {
         }
     }
 
+    /// REQ-002 semantic scope coverage (issue #157, M2): every preset ×
+    /// variant carries the full Markdown and code scope vocabulary —
+    /// the SPEC enumeration plus every name `semantic_name` can emit
+    /// (`src/editor_highlight.rs`) — so no highlighted span falls back
+    /// to the component default palette mid-preset.
+    #[test]
+    fn presets_syntax_cover_markdown_and_code_scopes() {
+        const REQUIRED_SCOPES: &[&str] = &[
+            // Core tokens (REQ-002 enumeration, present since M1).
+            "comment",
+            "keyword",
+            "string",
+            "number",
+            "function",
+            "type",
+            "variable",
+            "constant",
+            "operator",
+            "punctuation",
+            // Markdown semantics (REQ-002 enumeration).
+            "title",
+            "link_text",
+            "link_uri",
+            "emphasis",
+            "emphasis.strong",
+            "text.code.span",
+            // Remaining scopes `semantic_name` emits (issue #157).
+            "text.literal",
+            "property",
+            "preproc",
+            "string.regex",
+            "punctuation.bracket",
+            "punctuation.delimiter",
+            "punctuation.list_marker",
+        ];
+        for theme in builtin_presets() {
+            for (variant_name, variant) in [
+                ("light", theme.light.as_ref()),
+                ("dark", theme.dark.as_ref()),
+            ] {
+                let syntax = variant
+                    .unwrap_or_else(|| panic!("preset {} missing [{}]", theme.id, variant_name))
+                    .syntax
+                    .as_ref()
+                    .unwrap_or_else(|| {
+                        panic!("preset {} missing [{}.syntax]", theme.id, variant_name)
+                    });
+                for name in REQUIRED_SCOPES {
+                    let value = syntax.0.get(*name).unwrap_or_else(|| {
+                        panic!(
+                            "preset {} [{}.syntax] missing {name:?} (REQ-002 scope coverage)",
+                            theme.id, variant_name
+                        )
+                    });
+                    assert!(
+                        crate::theme::parse_hex_color(value).is_some(),
+                        "preset {} [{}.syntax] key {name:?}: invalid color {value:?}",
+                        theme.id,
+                        variant_name
+                    );
+                }
+            }
+        }
+    }
+
     /// REQ-002 contrast gate: both variants of every preset resolve with
     /// zero `contrast_warnings` (WCAG AA 4.5:1 on the three preview
     /// pairs — `Resolved::contrast_warnings`).
