@@ -28,12 +28,24 @@
 //! fields expose `Reset`, `← Settings` returns to the Settings slot
 //! without silently discarding dirty edits, and Escape closes an inner
 //! popover first while leaving an open customizer in place.
+//!
+//! Issue #174 (M3, REQ-007–REQ-010): font fields open a searchable
+//! Default / Bundled / System picker, numeric typography fields gain
+//! bounded steppers and inline range errors, color swatches open an
+//! HSL picker kept in sync with `#rrggbb`, and syntax-key add offers a
+//! filterable `SYNTAX_NAMES` list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::customizer_pickers::{
+    bundled_font_choices, filter_syntax_names, font_selector_fragment, format_hex, hsl_to_rgb,
+    matches_query, normalize_system_fonts, numeric_hint, numeric_range_error, rgb_to_hsl,
+    step_body_size, step_line_height, system_font_choices,
+};
 use super::*;
+use crate::bundled_fonts;
 use crate::theme::{
     self, Chrome, Editor, Meta, Preview, SCHEMA_V2, Syntax, Theme, Typography, Variant,
 };
@@ -206,6 +218,14 @@ pub(crate) enum ActivePicker {
     SyntaxKey,
 }
 
+/// Which HSL channel a color-picker stepper adjusts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HslChannel {
+    Hue,
+    Saturation,
+    Lightness,
+}
+
 /// Default open sections on customizer launch (REQ-005).
 pub(crate) fn default_expanded_sections() -> BTreeSet<CustomizerSection> {
     BTreeSet::from([CustomizerSection::Typography, CustomizerSection::Preview])
@@ -294,6 +314,8 @@ pub(crate) struct CustomizerState {
     pub(crate) expanded_sections: BTreeSet<CustomizerSection>,
     /// Issue #173 (REQ-006): the innermost customizer popover, if any.
     pub(crate) active_popover: Option<ActivePicker>,
+    /// Issue #174: shared filter input for the font and syntax pickers.
+    pub(crate) picker_query: Entity<InputState>,
     /// Issue #173 (REQ-004): `← Settings` on a dirty draft waits for an
     /// explicit discard so unsaved edits are never dropped silently.
     pub(crate) pending_return_to_settings: bool,
@@ -848,6 +870,7 @@ impl SlateApp {
         let draft = theme.clone();
         let syntax_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("key"));
         let syntax_value_input = cx.new(|cx| InputState::new(window, cx).placeholder("#rrggbb"));
+        let picker_query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         self.theme_customizer = Some(CustomizerState {
             theme_id: theme.id.clone(),
             file_path,
@@ -866,10 +889,12 @@ impl SlateApp {
             syntax_value_input,
             expanded_sections: default_expanded_sections(),
             active_popover: None,
+            picker_query: picker_query.clone(),
             pending_return_to_settings: false,
             saved_in_session: false,
         });
         self.spawn_field_inputs(window, cx);
+        self.subscribe_picker_query(&picker_query, window, cx);
         self.apply_customizer_preview(cx);
         cx.notify();
     }
@@ -1228,6 +1253,10 @@ impl SlateApp {
     /// errors block the write and surface inline; contrast/font warnings
     /// never do (REQ-010).
     pub(crate) fn save_customizer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if let Some(message) = self.pending_customizer_input_error(cx) {
+            self.set_customizer_message(message.clone(), cx);
+            return Err(message);
+        }
         let (id, dir, text) = {
             let Some(state) = self.theme_customizer.as_mut() else {
                 return Err("the customizer is closed".to_string());
@@ -1447,10 +1476,269 @@ impl SlateApp {
     /// asserted before M3 ships the real popover UI.
     #[cfg(test)]
     pub(crate) fn open_customizer_popover(&mut self, picker: ActivePicker, cx: &mut Context<Self>) {
+        if matches!(picker, ActivePicker::Font { .. }) {
+            self.ensure_system_fonts(cx);
+        }
         if let Some(state) = self.theme_customizer.as_mut() {
             state.active_popover = Some(picker);
         }
         cx.notify();
+    }
+
+    /// Issue #174 (REQ-007): cache OS font families once per session.
+    fn ensure_system_fonts(&mut self, cx: &mut Context<Self>) {
+        if self.cached_system_fonts.is_some() {
+            return;
+        }
+        let names = cx.text_system().all_font_names();
+        self.cached_system_fonts = Some(normalize_system_fonts(
+            names,
+            &bundled_fonts::bundled_font_families(),
+        ));
+    }
+
+    fn picker_query_text(&self, cx: &App) -> String {
+        self.theme_customizer
+            .as_ref()
+            .map(|state| state.picker_query.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    fn subscribe_picker_query(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(
+            input,
+            window,
+            move |this, emitter, ev: &InputEvent, _window, cx| {
+                let stale = this
+                    .theme_customizer
+                    .as_ref()
+                    .map(|state| state.picker_query.entity_id())
+                    != Some(emitter.entity_id());
+                if stale {
+                    return;
+                }
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn clear_picker_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.picker_query.clone())
+        else {
+            return;
+        };
+        input.update(cx, |state, state_cx| {
+            state.set_value(String::new(), window, state_cx)
+        });
+    }
+
+    /// Issue #174 (REQ-007): open the searchable font picker for one field.
+    pub(crate) fn open_font_picker(
+        &mut self,
+        field_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_system_fonts(cx);
+        self.clear_picker_query(window, cx);
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.active_popover = Some(ActivePicker::Font { field_id });
+        }
+        cx.notify();
+    }
+
+    /// Apply a font picker choice. `None` clears the override (Default).
+    pub(crate) fn select_customizer_font(
+        &mut self,
+        family: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field_id) =
+            self.theme_customizer
+                .as_ref()
+                .and_then(|state| match &state.active_popover {
+                    Some(ActivePicker::Font { field_id }) => Some(field_id.clone()),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        let raw = family.clone().unwrap_or_default();
+        let _ = self.apply_field(&field_id, &raw, cx);
+        if let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(&field_id).cloned())
+        {
+            let display = field_value_for(
+                &self.theme_customizer.as_ref().expect("open").draft,
+                self.theme_customizer.as_ref().expect("open").edit_variant,
+                &field_id,
+            );
+            input.update(cx, |state, state_cx| {
+                state.set_value(display, window, state_cx)
+            });
+        }
+        self.close_customizer_popover(cx);
+    }
+
+    /// Issue #174 (REQ-008): step a numeric typography field and clamp.
+    pub(crate) fn step_customizer_number(
+        &mut self,
+        field_id: &str,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = field_id.strip_prefix("typography:") else {
+            return;
+        };
+        let current = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| field_value_for(&state.draft, state.edit_variant, field_id))
+            .and_then(|raw| raw.parse::<f32>().ok())
+            .unwrap_or(match key {
+                "body_size_px" => crate::theme::DEFAULT_BODY_SIZE_PX,
+                "line_height" => crate::theme::DEFAULT_LINE_HEIGHT,
+                _ => return,
+            });
+        let next = match key {
+            "body_size_px" => step_body_size(current, delta),
+            "line_height" => step_line_height(current, delta),
+            _ => return,
+        };
+        let raw = if key == "line_height" {
+            format!("{next:.2}")
+        } else {
+            format!("{next:.0}")
+        };
+        let _ = self.apply_field(field_id, &raw, cx);
+        if let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(field_id).cloned())
+        {
+            input.update(cx, |state, state_cx| state.set_value(raw, window, state_cx));
+        }
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.message = None;
+        }
+    }
+
+    /// Issue #174 (REQ-009): open the color picker for one swatch.
+    pub(crate) fn open_color_picker(&mut self, field_id: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.active_popover = Some(ActivePicker::Color { field_id });
+        }
+        cx.notify();
+    }
+
+    fn apply_picker_color(&mut self, hex: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field_id) =
+            self.theme_customizer
+                .as_ref()
+                .and_then(|state| match &state.active_popover {
+                    Some(ActivePicker::Color { field_id }) => Some(field_id.clone()),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        if self.apply_field(&field_id, hex, cx).is_ok() {
+            if let Some(input) = self
+                .theme_customizer
+                .as_ref()
+                .and_then(|state| state.inputs.get(&field_id).cloned())
+            {
+                input.update(cx, |state, state_cx| {
+                    state.set_value(hex.to_string(), window, state_cx)
+                });
+            }
+            if let Some(state) = self.theme_customizer.as_mut() {
+                state.message = None;
+            }
+        }
+    }
+
+    pub(crate) fn select_customizer_swatch(
+        &mut self,
+        hex: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_picker_color(&hex, window, cx);
+    }
+
+    pub(crate) fn adjust_customizer_hsl(
+        &mut self,
+        channel: HslChannel,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field_id) =
+            self.theme_customizer
+                .as_ref()
+                .and_then(|state| match &state.active_popover {
+                    Some(ActivePicker::Color { field_id }) => Some(field_id.clone()),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        let current = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| field_value_for(&state.draft, state.edit_variant, &field_id))
+            .unwrap_or_default();
+        let rgb = theme::parse_hex_color(&current).unwrap_or(0x808080);
+        let (mut h, mut s, mut l) = rgb_to_hsl(rgb);
+        match channel {
+            HslChannel::Hue => h = (h + delta).rem_euclid(360.0),
+            HslChannel::Saturation => s = (s + delta).clamp(0.0, 1.0),
+            HslChannel::Lightness => l = (l + delta).clamp(0.0, 1.0),
+        }
+        let hex = format_hex(hsl_to_rgb(h, s, l));
+        self.apply_picker_color(&hex, window, cx);
+    }
+
+    /// Issue #174 (REQ-010): open the syntax-key picker.
+    pub(crate) fn open_syntax_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_picker_query(window, cx);
+        if let Some(state) = self.theme_customizer.as_mut() {
+            state.active_popover = Some(ActivePicker::SyntaxKey);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_syntax_key(
+        &mut self,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .map(|state| state.syntax_key_input.clone())
+        else {
+            return;
+        };
+        input.update(cx, |state, state_cx| state.set_value(key, window, state_cx));
+        self.close_customizer_popover(cx);
     }
 
     /// Issue #173 (REQ-006): clear one override, resync its input to the
@@ -1553,6 +1841,31 @@ impl SlateApp {
         self.open_settings(cx);
     }
 
+    /// Issue #174 (REQ-008/REQ-009): typed values that never landed in
+    /// the draft still block Save, so an out-of-range number or invalid
+    /// hex cannot be skipped by leaving the last valid preview in place.
+    fn pending_customizer_input_error(&self, cx: &App) -> Option<String> {
+        let state = self.theme_customizer.as_ref()?;
+        for (field_id, input) in &state.inputs {
+            let text = input.read(cx).value().to_string();
+            if let Some(key) = field_id.strip_prefix("typography:") {
+                if let Some(message) = numeric_range_error(key, &text) {
+                    return Some(message);
+                }
+                continue;
+            }
+            if field_id == "name" || field_id.starts_with("meta:") {
+                continue;
+            }
+            if !text.trim().is_empty() {
+                if let Err(message) = normalize_color(&text) {
+                    return Some(message);
+                }
+            }
+        }
+        None
+    }
+
     /// Sets the inline message line (the save/validation/error row).
     fn set_customizer_message(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(state) = self.theme_customizer.as_mut() {
@@ -1623,9 +1936,44 @@ impl SlateApp {
                 let text = emitter.read(cx).value().to_string();
                 match ev {
                     InputEvent::Change => {
+                        if let Some(key) = field_id.strip_prefix("typography:") {
+                            if let Some(message) = numeric_range_error(key, &text) {
+                                // Keep the last valid preview: do not
+                                // apply an out-of-range typed value.
+                                this.set_customizer_message(message, cx);
+                                return;
+                            }
+                        }
+                        if field_id.contains(':')
+                            && !field_id.starts_with("typography:")
+                            && !field_id.starts_with("meta:")
+                            && normalize_color(&text).is_err()
+                            && !text.trim().is_empty()
+                        {
+                            if let Err(message) = normalize_color(&text) {
+                                this.set_customizer_message(message, cx);
+                            }
+                            return;
+                        }
                         let _ = this.apply_field(&field_id, &text, cx);
+                        if this
+                            .theme_customizer
+                            .as_ref()
+                            .is_some_and(|state| state.message.is_some())
+                        {
+                            this.set_customizer_message(String::new(), cx);
+                            if let Some(state) = this.theme_customizer.as_mut() {
+                                state.message = None;
+                            }
+                        }
                     }
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        if let Some(key) = field_id.strip_prefix("typography:") {
+                            if let Some(message) = numeric_range_error(key, &text) {
+                                this.set_customizer_message(message, cx);
+                                return;
+                            }
+                        }
                         if let Err(message) = this.apply_field(&field_id, &text, cx) {
                             this.set_customizer_message(message, cx);
                         }
@@ -1726,21 +2074,7 @@ impl SlateApp {
         );
 
         if state.active_popover.is_some() {
-            panel = panel.child(
-                div()
-                    .id("theme-customizer-popover")
-                    .debug_selector(|| "theme-customizer-popover".to_string())
-                    .mx_2()
-                    .mb(px(4.))
-                    .px_2()
-                    .py(px(4.))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(c.control_border))
-                    .text_xs()
-                    .text_color(rgb(c.muted))
-                    .child("Picker open"),
-            );
+            panel = panel.child(self.customizer_picker_panel(state, &c, cx));
         }
 
         if state.pending_return_to_settings {
@@ -1911,7 +2245,11 @@ impl SlateApp {
         panel = panel.child(action_row);
 
         // ----- The inline message line -----
-        if let Some(message) = &state.message {
+        // Issue #174: a typed out-of-range number or invalid hex is
+        // shown even before Save, including when the input change
+        // arrived without an InputEvent::Change (programmatic set).
+        let pending = self.pending_customizer_input_error(cx);
+        if let Some(message) = state.message.clone().or(pending) {
             panel = panel.child(
                 div()
                     .id("theme-customizer-message")
@@ -1920,7 +2258,7 @@ impl SlateApp {
                     .py(px(2.))
                     .text_xs()
                     .text_color(rgb(c.accent))
-                    .child(message.clone()),
+                    .child(message),
             );
         }
 
@@ -1976,13 +2314,26 @@ impl SlateApp {
                 .rounded_sm();
             match section {
                 CustomizerSection::Typography => {
-                    for (key, label) in TYPOGRAPHY_TEXT_KEYS
-                        .iter()
-                        .chain(TYPOGRAPHY_NUMBER_KEYS.iter())
-                    {
+                    for (key, label) in TYPOGRAPHY_TEXT_KEYS.iter() {
                         let field_id = format!("typography:{key}");
-                        body = body.child(self.customizer_text_row(&field_id, label, &c));
+                        body = body.child(self.customizer_font_row(&field_id, label, &c));
                     }
+                    for (key, label) in TYPOGRAPHY_NUMBER_KEYS.iter() {
+                        let field_id = format!("typography:{key}");
+                        body = body.child(self.customizer_number_row(&field_id, label, key, &c));
+                    }
+                    body = body.child(
+                        div()
+                            .id("theme-customizer-font-hint")
+                            .debug_selector(|| "theme-customizer-font-hint".to_string())
+                            .px_2()
+                            .py(px(4.))
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child(
+                                "System fonts installed on this computer appear in the picker. Install a font on the OS to use it here.",
+                            ),
+                    );
                 }
                 CustomizerSection::Details => {
                     body = body.child(self.customizer_text_row("name", "Display name", &c));
@@ -2026,6 +2377,7 @@ impl SlateApp {
                                 body.child(self.customizer_color_row(&field_id, key, swatch, &c));
                         }
                         let add_entity = self.entity.clone();
+                        let pick_entity = self.entity.clone();
                         let add_row = div()
                             .id("theme-customizer-syntax-add")
                             .debug_selector(|| "theme-customizer-syntax-add".to_string())
@@ -2038,13 +2390,23 @@ impl SlateApp {
                             .child(
                                 div()
                                     .id("theme-customizer-syntax-key")
-                                    .w(px(120.))
+                                    .w(px(100.))
                                     .child(Input::new(&state.syntax_key_input).w_full()),
                             )
+                            .child(customizer_button(
+                                "theme-customizer-syntax-pick".to_string(),
+                                "Keys",
+                                false,
+                                &c,
+                                Box::new(move |window, cx| {
+                                    pick_entity
+                                        .update(cx, |this, cx| this.open_syntax_picker(window, cx))
+                                }),
+                            ))
                             .child(
                                 div()
                                     .id("theme-customizer-syntax-value")
-                                    .w(px(90.))
+                                    .w(px(80.))
                                     .child(Input::new(&state.syntax_value_input).w_full()),
                             )
                             .child(customizer_button(
@@ -2210,13 +2572,25 @@ impl SlateApp {
         };
         let input = input.clone();
         let selector = format!("theme-customizer-row-{field_id}");
+        let swatch_selector = format!("theme-customizer-swatch-{field_id}");
+        let swatch_entity = self.entity.clone();
+        let swatch_field = field_id.to_string();
         let mut swatch = div()
-            .id(format!("theme-customizer-swatch-{field_id}"))
+            .id(swatch_selector.clone())
+            .debug_selector({
+                let swatch_selector = swatch_selector.clone();
+                move || swatch_selector.clone()
+            })
             .w(px(12.))
             .h(px(12.))
             .rounded_sm()
             .border_1()
-            .border_color(rgb(c.control_border));
+            .border_color(rgb(c.control_border))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let field_id = swatch_field.clone();
+                swatch_entity.update(cx, |this, cx| this.open_color_picker(field_id, cx));
+            });
         if let Some(value) = swatch_color {
             swatch = swatch.bg(rgb(value));
         }
@@ -2243,6 +2617,544 @@ impl SlateApp {
         }
         row.into_any_element()
     }
+
+    /// Issue #174 (REQ-007): font row keeps direct typing and adds Pick.
+    fn customizer_font_row(&self, field_id: &str, label: &str, c: &ThemeColors) -> AnyElement {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(field_id))
+        else {
+            return div()
+                .id(format!("theme-customizer-row-{field_id}"))
+                .into_any_element();
+        };
+        let input = input.clone();
+        let pick_entity = self.entity.clone();
+        let pick_field = field_id.to_string();
+        let mut row = div()
+            .id(format!("theme-customizer-row-{field_id}"))
+            .debug_selector({
+                let field_id = field_id.to_string();
+                move || format!("theme-customizer-row-{field_id}")
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py(px(2.))
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgb(c.ink))
+                    .child(label.to_string()),
+            )
+            .child(div().w(px(110.)).child(Input::new(&input).w_full()))
+            .child(customizer_button(
+                format!("theme-customizer-font-pick-{field_id}"),
+                "Pick",
+                false,
+                c,
+                Box::new(move |window, cx| {
+                    let field_id = pick_field.clone();
+                    pick_entity.update(cx, |this, cx| this.open_font_picker(field_id, window, cx));
+                }),
+            ));
+        if let Some(reset) = self.customizer_reset_button(field_id, c) {
+            row = row.child(reset);
+        }
+        row.into_any_element()
+    }
+
+    /// Issue #174 (REQ-008): numeric row with steppers and a range hint.
+    fn customizer_number_row(
+        &self,
+        field_id: &str,
+        label: &str,
+        key: &str,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let Some(input) = self
+            .theme_customizer
+            .as_ref()
+            .and_then(|state| state.inputs.get(field_id))
+        else {
+            return div()
+                .id(format!("theme-customizer-row-{field_id}"))
+                .into_any_element();
+        };
+        let input = input.clone();
+        let step = if key == "line_height" { 0.05 } else { 1.0 };
+        let dec_entity = self.entity.clone();
+        let inc_entity = self.entity.clone();
+        let dec_field = field_id.to_string();
+        let inc_field = field_id.to_string();
+        let mut controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(customizer_button(
+                format!("theme-customizer-step-{field_id}-dec"),
+                "−",
+                false,
+                c,
+                Box::new(move |window, cx| {
+                    let field_id = dec_field.clone();
+                    dec_entity.update(cx, |this, cx| {
+                        this.step_customizer_number(&field_id, -step, window, cx)
+                    });
+                }),
+            ))
+            .child(div().w(px(72.)).child(Input::new(&input).w_full()))
+            .child(customizer_button(
+                format!("theme-customizer-step-{field_id}-inc"),
+                "+",
+                false,
+                c,
+                Box::new(move |window, cx| {
+                    let field_id = inc_field.clone();
+                    inc_entity.update(cx, |this, cx| {
+                        this.step_customizer_number(&field_id, step, window, cx)
+                    });
+                }),
+            ));
+        if let Some(reset) = self.customizer_reset_button(field_id, c) {
+            controls = controls.child(reset);
+        }
+        let mut row = div()
+            .id(format!("theme-customizer-row-{field_id}"))
+            .debug_selector({
+                let field_id = field_id.to_string();
+                move || format!("theme-customizer-row-{field_id}")
+            })
+            .flex()
+            .flex_col()
+            .px_2()
+            .py(px(2.))
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(c.ink))
+                            .child(label.to_string()),
+                    )
+                    .child(controls),
+            );
+        if let Some(hint) = numeric_hint(key) {
+            row = row.child(
+                div()
+                    .id(format!("theme-customizer-hint-{field_id}"))
+                    .debug_selector({
+                        let field_id = field_id.to_string();
+                        move || format!("theme-customizer-hint-{field_id}")
+                    })
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(hint),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// Issue #174: the inline picker panel. Kept in-flow so a scrolled
+    /// customizer never clips a floating popover (design M3 fallback).
+    fn customizer_picker_panel(
+        &self,
+        state: &CustomizerState,
+        c: &ThemeColors,
+        cx: &App,
+    ) -> AnyElement {
+        let close_entity = self.entity.clone();
+        let mut panel = div()
+            .id("theme-customizer-popover")
+            .debug_selector(|| "theme-customizer-popover".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mx_2()
+            .mb(px(4.))
+            .px_2()
+            .py(px(4.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.control_border))
+            .bg(rgb(c.hover_wash))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(c.ink)).child(
+                        match &state.active_popover {
+                            Some(ActivePicker::Font { .. }) => "Font picker",
+                            Some(ActivePicker::Color { .. }) => "Color picker",
+                            Some(ActivePicker::SyntaxKey) => "Syntax key picker",
+                            None => "Picker",
+                        },
+                    ))
+                    .child(customizer_button(
+                        "theme-customizer-popover-close".to_string(),
+                        "Close",
+                        false,
+                        c,
+                        Box::new(move |_, cx| {
+                            close_entity.update(cx, |this, cx| this.close_customizer_popover(cx));
+                        }),
+                    )),
+            );
+        match &state.active_popover {
+            Some(ActivePicker::Font { .. }) => {
+                panel = panel.child(self.customizer_font_picker(state, c, cx));
+            }
+            Some(ActivePicker::Color { field_id }) => {
+                panel = panel.child(self.customizer_color_picker(state, field_id, c, cx));
+            }
+            Some(ActivePicker::SyntaxKey) => {
+                panel = panel.child(self.customizer_syntax_picker(state, c, cx));
+            }
+            None => {}
+        }
+        panel.into_any_element()
+    }
+
+    fn customizer_font_picker(
+        &self,
+        state: &CustomizerState,
+        c: &ThemeColors,
+        cx: &App,
+    ) -> AnyElement {
+        let query = self.picker_query_text(cx);
+        let bundled = bundled_fonts::bundled_font_families();
+        let bundled_choices = bundled_font_choices(&bundled, &query);
+        let system = self.cached_system_fonts.clone().unwrap_or_default();
+        let system_choices = system_font_choices(&system, &bundled, &query);
+        let mut list = div()
+            .id("theme-customizer-font-list")
+            .debug_selector(|| "theme-customizer-font-list".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id("theme-customizer-picker-query")
+                    .debug_selector(|| "theme-customizer-picker-query".to_string())
+                    .child(Input::new(&state.picker_query).w_full()),
+            );
+        if matches_query_default(&query) {
+            list = list.child(self.font_choice_row(
+                "theme-customizer-font-default".to_string(),
+                "Default",
+                None,
+                c,
+            ));
+        }
+        list = list.child(picker_group_label("Bundled", c));
+        for name in bundled_choices {
+            let selector = format!(
+                "theme-customizer-font-bundled-{}",
+                font_selector_fragment(&name)
+            );
+            list = list.child(self.font_choice_row(selector, &name, Some(name.clone()), c));
+        }
+        list = list.child(picker_group_label("System", c));
+        if system_choices.is_empty() {
+            list = list.child(
+                div()
+                    .id("theme-customizer-font-system-empty")
+                    .debug_selector(|| "theme-customizer-font-system-empty".to_string())
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child("No system fonts listed. Default, bundled, and typed names still work."),
+            );
+        } else {
+            for name in system_choices {
+                let selector = format!(
+                    "theme-customizer-font-system-{}",
+                    font_selector_fragment(&name)
+                );
+                list = list.child(self.font_choice_row(selector, &name, Some(name.clone()), c));
+            }
+        }
+        list.into_any_element()
+    }
+
+    fn font_choice_row(
+        &self,
+        selector: String,
+        label: &str,
+        family: Option<String>,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let entity = self.entity.clone();
+        div()
+            .id(selector.clone())
+            .debug_selector({
+                let selector = selector.clone();
+                move || selector.clone()
+            })
+            .px_2()
+            .py(px(2.))
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(c.panel_bg)))
+            .text_xs()
+            .text_color(rgb(c.ink))
+            .child(label.to_string())
+            .on_click(move |_, window, cx| {
+                let family = family.clone();
+                entity.update(cx, |this, cx| {
+                    this.select_customizer_font(family.clone(), window, cx)
+                });
+            })
+            .into_any_element()
+    }
+
+    fn customizer_color_picker(
+        &self,
+        state: &CustomizerState,
+        field_id: &str,
+        c: &ThemeColors,
+        _cx: &App,
+    ) -> AnyElement {
+        let current = field_value_for(&state.draft, state.edit_variant, field_id);
+        let rgb_value = theme::parse_hex_color(&current).unwrap_or(0x808080);
+        let (hue, saturation, lightness) = rgb_to_hsl(rgb_value);
+        let mut panel = div()
+            .id("theme-customizer-color-picker")
+            .debug_selector(|| "theme-customizer-color-picker".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("theme-customizer-color-current")
+                    .debug_selector(|| "theme-customizer-color-current".to_string())
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(format!(
+                        "{}  H {:.0}  S {:.0}%  L {:.0}%",
+                        format_hex(rgb_value),
+                        hue,
+                        saturation * 100.0,
+                        lightness * 100.0
+                    )),
+            );
+        let mut swatches = div()
+            .id("theme-customizer-color-swatches")
+            .debug_selector(|| "theme-customizer-color-swatches".to_string())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(4.));
+        for (index, hex) in palette_swatches(state).into_iter().enumerate() {
+            let entity = self.entity.clone();
+            let click_hex = hex.clone();
+            let selector = format!("theme-customizer-palette-{index}");
+            let fill = theme::parse_hex_color(&hex).unwrap_or(0x808080);
+            swatches = swatches.child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(c.control_border))
+                    .bg(rgb(fill))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        let hex = click_hex.clone();
+                        entity.update(cx, |this, cx| {
+                            this.select_customizer_swatch(hex.clone(), window, cx)
+                        });
+                    }),
+            );
+        }
+        panel = panel.child(swatches);
+        panel = panel.child(self.hsl_stepper_row("Hue", HslChannel::Hue, 10.0, c));
+        panel = panel.child(self.hsl_stepper_row("Sat", HslChannel::Saturation, 0.05, c));
+        panel = panel.child(self.hsl_stepper_row("Light", HslChannel::Lightness, 0.05, c));
+        panel.into_any_element()
+    }
+
+    fn hsl_stepper_row(
+        &self,
+        label: &str,
+        channel: HslChannel,
+        delta: f32,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let key = match channel {
+            HslChannel::Hue => "hue",
+            HslChannel::Saturation => "sat",
+            HslChannel::Lightness => "light",
+        };
+        let dec_entity = self.entity.clone();
+        let inc_entity = self.entity.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .w(px(40.))
+                    .text_xs()
+                    .text_color(rgb(c.ink))
+                    .child(label.to_string()),
+            )
+            .child(customizer_button(
+                format!("theme-customizer-hsl-{key}-dec"),
+                "−",
+                false,
+                c,
+                Box::new(move |window, cx| {
+                    dec_entity.update(cx, |this, cx| {
+                        this.adjust_customizer_hsl(channel, -delta, window, cx)
+                    });
+                }),
+            ))
+            .child(customizer_button(
+                format!("theme-customizer-hsl-{key}-inc"),
+                "+",
+                false,
+                c,
+                Box::new(move |window, cx| {
+                    inc_entity.update(cx, |this, cx| {
+                        this.adjust_customizer_hsl(channel, delta, window, cx)
+                    });
+                }),
+            ))
+            .into_any_element()
+    }
+
+    fn customizer_syntax_picker(
+        &self,
+        state: &CustomizerState,
+        c: &ThemeColors,
+        cx: &App,
+    ) -> AnyElement {
+        let query = self.picker_query_text(cx);
+        let present: BTreeSet<String> = state
+            .draft
+            .resolve(state.edit_variant)
+            .syntax
+            .0
+            .keys()
+            .cloned()
+            .collect();
+        let choices = filter_syntax_names(theme::SYNTAX_NAMES, &query, &present);
+        let mut list = div()
+            .id("theme-customizer-syntax-list")
+            .debug_selector(|| "theme-customizer-syntax-list".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id("theme-customizer-picker-query")
+                    .debug_selector(|| "theme-customizer-picker-query".to_string())
+                    .child(Input::new(&state.picker_query).w_full()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child("Pick a schema key, or type a dotted sub-key such as keyword.control."),
+            );
+        for (name, taken) in choices {
+            let entity = self.entity.clone();
+            let key = name.clone();
+            let selector = format!("theme-customizer-syntax-option-{name}");
+            let label = if taken {
+                format!("{name} (added)")
+            } else {
+                name
+            };
+            list = list.child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(c.panel_bg)))
+                    .text_xs()
+                    .text_color(rgb(if taken { c.muted } else { c.ink }))
+                    .child(label)
+                    .on_click(move |_, window, cx| {
+                        let key = key.clone();
+                        entity.update(cx, |this, cx| {
+                            this.select_syntax_key(key.clone(), window, cx)
+                        });
+                    }),
+            );
+        }
+        list.into_any_element()
+    }
+}
+
+fn matches_query_default(query: &str) -> bool {
+    query.trim().is_empty() || matches_query("Default", query)
+}
+
+fn picker_group_label(label: &str, c: &ThemeColors) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(rgb(c.muted))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+/// Curated quick swatches: the current variant's preview/chrome tones
+/// plus a few neutrals, de-duplicated and capped for the picker row.
+fn palette_swatches(state: &CustomizerState) -> Vec<String> {
+    let resolved = state.draft.resolve(state.edit_variant);
+    let mut colors = Vec::new();
+    let mut push = |value: &Option<String>| {
+        if let Some(value) = value {
+            let hex = value.to_ascii_lowercase();
+            if theme::parse_hex_color(&hex).is_some() && !colors.iter().any(|seen| seen == &hex) {
+                colors.push(hex);
+            }
+        }
+    };
+    push(&resolved.preview.bg);
+    push(&resolved.preview.ink);
+    push(&resolved.preview.accent);
+    push(&resolved.preview.code_bg);
+    push(&resolved.chrome.accent);
+    push(&resolved.chrome.panel_bg);
+    push(&resolved.chrome.ink);
+    push(&resolved.editor.background);
+    push(&resolved.editor.foreground);
+    for hex in [
+        "#000000", "#ffffff", "#808080", "#ff0000", "#00aa00", "#0066ff",
+    ] {
+        push(&Some(hex.to_string()));
+    }
+    colors.truncate(12);
+    colors
 }
 
 /// Parses a numeric field's raw text: empty clears, otherwise `f32`

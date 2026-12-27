@@ -448,6 +448,9 @@ impl SlateApp {
             self.settings_themes = out.themes;
             self.settings_invalid = out.invalid;
         }
+        // Issue #174 (REQ-007): Rescan also drops the session font cache
+        // so a newly installed OS family appears on the next picker open.
+        self.cached_system_fonts = None;
         cx.notify();
     }
 

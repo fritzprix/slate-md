@@ -82,6 +82,7 @@ use crate::close_flow::{
 
 mod block_edit;
 mod chrome;
+mod customizer_pickers;
 mod explorer;
 mod file_menu;
 mod folder_menu;
@@ -246,6 +247,10 @@ pub struct SlateApp {
     /// right-side non-modal panel editing one user theme. `None` =
     /// closed.
     theme_customizer: Option<CustomizerState>,
+    /// Issue #174 (REQ-007): OS font families cached for the customizer
+    /// font picker. `None` = not loaded yet this session; `Rescan`
+    /// clears the cache so the next picker open re-enumerates.
+    cached_system_fonts: Option<Vec<String>>,
     /// Issue #149 (REQ-007): the open `Install from GitHub…` form
     /// inside the theme picker — the input and its fetch phase. `None`
     /// = the form is closed; it dies with the picker and a result
@@ -532,6 +537,7 @@ impl SlateApp {
             theme_menu: None,
             // Issue #148: the live customizer starts closed.
             theme_customizer: None,
+            cached_system_fonts: None,
             // Issue #149: the GitHub install form starts closed, no
             // update runs at boot, and the production transport is the
             // ureq client — the network is touched only by an explicit
