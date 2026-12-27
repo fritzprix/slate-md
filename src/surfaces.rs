@@ -37,6 +37,7 @@ use crate::diagram_theme::{DiagramTheme, hex6};
 use crate::image_surface;
 use crate::markdown::{Block, Inline, TableCell};
 use crate::render_cache::LruCache;
+use gpui::RenderImage;
 use image::RgbaImage;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -75,13 +76,30 @@ impl SurfaceKind {
     }
 }
 
-/// Decoded RGBA payload for one inline image (issue #169). The preview
-/// swaps channels into a GPUI `RenderImage`; PDF export splits planes.
+/// Decoded image payload for one inline image (issue #169): the GPUI
+/// `RenderImage` built once on the worker (issue #187 — the channel
+/// swap and `RenderImage::new` happen there, so repaints reuse the
+/// same texture handle instead of re-uploading pixels per frame).
 #[derive(Clone, Debug)]
 pub struct DecodedSurfaceImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<RgbaImage>,
+    /// Issue #187: the GPUI render surface built once on the worker
+    /// (RGBA→BGRA swap + `RenderImage::new`), so every repaint reuses
+    /// the same texture handle instead of reallocating pixels and
+    /// re-uploading to the sprite atlas per frame. Pixels read back
+    /// BGRA via [`RenderImage::as_bytes`].
+    pub render_image: Arc<RenderImage>,
+}
+
+/// Issue #187: GPUI `RenderImage` stores BGRA; decoded surfaces are
+/// RGBA. Built once on the worker thread, never on the UI thread.
+fn bgra_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
+    let mut bgra = rgba;
+    for pixel in bgra.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(bgra)]))
 }
 
 /// What the renderer should show for one inline image this frame.
@@ -142,6 +160,11 @@ pub struct Surfaces {
     remote_images: bool,
     images: HashMap<[u8; 32], DecodedSurfaceImage>,
     image_failed: HashMap<[u8; 32], String>,
+    /// Issue #187: known `(width, height)` per destination from an
+    /// earlier successful decode, for the open document only — the
+    /// renderer reserves the same box while a re-decode is in flight
+    /// instead of collapsing to the chip.
+    image_dims: HashMap<String, (u32, u32)>,
 }
 
 impl Surfaces {
@@ -189,6 +212,14 @@ impl Surfaces {
             }
         }
     }
+
+    /// Issue #187: dimensions recorded from an earlier successful
+    /// decode of this destination — `None` until the first decode
+    /// lands (or once the document leaves and the engine retires the
+    /// entry).
+    pub fn image_dimensions(&self, dest: &str) -> Option<(u32, u32)> {
+        self.image_dims.get(dest).copied()
+    }
 }
 
 // ----- the worker -----
@@ -228,6 +259,7 @@ enum Outcome {
     },
     ImageReady {
         key: [u8; 32],
+        dest: String,
         image: DecodedSurfaceImage,
     },
     ImageFailed {
@@ -557,10 +589,11 @@ fn worker_loop(jobs: Receiver<Job>, results: Sender<Outcome>) {
                     {
                         Ok(rgba) => Outcome::ImageReady {
                             key,
+                            dest,
                             image: DecodedSurfaceImage {
                                 width: rgba.width(),
                                 height: rgba.height(),
-                                rgba: Arc::new(rgba),
+                                render_image: bgra_render_image(rgba),
                             },
                         },
                         Err(reason) => Outcome::ImageFailed {
@@ -591,6 +624,10 @@ pub struct SurfaceEngine {
     /// Issue #169: decoded inline images, keyed by source identity.
     image_cache: Arc<Mutex<LruCache<DecodedSurfaceImage>>>,
     image_failed: Arc<Mutex<LruCache<String>>>,
+    /// Issue #187: dimensions of the open document's decoded images,
+    /// keyed by destination — backs the layout-stable pending box and
+    /// is retired per document on every `ensure_requests`.
+    image_dims: Arc<Mutex<HashMap<String, (u32, u32)>>>,
     /// Keys with a render in flight (dedupe; main-thread only).
     pending: HashSet<[u8; 32]>,
     /// Set when completions landed since the last [`Self::take_done`].
@@ -608,8 +645,12 @@ impl SurfaceEngine {
             // entry/byte budgets instead of growing unbounded.
             cache: Arc::new(Mutex::new(LruCache::new_default())),
             failed: Arc::new(Mutex::new(LruCache::new_default())),
-            image_cache: Arc::new(Mutex::new(LruCache::new_default())),
+            image_cache: Arc::new(Mutex::new(LruCache::new(
+                crate::render_cache::CACHE_MAX_ENTRIES,
+                crate::render_cache::IMAGE_CACHE_MAX_BYTES,
+            ))),
             image_failed: Arc::new(Mutex::new(LruCache::new_default())),
+            image_dims: Arc::new(Mutex::new(HashMap::new())),
             pending: HashSet::new(),
             done: false,
         }
@@ -663,30 +704,39 @@ impl SurfaceEngine {
         collect_images(blocks, &mut image_dests);
         let mut image_cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
         let image_failed = self.image_failed.lock().unwrap_or_else(|e| e.into_inner());
-        let image_jobs: Vec<([u8; 32], String)> = image_dests
-            .into_iter()
-            .filter_map(|dest| {
-                // Issue #170 (REQ-004): a remote destination with
-                // the setting off is never submitted — no socket,
-                // no worker job, no recorded failure.
-                if !remote_images && image_surface::is_remote(&dest) {
-                    return None;
-                }
-                let key = match image_surface::cache_key(&dest, base_dir) {
-                    Ok(key) => key,
-                    Err(_) => return None,
-                };
-                if self.pending.contains(&key) || image_failed.peek(&key).is_some() {
-                    return None;
-                }
-                if image_cache.get(&key).is_some() {
-                    return None;
-                }
-                Some((key, dest))
-            })
-            .collect();
+        // Issue #187: pin every live destination of the open document
+        // so eviction cannot cycle the document's own images
+        // (evict→re-decode→evict oscillation under the byte budget),
+        // and retire dimension entries for documents that left.
+        let mut pin_keys: HashSet<[u8; 32]> = HashSet::new();
+        let mut image_jobs: Vec<([u8; 32], String)> = Vec::new();
+        for dest in &image_dests {
+            // Issue #170 (REQ-004): a remote destination with
+            // the setting off is never submitted — no socket,
+            // no worker job, no recorded failure.
+            if !remote_images && image_surface::is_remote(dest) {
+                continue;
+            }
+            let key = match image_surface::cache_key(dest, base_dir) {
+                Ok(key) => key,
+                Err(_) => continue,
+            };
+            pin_keys.insert(key);
+            if self.pending.contains(&key) || image_failed.peek(&key).is_some() {
+                continue;
+            }
+            if image_cache.get(&key).is_some() {
+                continue;
+            }
+            image_jobs.push((key, dest.clone()));
+        }
+        image_cache.set_pinned(&pin_keys);
         drop(image_cache);
         drop(image_failed);
+        self.image_dims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|dest, _| image_dests.iter().any(|keep| keep == dest));
 
         if jobs.is_empty() && image_jobs.is_empty() {
             return;
@@ -752,10 +802,14 @@ impl SurfaceEngine {
                     self.pending.remove(&key);
                     self.done = true;
                 }
-                Ok(Outcome::ImageReady { key, image }) => {
+                Ok(Outcome::ImageReady { key, dest, image }) => {
                     let len = (image.width as usize)
                         .saturating_mul(image.height as usize)
                         .saturating_mul(4);
+                    self.image_dims
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dest, (image.width, image.height));
                     self.image_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -835,6 +889,11 @@ impl SurfaceEngine {
                 .iter()
                 .map(|(key, message)| (*key, message.clone()))
                 .collect(),
+            image_dims: self
+                .image_dims
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 }
@@ -1630,7 +1689,12 @@ mod tests {
         match snap.image_view("pic.png") {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (8, 4));
-                assert!(!image.rgba.as_raw().is_empty());
+                assert!(
+                    image
+                        .render_image
+                        .as_bytes(0)
+                        .is_some_and(|b| !b.is_empty())
+                );
             }
             ImageView::Failed(msg) => panic!("image failed: {msg}"),
             ImageView::Pending => panic!("image pending"),
@@ -1680,7 +1744,8 @@ mod tests {
         match snap.image_view(&dest) {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (2, 2));
-                assert_eq!(image.rgba.get_pixel(0, 0).0[3], 128);
+                // BGRA: the alpha byte sits at offset 3.
+                assert_eq!(image.render_image.as_bytes(0).unwrap()[3], 128);
             }
             ImageView::Failed(msg) => panic!("data uri failed: {msg}"),
             ImageView::Pending => panic!("data uri pending"),
@@ -1720,6 +1785,78 @@ mod tests {
         }
     }
 
+    /// Issue #187 acceptance: a document whose decoded RGBA total
+    /// exceeds the old 64 MiB compressed-budget cache renders
+    /// steadily — every image settles, nothing cycles back to
+    /// `Pending` on a later frame, and the same `Arc` pixel/render
+    /// handles come back (no re-decode, no per-frame texture churn).
+    #[test]
+    fn multi_image_document_over_64mib_settles_and_stays_settled() {
+        let dir = temp_fixture_dir("thrash");
+        for name in ["a.png", "b.png", "c.png"] {
+            write_temp_png(&dir, name, 3000, 3000, 255);
+        }
+        let blocks = parse("![a](a.png)\n![b](b.png)\n![c](c.png)\n");
+        let mut engine = SurfaceEngine::new();
+        let snap = settle_images(&mut engine, &blocks, Some(&dir), false);
+        let theme = light_theme();
+        let mut dests = Vec::new();
+        collect_images(&blocks, &mut dests);
+        assert_eq!(dests.len(), 3);
+        let first: Vec<DecodedSurfaceImage> = dests
+            .iter()
+            .map(|dest| match snap.image_view(dest) {
+                ImageView::Ready(img) => img,
+                _ => panic!("image {dest} should settle in one document pass"),
+            })
+            .collect();
+        assert!(
+            !engine.has_pending(),
+            "a settled document must leave nothing in flight"
+        );
+        // 3 × 3000×3000 RGBA = 108 MiB — over the old 64 MiB budget;
+        // with issue #187's pinning and separate budget nothing
+        // cycles out and back.
+        engine.ensure_requests(&blocks, &theme, Some(&dir), false);
+        engine.poll();
+        let snap2 = engine.snapshot(&theme, Some(&dir), false);
+        for (dest, first_img) in dests.iter().zip(&first) {
+            match snap2.image_view(dest) {
+                ImageView::Ready(img) => {
+                    assert!(
+                        Arc::ptr_eq(&img.render_image, &first_img.render_image),
+                        "{dest} rebuilt its RenderImage across frames"
+                    );
+                }
+                _ => panic!("image {dest} regressed after settling"),
+            }
+        }
+        assert!(!engine.has_pending());
+    }
+
+    /// Issue #187: the dimensions map backs the layout-stable pending
+    /// box — populated on every successful decode and retired per
+    /// document on every `ensure_requests`, so it cannot grow
+    /// unbounded across document switches.
+    #[test]
+    fn image_dimensions_track_the_open_document() {
+        let dir = temp_fixture_dir("dims");
+        write_temp_png(&dir, "small.png", 8, 6, 255);
+        let blocks = parse("![s](small.png)\n");
+        let mut engine = SurfaceEngine::new();
+        let _snap = settle_images(&mut engine, &blocks, Some(&dir), false);
+        let snap = engine.snapshot(&light_theme(), Some(&dir), false);
+        assert_eq!(snap.image_dimensions("small.png"), Some((8, 6)));
+        // A different document leaves: its dimensions retire.
+        let other = temp_fixture_dir("dims-other");
+        write_temp_png(&other, "other.png", 4, 4, 255);
+        let blocks2 = parse("![o](other.png)\n");
+        engine.ensure_requests(&blocks2, &light_theme(), Some(&other), false);
+        let snap2 = engine.snapshot(&light_theme(), Some(&other), false);
+        assert_eq!(snap2.image_dimensions("small.png"), None);
+        assert_eq!(snap2.image_dimensions("other.png"), None, "not decoded yet");
+    }
+
     // ----- issue #170: M2 formats through the engine (REQ-009) -----
 
     /// A unique-per-test fixture directory (the
@@ -1755,8 +1892,8 @@ mod tests {
         match snap.image_view("pic.svg") {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (6, 4));
-                let pixel = image.rgba.get_pixel(0, 0).0;
-                assert_eq!(&pixel[..3], &[255, 0, 0], "fill color");
+                let pixel = image.render_image.as_bytes(0).unwrap();
+                assert_eq!(&pixel[..3], &[0, 0, 255], "fill color (BGRA)");
             }
             ImageView::Failed(msg) => panic!("image failed: {msg}"),
             ImageView::Pending => panic!("image pending"),
@@ -1784,7 +1921,11 @@ mod tests {
         match snap.image_view("pic.webp") {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (3, 2));
-                assert_eq!(image.rgba.get_pixel(0, 0).0, [10, 200, 90, 255]);
+                assert_eq!(
+                    &image.render_image.as_bytes(0).unwrap()[..4],
+                    &[90, 200, 10, 255],
+                    "BGRA pixel"
+                );
             }
             ImageView::Failed(msg) => panic!("image failed: {msg}"),
             ImageView::Pending => panic!("image pending"),
@@ -1827,8 +1968,8 @@ mod tests {
         match snap.image_view("pic.gif") {
             ImageView::Ready(image) => {
                 assert_eq!((image.width, image.height), (6, 4), "frame-0 dims");
-                let pixel = image.rgba.get_pixel(0, 0).0;
-                assert_eq!(&pixel[..3], &[255, 0, 0], "frame-0 color");
+                let pixel = image.render_image.as_bytes(0).unwrap();
+                assert_eq!(&pixel[..3], &[0, 0, 255], "frame-0 color (BGRA)");
             }
             ImageView::Failed(msg) => panic!("image failed: {msg}"),
             ImageView::Pending => panic!("image pending"),
