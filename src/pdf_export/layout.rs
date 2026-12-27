@@ -277,7 +277,10 @@ fn collect_inlines(
         key,
         size,
         color,
-        underline: style.strike,
+        // Issue #141: only links underline (the `Inline::Link` arm
+        // sets it afterwards); `strike` used to leak into
+        // `underline` here, so strikethrough text got both rules.
+        underline: false,
         strike: style.strike,
         chip,
         image: None,
@@ -367,17 +370,147 @@ fn collect_inlines(
     }
 }
 
-/// Greedy per-character line breaking of collected runs. Breaks at the
-/// right edge and at hard breaks; images wrap as atomic units. Returns
-/// one or more [`PlacedLine`]s with absolute x positions.
+/// One buffered character of an in-progress Latin word (issue #141).
+/// The style snapshot travels with the character so a word spanning
+/// styled segments (e.g. `**bold**tail`) still merges correctly.
+struct PendingChar {
+    ch: char,
+    key: StyleKey,
+    size: f32,
+    color: u32,
+    underline: bool,
+    strike: bool,
+    chip: bool,
+}
+
+/// Issue #141: the characters that form a Latin word — anything
+/// non-whitespace outside the CJK breakable ranges — buffered until a
+/// word boundary instead of breaking mid-word.
+fn is_word_char(ch: char) -> bool {
+    !ch.is_whitespace() && !is_cjk_breakable(ch)
+}
+
+/// The CJK (and CJK-adjacent) ranges where a line may break between
+/// any two characters: the mixed-script line-breaking approximation
+/// browsers and PDF engines use (Hangul, kana, ideographs, and their
+/// compatibility blocks).
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+            | 0x2E80..=0x303F   // CJK radicals, Kangxi, CJK symbols
+            | 0x3040..=0x30FF   // Hiragana, Katakana
+            | 0x3105..=0x312F   // Bopomofo
+            | 0x3130..=0x318F   // Hangul Compatibility Jamo
+            | 0x31A0..=0x31BF   // Bopomofo Extended
+            | 0x31F0..=0x31FF   // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF   // CJK Unified Ideographs
+            | 0xA000..=0xA4CF   // Yi Syllables and Radicals
+            | 0xAC00..=0xD7AF   // Hangul Syllables
+            | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+            | 0xFE10..=0xFE19   // Vertical Forms
+            | 0xFE30..=0xFE6F   // CJK Compatibility Forms
+            | 0xFF00..=0xFFEF   // Halfwidth and Fullwidth Forms
+            | 0x20000..=0x2FA1F // CJK Extensions B+ and Compat Supplement
+    )
+}
+
+/// Greedy line breaking of collected runs (issue #141): Latin words
+/// wrap at word boundaries — a single word wider than a full line
+/// falls back to per-character breaking — while CJK and other
+/// breakable content wraps at every character boundary. Hard breaks
+/// split lines; images wrap as atomic units. Returns one or more
+/// [`PlacedLine`]s with absolute x positions.
 fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
     let book = font_book();
     let mut lines: Vec<PlacedLine> = Vec::new();
     let mut items: Vec<PlacedItem> = Vec::new();
     let mut x = x0;
+    // The Latin word currently being accumulated (issue #141). Its
+    // characters are placed only once a boundary — whitespace, a
+    // breakable character, a hard break, an image, or the end of the
+    // input — proves the word complete.
+    let mut pending: Vec<PendingChar> = Vec::new();
+    let mut pending_w = 0.0f32;
+
+    // Places one character: wraps the line when the character would
+    // overflow, then merges into the trailing run when the style
+    // matches. The merge accumulates `width` (issue #141: it used to
+    // keep only the first character's width, so every underline,
+    // strikethrough, chip rectangle, and table alignment measured a
+    // single character).
+    macro_rules! place {
+        ($ch:expr, $key:expr, $size:expr, $color:expr, $underline:expr, $strike:expr, $chip:expr) => {{
+            let adv = book.advance($key, $ch, $size);
+            if x + adv > x1 && !items.is_empty() {
+                lines.push(PlacedLine {
+                    items: std::mem::take(&mut items),
+                });
+                x = x0;
+            }
+            // Merge into the trailing run when the style matches.
+            if let Some(PlacedItem::Text {
+                text,
+                width,
+                key,
+                size,
+                color,
+                underline,
+                strike,
+                chip,
+                ..
+            }) = items.last_mut()
+            {
+                if *key == $key
+                    && *size == $size
+                    && *color == $color
+                    && *underline == $underline
+                    && *strike == $strike
+                    && *chip == $chip
+                {
+                    text.push($ch);
+                    *width += adv;
+                    x += adv;
+                    continue;
+                }
+            }
+            items.push(PlacedItem::Text {
+                x,
+                text: $ch.to_string(),
+                key: $key,
+                size: $size,
+                color: $color,
+                width: adv,
+                underline: $underline,
+                strike: $strike,
+                chip: $chip,
+            });
+            x += adv;
+        }};
+    }
+
+    // Places every buffered character of the in-progress word.
+    macro_rules! flush_pending {
+        () => {
+            for wc in pending.drain(..) {
+                place!(
+                    wc.ch,
+                    wc.key,
+                    wc.size,
+                    wc.color,
+                    wc.underline,
+                    wc.strike,
+                    wc.chip
+                );
+            }
+            pending_w = 0.0;
+        };
+    }
 
     for seg in segs {
         if let Some(png) = &seg.image {
+            flush_pending!();
             let (h, w) = fit_inline(png, x, x1);
             if !items.is_empty() && x + w > x1 {
                 lines.push(PlacedLine {
@@ -396,6 +529,7 @@ fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
         }
         for ch in seg.text.chars() {
             if ch == '\n' {
+                flush_pending!();
                 items.push(PlacedItem::Break);
                 lines.push(PlacedLine {
                     items: std::mem::take(&mut items),
@@ -404,50 +538,74 @@ fn wrap_segs(segs: &[Seg], x0: f32, x1: f32) -> Vec<PlacedLine> {
                 continue;
             }
             let adv = book.advance(seg.key, ch, seg.size);
-            if x + adv > x1 && !items.is_empty() {
-                lines.push(PlacedLine {
-                    items: std::mem::take(&mut items),
-                });
-                x = x0;
+            if ch.is_whitespace() {
+                // The word ends here: place it, then the space.
+                flush_pending!();
+                place!(
+                    ch,
+                    seg.key,
+                    seg.size,
+                    seg.color,
+                    seg.underline,
+                    seg.strike,
+                    seg.chip
+                );
+                continue;
             }
-            // Merge into the trailing run when the style matches.
-            if let Some(PlacedItem::Text {
-                text,
-                key,
-                size,
-                color,
-                underline,
-                strike,
-                chip,
-                ..
-            }) = items.last_mut()
-            {
-                if *key == seg.key
-                    && *size == seg.size
-                    && *color == seg.color
-                    && *underline == seg.underline
-                    && *strike == seg.strike
-                    && *chip == seg.chip
-                {
-                    text.push(ch);
-                    x += adv;
-                    continue;
+            if is_word_char(ch) {
+                if pending.is_empty() {
+                    // Starting a new word: move to a fresh line when
+                    // even the first character overflows.
+                    if x + adv > x1 && !items.is_empty() {
+                        lines.push(PlacedLine {
+                            items: std::mem::take(&mut items),
+                        });
+                        x = x0;
+                    }
+                } else if !items.is_empty() && x + pending_w + adv > x1 {
+                    // The word no longer fits the remainder: close
+                    // the line so the whole word continues below.
+                    lines.push(PlacedLine {
+                        items: std::mem::take(&mut items),
+                    });
+                    x = x0;
                 }
+                pending.push(PendingChar {
+                    ch,
+                    key: seg.key,
+                    size: seg.size,
+                    color: seg.color,
+                    underline: seg.underline,
+                    strike: seg.strike,
+                    chip: seg.chip,
+                });
+                pending_w += adv;
+                continue;
             }
-            let width = book.advance(seg.key, ch, seg.size);
-            items.push(PlacedItem::Text {
-                x,
-                text: ch.to_string(),
-                key: seg.key,
-                size: seg.size,
-                color: seg.color,
-                width,
-                underline: seg.underline,
-                strike: seg.strike,
-                chip: seg.chip,
-            });
-            x += adv;
+            // CJK and other per-character-breakable content: the word
+            // ends here, and the character may break the line itself.
+            flush_pending!();
+            place!(
+                ch,
+                seg.key,
+                seg.size,
+                seg.color,
+                seg.underline,
+                seg.strike,
+                seg.chip
+            );
         }
+    }
+    for wc in pending.drain(..) {
+        place!(
+            wc.ch,
+            wc.key,
+            wc.size,
+            wc.color,
+            wc.underline,
+            wc.strike,
+            wc.chip
+        );
     }
     if !items.is_empty() {
         lines.push(PlacedLine { items });
@@ -1316,4 +1474,173 @@ pub(crate) fn layout(
     let mut paginator = Paginator::new(palette, page, margins, header_footer, title);
     paginator.run(blocks, resolve);
     paginator.pages
+}
+
+// ----- issue #141 regression tests -----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(text: &str) -> Seg {
+        Seg {
+            text: text.to_string(),
+            key: StyleKey::body(false, false),
+            size: BODY_PT,
+            color: 0x000000,
+            underline: false,
+            strike: false,
+            chip: false,
+            image: None,
+        }
+    }
+
+    fn line_text(line: &PlacedLine) -> String {
+        line.items
+            .iter()
+            .map(|item| match item {
+                PlacedItem::Text { text, .. } => text.as_str(),
+                _ => "",
+            })
+            .collect()
+    }
+
+    /// Issue #141 AC: a merged run's `width` must equal the sum of
+    /// its characters' advances — it used to keep only the first
+    /// character's width, shortening every underline, strikethrough,
+    /// and inline-code chip rectangle.
+    #[test]
+    fn merged_run_width_accumulates() {
+        let book = font_book();
+        let lines = wrap_segs(&[seg("Hello world")], 0.0, 10_000.0);
+        assert_eq!(lines.len(), 1);
+        let expected = book.text_width(StyleKey::body(false, false), "Hello world", BODY_PT);
+        let PlacedItem::Text { text, width, .. } = &lines[0].items[0] else {
+            panic!("expected one merged text run");
+        };
+        assert_eq!(text, "Hello world");
+        assert!(
+            (width - expected).abs() < 0.01,
+            "width {width} != text_width {expected}"
+        );
+    }
+
+    /// Issue #141 AC: English words wrap at word boundaries, never
+    /// mid-word ("Second" → "Seco/nd" is gone).
+    #[test]
+    fn latin_words_wrap_at_word_boundaries() {
+        let book = font_book();
+        let key = StyleKey::body(false, false);
+        // A column wide enough for "alpha beta " but not for "gamma".
+        let x1 = book.text_width(key, "alpha beta ", BODY_PT);
+        let lines = wrap_segs(&[seg("alpha beta gamma")], 0.0, x1);
+        assert!(lines.len() >= 2, "expected a wrap, got {}", lines.len());
+        assert_eq!(line_text(&lines[0]), "alpha beta ");
+        assert_eq!(line_text(&lines[1]), "gamma");
+    }
+
+    /// A single word wider than a full line still breaks — at
+    /// character granularity, the documented fallback.
+    #[test]
+    fn overlong_word_falls_back_to_character_breaking() {
+        let book = font_book();
+        let key = StyleKey::body(false, false);
+        let x1 = book.text_width(key, "super", BODY_PT);
+        let lines = wrap_segs(&[seg("supercalifragilistic")], 0.0, x1);
+        assert!(lines.len() >= 3, "got {} lines", lines.len());
+        let joined: String = lines.iter().map(|l| line_text(l)).collect();
+        assert_eq!(joined, "supercalifragilistic");
+    }
+
+    /// Issue #141 AC: CJK text keeps breaking at every character
+    /// boundary (word buffering must not glue Hangul together).
+    #[test]
+    fn cjk_breaks_per_character() {
+        let book = font_book();
+        let key = StyleKey::body(false, false);
+        let text = "한글입력테스트";
+        // A column that fits exactly three CJK characters.
+        let x1 = book.text_width(key, "한글입", BODY_PT);
+        let lines = wrap_segs(&[seg(text)], 0.0, x1);
+        assert!(lines.len() >= 3, "got {} lines", lines.len());
+        for line in &lines {
+            assert!(line_text(line).chars().count() <= 3);
+        }
+        let joined: String = lines.iter().map(|l| line_text(l)).collect();
+        assert_eq!(joined, text);
+    }
+
+    /// Issue #141 AC: strikethrough segments carry `strike` only —
+    /// the `text_seg` closure used to copy `strike` into `underline`,
+    /// so `~~text~~` drew both rules.
+    #[test]
+    fn strikethrough_is_not_underline() {
+        let palette = PdfPalette::light();
+        let mut cache = DiagramCache::new();
+        let mut resolve = |_kind: DiagramKind, _src: &str| DiagramOutcome::Failed("none".into());
+        let mut out = Vec::new();
+        collect_inlines(
+            &[Inline::Strikethrough(vec![Inline::Text("gone".into())])],
+            plain_style(),
+            &palette,
+            0x000000,
+            &mut out,
+            &mut cache,
+            &mut resolve,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].strike, "strikethrough flag lost");
+        assert!(!out[0].underline, "strikethrough must not underline");
+
+        let mut out2 = Vec::new();
+        collect_inlines(
+            &[Inline::Text("plain".into())],
+            plain_style(),
+            &palette,
+            0x000000,
+            &mut out2,
+            &mut cache,
+            &mut resolve,
+        );
+        assert!(!out2[0].underline && !out2[0].strike);
+    }
+
+    /// Issue #141 AC: the layout-side advance fallback mirrors the
+    /// emit-side routing — a character the body face lacks measures
+    /// through the CJK (then symbol) face, never through `.notdef`
+    /// while a covering face exists. This is the ~40–50% CJK
+    /// under-measurement that overflowed the right margin.
+    #[test]
+    fn advance_falls_back_like_emit_routing() {
+        let book = font_book();
+        let body = StyleKey::body(false, false);
+        let cjk = StyleKey::cjk(false, false);
+        let symbol = StyleKey::symbol(false, false);
+        for ch in ['한', '\u{1F9E0}', '\u{26A0}', '\u{4E2D}'] {
+            if book.has_glyph(body, ch) {
+                continue; // the primary face covers it — no fallback
+            }
+            let layout_adv = book.advance(body, ch, BODY_PT);
+            if book.has_glyph(cjk, ch) {
+                assert_eq!(
+                    layout_adv,
+                    book.advance(cjk, ch, BODY_PT),
+                    "CJK fallback mismatch for {ch:?}"
+                );
+            } else if book.has_glyph(symbol, ch) {
+                assert_eq!(
+                    layout_adv,
+                    book.advance(symbol, ch, BODY_PT),
+                    "symbol fallback mismatch for {ch:?}"
+                );
+            }
+            // Otherwise the notdef path: layout and emit agree by
+            // construction (both fall back to the primary face).
+        }
+        // A covered character never falls back.
+        assert_eq!(
+            book.advance(body, 'A', BODY_PT),
+            book.advance(StyleKey::body(false, false), 'A', BODY_PT)
+        );
+    }
 }

@@ -678,3 +678,47 @@ fn write_atomic_round_trips_and_cleans_up() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ----- AC: issue #141 — /ToUnicode CMap, strikethrough rule -----
+
+/// Issue #141 AC: exported CJK text is selectable/searchable — every
+/// Type 3 instance carries a /ToUnicode CMap whose bfchar table maps
+/// the assigned codes back to their Unicode scalars (the 1..=31 code
+/// pool used to leave viewers guessing).
+#[test]
+fn tounicode_cmap_makes_cjk_extractable() {
+    // "안녕 세상" written as escapes so the assertion targets are
+    // transport-proof: U+B108 U+B155 U+0020 U+C138 U+C0C1.
+    let export = export_light("\u{b108}\u{b155} \u{c138}\u{c0c1}\n");
+    let raw = String::from_utf8_lossy(&export.bytes);
+    assert!(
+        raw.contains("/ToUnicode"),
+        "font dictionaries must reference a /ToUnicode CMap"
+    );
+    let text = inflated_str(&export.bytes);
+    // BMP scalars map as 4-hex-digit UTF-16BE targets.
+    assert!(text.contains("beginbfchar"), "bfchar table missing");
+    assert!(
+        text.contains("<B108>"),
+        "ToUnicode bfchar for U+B108 missing"
+    );
+    assert!(
+        text.contains("<B155>"),
+        "ToUnicode bfchar for U+B155 missing"
+    );
+    assert!(
+        text.contains("<C138>"),
+        "ToUnicode bfchar for U+C138 missing"
+    );
+}
+
+/// Issue #141 AC: strikethrough text is not underlined — the emitter
+/// draws exactly one rule for a `~~strike~~` paragraph (it used to
+/// draw two: `underline` leaked from `strike`).
+#[test]
+fn strikethrough_draws_one_rule_not_two() {
+    let export = export_light("~~gone~~ and plain\n");
+    let text = inflated_str(&export.bytes);
+    let rules = text.matches(" l S\n").count();
+    assert_eq!(rules, 1, "expected exactly one strike rule, got {rules}");
+}
