@@ -8,8 +8,11 @@
 //! `<id>.slate-theme.toml` file with optional `[light]` / `[dark]` variant
 //! tables; within a variant, all four surface blocks (`preview`, `chrome`,
 //! `editor`, `syntax`) are optional, and within a block every key is
-//! optional. Colors are `#rrggbb` strings; there are no font or typography
-//! keys in v0.6 (decision #11).
+//! optional. Colors are `#rrggbb` strings. `schema = 2` (issue #144,
+//! REQ-001) adds the optional `[meta]`, `[typography]`, and `[source]`
+//! tables — sharing metadata, system-font typography overrides
+//! ([`ResolvedTypography`]), and GitHub install provenance — while
+//! `schema = 1` stays 100% backward-compatible and rejects them.
 //!
 //! Resolution (§3.3): for the active variant `v`, an absent `theme.v` uses
 //! the built-in [`Theme`] for `v` in full; an absent block uses the
@@ -34,9 +37,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The only theme-file schema version this build reads. Files carrying any
-/// other value are rejected (issue #79: "unknown or missing → reject").
+/// The schema version built-ins serialize and legacy files use (issue
+/// #79). Files carrying any other value are rejected (issue #79:
+/// "unknown or missing → reject").
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// The manifest schema added by issue #144 (REQ-001): optional `[meta]`,
+/// `[typography]`, and `[source]` tables. `schema = 1` stays 100%
+/// backward-compatible; the v2 tables under `schema = 1` are rejected
+/// with a "requires schema = 2" hint.
+pub const SCHEMA_V2: u32 = 2;
 
 /// The 12 preview color keys — one per `Palette` field
 /// (`src/markdown_render/palette.rs`), in declaration order. `DIRTY_AMBER`
@@ -90,6 +100,33 @@ const EDITOR_KEYS: &[&str] = &[
     "line_number",
     "active_line_number",
 ];
+
+/// The 8 optional `[meta]` keys of a `schema = 2` manifest (issue #144,
+/// REQ-001), in declaration order.
+const META_KEYS: &[&str] = &[
+    "author",
+    "version",
+    "description",
+    "license",
+    "homepage",
+    "repository",
+    "min_slate_version",
+    "tags",
+];
+
+/// The 5 optional `[typography]` keys of a `schema = 2` manifest
+/// (issue #144, REQ-002), in declaration order.
+const TYPOGRAPHY_KEYS: &[&str] = &[
+    "body_font",
+    "heading_font",
+    "mono_font",
+    "body_size_px",
+    "line_height",
+];
+
+/// The 4 optional `[source]` keys of a `schema = 2` manifest (issue
+/// #144, REQ-008), in declaration order.
+const SOURCE_KEYS: &[&str] = &["provider", "repo", "ref", "path"];
 
 /// The semantic syntax names `SyntaxColors::style` accepts directly
 /// (gpui-component 1.0.0 `src/highlighter/registry.rs:245-292`). Dotted
@@ -153,18 +190,88 @@ const WCAG_AA_NORMAL_CONTRAST: f64 = 4.5;
 // theme files back out; deserialization and validation are unaffected).
 #[serde(deny_unknown_fields)]
 pub struct Theme {
-    /// Schema version; only [`SCHEMA_VERSION`] is accepted.
+    /// Schema version; [`SCHEMA_VERSION`] (1) or [`SCHEMA_V2`] (2).
     pub schema: u32,
     /// Stable identifier; the file name is `<id>.slate-theme.toml`.
     pub id: String,
     /// Human-readable name shown in the switcher (#82).
     pub name: String,
+    /// Optional sharing metadata (issue #144, REQ-001); `schema = 2` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
+    /// Optional typography overrides (issue #144, REQ-002); `schema = 2`
+    /// only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typography: Option<Typography>,
+    /// Optional install provenance (issue #144, REQ-008); `schema = 2`
+    /// only. Written by the GitHub installer (#145).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     /// Light-variant overrides; absent → built-in light in full (§3.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub light: Option<Variant>,
     /// Dark-variant overrides; absent → built-in dark in full (§3.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dark: Option<Variant>,
+}
+
+/// Optional `[meta]` table of a `schema = 2` manifest (issue #144,
+/// REQ-001). Every key is optional; `version` and `min_slate_version`
+/// are SemVer strings validated in [`validate`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_slate_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+/// Optional `[typography]` table of a `schema = 2` manifest (issue
+/// #144, REQ-002). Font values reference system-installed families;
+/// the numeric bounds are [`BODY_SIZE_PX_RANGE`] and
+/// [`LINE_HEIGHT_RANGE`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Typography {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mono_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_size_px: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
+}
+
+/// Optional `[source]` table of a `schema = 2` manifest (issue #144,
+/// REQ-008) — the install provenance the GitHub installer (#145)
+/// records so a theme can be updated manually later.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// The four optional surface blocks of one variant.
@@ -308,6 +415,241 @@ pub struct Resolved {
     pub syntax: Syntax,
 }
 
+/// Valid range of `typography.body_size_px` (issue #144, REQ-002):
+/// inclusive, in CSS pixels.
+pub const BODY_SIZE_PX_RANGE: std::ops::RangeInclusive<f32> = 11.0..=28.0;
+
+/// Valid range of `typography.line_height` (issue #144, REQ-002):
+/// inclusive line-height multiplier of the font size.
+pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.1..=2.2;
+
+/// Built-in default body size in pixels — the mockup's serif body
+/// 16px (`markdown_render::palette::BASE_SIZE`).
+pub const DEFAULT_BODY_SIZE_PX: f32 = 16.0;
+
+/// Built-in default line-height multiplier — `BASE_LH / BASE_SIZE`
+/// (29.6 / 16.0 = 1.85, the mockup's 16px/1.85 body).
+pub const DEFAULT_LINE_HEIGHT: f32 = 1.85;
+
+/// Fully populated typography for a theme (issue #144, REQ-002): the
+/// user `[typography]` values where present, the built-in defaults
+/// elsewhere. Produced by [`Theme::resolve_typography`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTypography {
+    /// Body font family; empty = the built-in serif probe
+    /// (`markdown_render::palette::SERIF_CANDIDATES`).
+    pub body_font: String,
+    /// Heading font family; empty = follows [`Self::body_font`].
+    pub heading_font: String,
+    /// Code font family; empty = the gpui-component default mono.
+    pub mono_font: String,
+    /// Body text size in pixels.
+    pub body_size_px: f32,
+    /// Line-height multiplier of the font size.
+    pub line_height: f32,
+}
+
+impl Default for ResolvedTypography {
+    fn default() -> Self {
+        Self {
+            body_font: String::new(),
+            heading_font: String::new(),
+            mono_font: String::new(),
+            body_size_px: DEFAULT_BODY_SIZE_PX,
+            line_height: DEFAULT_LINE_HEIGHT,
+        }
+    }
+}
+
+/// A non-blocking validation warning (issue #144, REQ-001/REQ-002):
+/// reported next to the validation errors, never fails validation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValidationWarning {
+    /// `meta.min_slate_version` requires a newer slate-md than the
+    /// running app; the theme still loads.
+    MinSlateVersionNewer {
+        /// The version the theme declares (SemVer).
+        requested: String,
+        /// The running app's version ([`SLATE_VERSION`]).
+        running: String,
+    },
+    /// A requested `[typography]` font family is not installed on the
+    /// host; the built-in default font serves instead.
+    MissingFont {
+        /// The offending key, e.g. `typography.body_font`.
+        field: &'static str,
+        /// The requested family name.
+        requested: String,
+        /// Human-readable description of the family that serves.
+        fallback: String,
+    },
+}
+
+impl std::fmt::Display for ValidationWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ValidationWarning::MinSlateVersionNewer { requested, running } => write!(
+                f,
+                "meta.min_slate_version: theme requires slate-md {requested}, running {running} \
+                 (newer features may be missing; the theme still loads)"
+            ),
+            ValidationWarning::MissingFont {
+                field,
+                requested,
+                fallback,
+            } => write!(
+                f,
+                "{field}: font family {requested:?} is not installed — falling back to {fallback}"
+            ),
+        }
+    }
+}
+
+/// The running app's version — the crate version at compile time; the
+/// comparison target of `meta.min_slate_version` warnings.
+pub const SLATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `true` when `value` is a SemVer 2.0.0 string: `MAJOR.MINOR.PATCH`
+/// (each segment decimal digits, no leading zeros unless the segment is
+/// exactly `0`), with an optional `-prerelease` and/or `+build` suffix.
+/// Prerelease/build identifiers are dot-separated, non-empty, contain
+/// only `[0-9A-Za-z-]`, and numeric prerelease identifiers carry no
+/// leading zeros (build identifiers may).
+fn is_semver(value: &str) -> bool {
+    let (core, build) = match value.split_once('+') {
+        Some((c, b)) => (c, Some(b)),
+        None => (value, None),
+    };
+    if let Some(build) = build {
+        if !valid_semver_identifiers(build, false) {
+            return false;
+        }
+    }
+    let (version, prerelease) = match core.split_once('-') {
+        Some((v, p)) => (v, Some(p)),
+        None => (core, None),
+    };
+    if let Some(prerelease) = prerelease {
+        if !valid_semver_identifiers(prerelease, true) {
+            return false;
+        }
+    }
+    let segments: Vec<&str> = version.split('.').collect();
+    segments.len() == 3
+        && segments
+            .iter()
+            .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) && no_leading_zero(s))
+}
+
+/// `true` when `value` is a dot-separated list of non-empty
+/// `[0-9A-Za-z-]` identifiers; when `strict_numeric` is set, numeric
+/// identifiers must not carry leading zeros (prerelease rule).
+fn valid_semver_identifiers(value: &str, strict_numeric: bool) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|id| {
+            !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !(strict_numeric
+                    && id.chars().all(|c| c.is_ascii_digit())
+                    && !no_leading_zero(id))
+        })
+}
+
+fn no_leading_zero(segment: &str) -> bool {
+    segment.len() <= 1 || !segment.starts_with('0')
+}
+
+/// `true` when SemVer `a` is newer than SemVer `b`: the core triple
+/// compares first; for equal cores a release outranks its prerelease.
+/// Invalid input degrades to `0.0.0` (callers validate SemVer first).
+fn semver_newer(a: &str, b: &str) -> bool {
+    let core = |v: &str| -> (u64, u64, u64, bool) {
+        let (core, rest) = match v.split_once('-') {
+            Some((c, r)) => (c, Some(r)),
+            None => (v, None),
+        };
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            rest.is_some(),
+        )
+    };
+    let (ma, mi, pa, pre_a) = core(a);
+    let (mb, mi2, pb, pre_b) = core(b);
+    match (ma, mi, pa).cmp(&(mb, mi2, pb)) {
+        std::cmp::Ordering::Equal => !pre_a && pre_b,
+        ord => ord == std::cmp::Ordering::Greater,
+    }
+}
+
+/// Non-blocking warnings for a parsed theme that need no host state
+/// (issue #144): a `meta.min_slate_version` newer than the running app
+/// ([`SLATE_VERSION`]). Invalid SemVer is a validation error, not a
+/// warning, so it never reaches this comparison.
+pub fn compatibility_warnings(theme: &Theme) -> Vec<ValidationWarning> {
+    let mut warnings = Vec::new();
+    let Some(requested) = theme
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.min_slate_version.as_deref())
+    else {
+        return warnings;
+    };
+    if !is_semver(requested) {
+        return warnings;
+    }
+    if semver_newer(requested, SLATE_VERSION) {
+        warnings.push(ValidationWarning::MinSlateVersionNewer {
+            requested: requested.to_string(),
+            running: SLATE_VERSION.to_string(),
+        });
+    }
+    warnings
+}
+
+/// Non-blocking warnings for a parsed theme that need the host
+/// (issue #144, REQ-002): for every requested `[typography]` family,
+/// `available` reports whether the host has it installed (wire this to
+/// the GPUI text system or `fontdb`, e.g. `pdf_export::fonts`); a
+/// missing family resolves to the built-in default and warns.
+pub fn font_warnings(theme: &Theme, available: &dyn Fn(&str) -> bool) -> Vec<ValidationWarning> {
+    let mut warnings = Vec::new();
+    let Some(typography) = &theme.typography else {
+        return warnings;
+    };
+    for (field, requested, fallback) in [
+        (
+            "typography.body_font",
+            typography.body_font.as_deref(),
+            "the built-in serif probe (Georgia and other common serifs, else the UI font)",
+        ),
+        (
+            "typography.heading_font",
+            typography.heading_font.as_deref(),
+            "the built-in body font",
+        ),
+        (
+            "typography.mono_font",
+            typography.mono_font.as_deref(),
+            "the gpui-component default monospace font",
+        ),
+    ] {
+        let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        if !available(name) {
+            warnings.push(ValidationWarning::MissingFont {
+                field,
+                requested: name.to_string(),
+                fallback: fallback.to_string(),
+            });
+        }
+    }
+    warnings
+}
+
 /// Generates the `present_pairs` helper: the keys actually set in a block,
 /// in declaration order, for validation and tests.
 macro_rules! block_pairs {
@@ -413,9 +755,9 @@ fn is_valid_syntax_name(name: &str) -> bool {
 /// are warnings computed later on the resolved theme, never errors here.
 pub fn validate(theme: &Theme) -> Vec<String> {
     let mut errors = Vec::new();
-    if theme.schema != SCHEMA_VERSION {
+    if !matches!(theme.schema, SCHEMA_VERSION | SCHEMA_V2) {
         errors.push(format!(
-            "schema: unsupported schema version {} (this build reads schema {SCHEMA_VERSION})",
+            "schema: unsupported schema version {} (this build reads schema {SCHEMA_VERSION} or {SCHEMA_V2})",
             theme.schema
         ));
     }
@@ -424,6 +766,58 @@ pub fn validate(theme: &Theme) -> Vec<String> {
     }
     if theme.name.trim().is_empty() {
         errors.push("name: theme name must not be empty".to_string());
+    }
+    // Issue #144 (REQ-001): the v2 tables are meaningful only under
+    // `schema = 2`; under `schema = 1` each one is rejected with a hint.
+    if theme.schema == SCHEMA_VERSION {
+        for (field, present) in [
+            ("meta", theme.meta.is_some()),
+            ("typography", theme.typography.is_some()),
+            ("source", theme.source.is_some()),
+        ] {
+            if present {
+                errors.push(format!("{field}: requires schema = {SCHEMA_V2}"));
+            }
+        }
+    }
+    if let Some(meta) = &theme.meta {
+        for (field, value) in [
+            ("meta.version", meta.version.as_deref()),
+            ("meta.min_slate_version", meta.min_slate_version.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if !is_semver(value) {
+                    errors.push(format!(
+                        "{field}: invalid SemVer {value:?} (expected MAJOR.MINOR.PATCH, optional -prerelease or +build)"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(typography) = &theme.typography {
+        for (field, value, range) in [
+            (
+                "typography.body_size_px",
+                typography.body_size_px,
+                BODY_SIZE_PX_RANGE.clone(),
+            ),
+            (
+                "typography.line_height",
+                typography.line_height,
+                LINE_HEIGHT_RANGE.clone(),
+            ),
+        ] {
+            let Some(value) = value else { continue };
+            if !value.is_finite() {
+                errors.push(format!("{field}: {value} is not a finite number"));
+            } else if !range.contains(&value) {
+                errors.push(format!(
+                    "{field}: {value} out of range (expected {}..={})",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
     }
     if theme.light.is_none() && theme.dark.is_none() {
         errors.push("at least one of [light] or [dark] must be present".to_string());
@@ -480,6 +874,23 @@ fn scan_unknown_keys(value: &toml::Value) -> Vec<String> {
     for (key, val) in root {
         match key.as_str() {
             "schema" | "id" | "name" => {}
+            // Issue #144: the schema-2 tables; inner keys are checked
+            // against the fixed key lists so typos carry field paths.
+            "meta" | "typography" | "source" => {
+                let Some(table) = val.as_table() else {
+                    continue; // typed parse reports the type mismatch
+                };
+                let allowed: &[&str] = match key.as_str() {
+                    "meta" => META_KEYS,
+                    "typography" => TYPOGRAPHY_KEYS,
+                    _ => SOURCE_KEYS,
+                };
+                for (inner_key, _) in table {
+                    if !allowed.contains(&inner_key.as_str()) {
+                        errors.push(format!("{key}.{inner_key}: unknown key"));
+                    }
+                }
+            }
             "light" | "dark" => {
                 let Some(variant) = val.as_table() else {
                     continue; // typed parse reports the type mismatch
@@ -551,6 +962,36 @@ impl Theme {
         } else {
             Err(errors)
         }
+    }
+
+    /// Resolves the theme's typography against the built-in defaults
+    /// (issue #144, REQ-002): an absent `[typography]` table — or an
+    /// absent or blank key inside it — keeps the built-in default. The
+    /// color resolution of [`Theme::resolve`] is unaffected.
+    pub fn resolve_typography(&self) -> ResolvedTypography {
+        let mut resolved = ResolvedTypography::default();
+        let Some(typography) = &self.typography else {
+            return resolved;
+        };
+        for (slot, requested) in [
+            (&mut resolved.body_font, typography.body_font.as_deref()),
+            (
+                &mut resolved.heading_font,
+                typography.heading_font.as_deref(),
+            ),
+            (&mut resolved.mono_font, typography.mono_font.as_deref()),
+        ] {
+            if let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) {
+                *slot = name.to_string();
+            }
+        }
+        if let Some(size) = typography.body_size_px {
+            resolved.body_size_px = size;
+        }
+        if let Some(line_height) = typography.line_height {
+            resolved.line_height = line_height;
+        }
+        resolved
     }
 
     /// Fills every block and key for variant `v` from the built-in theme
@@ -660,6 +1101,9 @@ pub fn builtin_light() -> Theme {
         schema: SCHEMA_VERSION,
         id: "builtin-light".to_string(),
         name: "Built-in Light".to_string(),
+        meta: None,
+        typography: None,
+        source: None,
         light: Some(Variant {
             preview: Some(builtin_preview_light()),
             chrome: Some(builtin_chrome_light()),
@@ -677,6 +1121,9 @@ pub fn builtin_dark() -> Theme {
         schema: SCHEMA_VERSION,
         id: "builtin-dark".to_string(),
         name: "Built-in Dark".to_string(),
+        meta: None,
+        typography: None,
+        source: None,
         light: None,
         dark: Some(Variant {
             preview: Some(builtin_preview_dark()),
@@ -1239,10 +1686,10 @@ name = "No Schema"
     }
 
     #[test]
-    fn schema_bump_is_rejected() {
+    fn unknown_schema_version_is_rejected() {
         let errors = Theme::from_toml(
             r##"
-schema = 2
+schema = 99
 id = "future"
 name = "Future"
 [light]
@@ -1250,11 +1697,427 @@ name = "Future"
         )
         .expect_err("unknown schema version must be rejected");
         assert!(
-            errors
-                .iter()
-                .any(|e| e.starts_with("schema:") && e.contains("unsupported schema version 2")),
+            errors.iter().any(|e| e.starts_with("schema:")
+                && e.contains("unsupported schema version 99")
+                && e.contains("schema 1 or 2")),
             "{errors:?}"
         );
+    }
+
+    // ----- issue #144: schema-2 manifest (REQ-001/REQ-002) -----
+
+    /// A complete `schema = 2` manifest: all three v2 tables plus a
+    /// light variant with one preview color (design §1 contract).
+    fn schema_two_manifest() -> String {
+        r##"schema = 2
+id = "nord-slate"
+name = "Nord Slate"
+
+[meta]
+author = "Jane Doe"
+version = "1.0.0"
+description = "Calm Arctic palette."
+license = "MIT"
+homepage = "https://example.invalid/nord-slate"
+repository = "https://github.com/janedoe/nord-slate-theme"
+min_slate_version = "0.3.0"
+tags = ["dark", "nord"]
+
+[typography]
+body_font = "Inter"
+heading_font = "Merriweather"
+mono_font = "JetBrains Mono"
+body_size_px = 16.0
+line_height = 1.6
+
+[source]
+provider = "github"
+repo = "janedoe/nord-slate-theme"
+ref = "v1.0.0"
+path = "nord-slate.slate-theme.toml"
+
+[light]
+[light.preview]
+bg = "#ffffff"
+"##
+        .to_string()
+    }
+
+    #[test]
+    fn schema_two_parses_with_all_v2_tables() {
+        let theme = Theme::from_toml(&schema_two_manifest()).expect("valid schema-2 manifest");
+        assert_eq!(theme.schema, SCHEMA_V2);
+        let meta = theme.meta.expect("meta table");
+        assert_eq!(meta.author.as_deref(), Some("Jane Doe"));
+        assert_eq!(meta.version.as_deref(), Some("1.0.0"));
+        assert_eq!(meta.license.as_deref(), Some("MIT"));
+        assert_eq!(meta.min_slate_version.as_deref(), Some("0.3.0"));
+        assert_eq!(
+            meta.tags,
+            Some(vec!["dark".to_string(), "nord".to_string()])
+        );
+        let typography = theme.typography.expect("typography table");
+        assert_eq!(typography.body_font.as_deref(), Some("Inter"));
+        assert_eq!(typography.mono_font.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(typography.body_size_px, Some(16.0));
+        assert_eq!(typography.line_height, Some(1.6));
+        let source = theme.source.expect("source table");
+        assert_eq!(source.provider.as_deref(), Some("github"));
+        assert_eq!(source.repo.as_deref(), Some("janedoe/nord-slate-theme"));
+        assert_eq!(source.r#ref.as_deref(), Some("v1.0.0"));
+        assert_eq!(source.path.as_deref(), Some("nord-slate.slate-theme.toml"));
+    }
+
+    #[test]
+    fn schema_two_round_trips_through_serialization() {
+        let theme = Theme::from_toml(&schema_two_manifest()).expect("valid schema-2 manifest");
+        let out = toml::to_string(&theme).expect("serialize");
+        let again = Theme::from_toml(&out).expect("re-parse");
+        assert_eq!(theme, again);
+        assert_eq!(again.schema, SCHEMA_V2);
+        assert!(again.meta.is_some() && again.typography.is_some() && again.source.is_some());
+    }
+
+    #[test]
+    fn schema_two_accepts_each_v2_table_alone() {
+        for (extra, present) in [
+            ("[meta]\nauthor = \"Solo\"\n", "meta"),
+            ("[typography]\nbody_font = \"Inter\"\n", "typography"),
+            ("[source]\nprovider = \"github\"\n", "source"),
+        ] {
+            let toml = format!("schema = 2\nid = \"solo\"\nname = \"Solo\"\n[light]\n{extra}");
+            let theme = Theme::from_toml(&toml).unwrap_or_else(|e| panic!("{present}: {e:?}"));
+            assert_eq!(theme.schema, 2);
+        }
+        // and with none of them
+        Theme::from_toml("schema = 2\nid = \"bare\"\nname = \"Bare\"\n[light]\n")
+            .expect("bare schema-2 manifest");
+    }
+
+    #[test]
+    fn schema_two_preserves_color_resolution_fallbacks() {
+        let theme = Theme::from_toml(&schema_two_manifest()).expect("valid schema-2 manifest");
+        // absent [dark] → built-in dark in full, exactly as for schema 1
+        let resolved = theme.resolve(VariantKind::Dark);
+        let builtin = builtin_dark().resolve(VariantKind::Dark);
+        assert_eq!(resolved.preview.bg, builtin.preview.bg);
+        // present [light] block still wins over the built-in
+        let light = theme.resolve(VariantKind::Light);
+        assert_eq!(light.preview.bg.as_deref(), Some("#ffffff"));
+    }
+
+    #[test]
+    fn v2_tables_under_schema_one_are_rejected_with_a_hint() {
+        let errors = Theme::from_toml(
+            r##"
+schema = 1
+id = "mixed"
+name = "Mixed"
+[meta]
+author = "Someone"
+[typography]
+body_font = "Inter"
+[source]
+provider = "github"
+[light]
+"##,
+        )
+        .expect_err("v2 tables under schema 1 must be rejected");
+        for field in ["meta", "typography", "source"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e == &format!("{field}: requires schema = 2")),
+                "{field} hint missing in {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_keys_in_v2_tables_are_rejected_with_field_paths() {
+        let errors = Theme::from_toml(
+            r##"
+schema = 2
+id = "typos"
+name = "Typos"
+[meta]
+authr = "Someone"
+[typography]
+bodysize = 15
+[source]
+repositor = "x/y"
+[light]
+"##,
+        )
+        .expect_err("unknown v2 keys must be rejected");
+        assert!(
+            errors.iter().any(|e| e.contains("meta.authr: unknown key")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("typography.bodysize: unknown key")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("source.repositor: unknown key")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_semver_is_rejected_with_field_paths() {
+        for bad in [
+            "1.0", "v1.0.0", "01.2.3", "1.0.0.0", "1.0.0-", "1.0.0+", "abc", "1.0.0-01",
+        ] {
+            let toml = format!(
+                "schema = 2\nid = \"semver\"\nname = \"Semver\"\n[meta]\nversion = \"{bad}\"\n[light]\n"
+            );
+            let errors = Theme::from_toml(&toml)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.starts_with("meta.version: invalid SemVer")),
+                "{bad:?}: {errors:?}"
+            );
+        }
+        // min_slate_version follows the same rule
+        let errors = Theme::from_toml(
+            "schema = 2\nid = \"msv\"\nname = \"Msv\"\n[meta]\nmin_slate_version = \"2\"\n[light]\n",
+        )
+        .err()
+        .expect("invalid min_slate_version must be rejected");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("meta.min_slate_version: invalid SemVer")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn typography_bounds_are_enforced() {
+        for bad in ["10.9", "28.1", "9.0", "40.0"] {
+            let toml = format!(
+                "schema = 2\nid = \"size\"\nname = \"Size\"\n[typography]\nbody_size_px = {bad}\n[light]\n"
+            );
+            let errors = Theme::from_toml(&toml)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} unexpectedly accepted"));
+            assert!(
+                errors.iter().any(
+                    |e| e.starts_with("typography.body_size_px:") && e.contains("out of range")
+                ),
+                "{bad}: {errors:?}"
+            );
+        }
+        for good in ["11.0", "28.0", "16.5"] {
+            let toml = format!(
+                "schema = 2\nid = \"size\"\nname = \"Size\"\n[typography]\nbody_size_px = {good}\n[light]\n"
+            );
+            Theme::from_toml(&toml).unwrap_or_else(|e| panic!("{good}: {e:?}"));
+        }
+        for bad in ["1.05", "2.21", "0.5"] {
+            let toml = format!(
+                "schema = 2\nid = \"lh\"\nname = \"Lh\"\n[typography]\nline_height = {bad}\n[light]\n"
+            );
+            let errors = Theme::from_toml(&toml)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} unexpectedly accepted"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.starts_with("typography.line_height:") && e.contains("out of range")),
+                "{bad}: {errors:?}"
+            );
+        }
+        for good in ["1.1", "2.2", "1.6"] {
+            let toml = format!(
+                "schema = 2\nid = \"lh\"\nname = \"Lh\"\n[typography]\nline_height = {good}\n[light]\n"
+            );
+            Theme::from_toml(&toml).unwrap_or_else(|e| panic!("{good}: {e:?}"));
+        }
+        // non-finite values (programmatic: TOML syntax varies)
+        let mut theme =
+            Theme::from_toml("schema = 2\nid = \"nan\"\nname = \"N\"\n[light]\n").unwrap();
+        theme.typography = Some(Typography {
+            body_size_px: Some(f32::NAN),
+            line_height: Some(f32::INFINITY),
+            ..Default::default()
+        });
+        let errors = validate(&theme);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("typography.body_size_px:") && e.contains("not a finite")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("typography.line_height:") && e.contains("not a finite")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn newer_min_slate_version_warns_without_failing() {
+        let theme = Theme::from_toml(
+            "schema = 2\nid = \"future\"\nname = \"Future\"\n[meta]\nmin_slate_version = \"99.0.0\"\n[light]\n",
+        )
+        .expect("the warning must not fail validation");
+        let warnings = compatibility_warnings(&theme);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        match &warnings[0] {
+            ValidationWarning::MinSlateVersionNewer { requested, running } => {
+                assert_eq!(requested, "99.0.0");
+                assert_eq!(running, SLATE_VERSION);
+                assert!(warnings[0].to_string().contains("99.0.0"));
+            }
+            other => panic!("unexpected warning: {other:?}"),
+        }
+        // equal or older → no warning (a prerelease of the running
+        // core still does not outrank the release)
+        for version in ["0.0.1", "0.1.0", "0.4.0", "0.4.0-rc.1"] {
+            let toml = format!(
+                "schema = 2\nid = \"old\"\nname = \"Old\"\n[meta]\nmin_slate_version = \"{version}\"\n[light]\n"
+            );
+            let theme = Theme::from_toml(&toml).unwrap();
+            assert!(
+                compatibility_warnings(&theme).is_empty(),
+                "{version} must not warn"
+            );
+        }
+        // themes without [meta] → no warning
+        let plain =
+            Theme::from_toml("schema = 2\nid = \"plain\"\nname = \"Plain\"\n[light]\n").unwrap();
+        assert!(compatibility_warnings(&plain).is_empty());
+    }
+
+    #[test]
+    fn missing_fonts_warn_without_failing() {
+        let theme = Theme::from_toml(
+            "schema = 2\nid = \"fonts\"\nname = \"Fonts\"\n[typography]\nbody_font = \"NoSuch Serif\"\nmono_font = \"\"\n[light]\n",
+        )
+        .expect("the warning must not fail validation");
+        let warnings = font_warnings(&theme, &|_| false);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "blank mono_font must not warn: {warnings:?}"
+        );
+        match &warnings[0] {
+            ValidationWarning::MissingFont {
+                field,
+                requested,
+                fallback,
+            } => {
+                assert_eq!(*field, "typography.body_font");
+                assert_eq!(requested, "NoSuch Serif");
+                assert!(fallback.contains("serif"), "{fallback}");
+            }
+            other => panic!("unexpected warning: {other:?}"),
+        }
+        // host has everything installed → no warnings
+        assert!(font_warnings(&theme, &|_| true).is_empty());
+        // themes without [typography] → no warnings
+        let plain =
+            Theme::from_toml("schema = 2\nid = \"plain\"\nname = \"Plain\"\n[light]\n").unwrap();
+        assert!(font_warnings(&plain, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn resolved_typography_falls_back_to_built_in_defaults() {
+        // schema-1 theme without typography → pure defaults
+        let plain = Theme::from_toml("schema = 1\nid = \"plain\"\nname = \"Plain\"\n[light]\n")
+            .expect("valid schema-1 theme");
+        assert_eq!(plain.resolve_typography(), ResolvedTypography::default());
+        assert_eq!(DEFAULT_BODY_SIZE_PX, 16.0);
+        assert_eq!(DEFAULT_LINE_HEIGHT, 1.85);
+
+        // partial [typography]: present keys (trimmed) win, rest default
+        let theme = Theme::from_toml(
+            "schema = 2\nid = \"partial\"\nname = \"Partial\"\n[typography]\nbody_font = \"  Inter  \"\nbody_size_px = 18.0\n[light]\n",
+        )
+        .expect("valid");
+        let resolved = theme.resolve_typography();
+        assert_eq!(resolved.body_font, "Inter");
+        assert_eq!(resolved.body_size_px, 18.0);
+        assert_eq!(resolved.heading_font, "");
+        assert_eq!(resolved.mono_font, "");
+        assert_eq!(resolved.line_height, DEFAULT_LINE_HEIGHT);
+
+        // blank/whitespace-only families stay at the built-in default
+        let blank = Theme::from_toml(
+            "schema = 2\nid = \"blank\"\nname = \"Blank\"\n[typography]\nbody_font = \"   \"\nmono_font = \"\"\n[light]\n",
+        )
+        .expect("valid");
+        let resolved = blank.resolve_typography();
+        assert_eq!(resolved.body_font, "");
+        assert_eq!(resolved.mono_font, "");
+
+        // fully specified [typography]: every key is honored
+        let full = Theme::from_toml(&schema_two_manifest()).expect("valid schema-2 manifest");
+        let resolved = full.resolve_typography();
+        assert_eq!(resolved.body_font, "Inter");
+        assert_eq!(resolved.heading_font, "Merriweather");
+        assert_eq!(resolved.mono_font, "JetBrains Mono");
+        assert_eq!(resolved.body_size_px, 16.0);
+        assert_eq!(resolved.line_height, 1.6);
+    }
+
+    #[test]
+    fn semver_helpers_unit() {
+        for good in [
+            "0.0.0",
+            "1.0.0",
+            "10.20.30",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-0.3.7",
+            "1.0.0-x.7.z.92",
+            "1.0.0+build",
+            "1.0.0+build.5",
+            "1.0.0-alpha+001",
+            "1.0.0-rc.1+build.5",
+        ] {
+            assert!(is_semver(good), "{good:?} must be valid");
+        }
+        for bad in [
+            "",
+            "1",
+            "1.0",
+            "1.0.0.0",
+            "v1.0.0",
+            "01.2.3",
+            "1.02.3",
+            "1.0.01",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-01",
+            "1.0.0 alpha",
+            "1.0.0-alpha_",
+            "a.b.c",
+            "-1.0.0",
+            "1.0.0..0",
+            "1..0",
+            "1.0.0+a..b",
+            "1.0.0-alpha..1",
+        ] {
+            assert!(!is_semver(bad), "{bad:?} must be invalid");
+        }
+        assert!(semver_newer("1.0.1", "1.0.0"));
+        assert!(semver_newer("2.0.0", "1.9.9"));
+        assert!(semver_newer("1.0.0", "1.0.0-alpha"));
+        assert!(!semver_newer("1.0.0-alpha", "1.0.0"));
+        assert!(!semver_newer("1.0.0", "1.0.0"));
+        assert!(!semver_newer("0.9.0", "1.0.0"));
+        assert!(semver_newer("99.0.0", SLATE_VERSION));
     }
 
     #[test]
