@@ -26,8 +26,18 @@
 //! which makes usvg's default font selector — the SVG family list plus
 //! a `Serif` fallback query — resolve to the bundled face for any SVG
 //! PlantUML emits (verified: PlantUML SVGs use `sans-serif`).
+//!
+//! Issue #166: the same database also loads system fonts once per
+//! process. usvg's per-glyph fallback then paints Hangul/CJK from a
+//! covering platform face while Latin stays on Cousine, matching the
+//! Mermaid path from issue #65.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Process-wide rasterization font database (issue #166). System font
+/// discovery walks the platform font roots, so every native render
+/// shares one scan instead of repeating it per diagram.
+static SHARED_FONT_DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
 
 /// Why the native path could not produce PNG bytes (issue #47).
 ///
@@ -127,7 +137,7 @@ pub(crate) fn is_empty_render(svg: &str) -> bool {
 /// injected (see module docs).
 fn svg_to_png(svg: &str) -> Result<Vec<u8>, String> {
     let mut opts = resvg::usvg::Options::default();
-    opts.fontdb = Arc::new(bundled_font_db());
+    opts.fontdb = shared_font_db();
     let tree = resvg::usvg::Tree::from_str(svg, &opts).map_err(|e| format!("usvg parse: {e}"))?;
     let size = tree.size();
     let width = size.width().ceil().max(1.0) as u32;
@@ -142,18 +152,105 @@ fn svg_to_png(svg: &str) -> Result<Vec<u8>, String> {
     pixmap.encode_png().map_err(|e| format!("png encode: {e}"))
 }
 
+/// Shared `fontdb` used by every native rasterization (issue #166).
+fn shared_font_db() -> Arc<fontdb::Database> {
+    SHARED_FONT_DB
+        .get_or_init(|| Arc::new(bundled_font_db()))
+        .clone()
+}
+
 /// A `fontdb` preloaded with the bundled Cousine faces, with every
 /// generic family mapped onto "Cousine" so usvg's default selector
 /// (SVG family list + `Serif` fallback) always resolves offline.
+/// System fonts are loaded so missing glyphs (Hangul/CJK) can fall
+/// back; generic families are then pinned to Cousine again because
+/// `load_system_fonts` rewrites those mappings.
 fn bundled_font_db() -> fontdb::Database {
     let mut db = fontdb::Database::new();
     for face in merman_export::bundled_font_data() {
         db.load_font_data(face);
     }
+    db.load_system_fonts();
+    // `load_system_fonts` rewrites the generic family names from the
+    // platform defaults, so pin them back to Cousine afterwards.
+    // Latin metrics stay on the bundled face; usvg still falls back
+    // per glyph for scripts Cousine does not cover.
     db.set_serif_family("Cousine");
     db.set_sans_serif_family("Cousine");
     db.set_cursive_family("Cousine");
     db.set_fantasy_family("Cousine");
     db.set_monospace_family("Cousine");
     db
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face_covers(db: &fontdb::Database, ch: char) -> bool {
+        db.faces().any(|face| {
+            db.with_face_data(face.id, |data, index| {
+                ttf_parser::Face::parse(data, index)
+                    .ok()
+                    .and_then(|parsed| parsed.glyph_index(ch))
+                    .is_some()
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn shared_fontdb_keeps_cousine_and_memoizes() {
+        let db = shared_font_db();
+        let again = shared_font_db();
+        assert!(
+            Arc::ptr_eq(&db, &again),
+            "system font scan must run at most once per process"
+        );
+        assert_eq!(db.family_name(&fontdb::Family::SansSerif), "Cousine");
+        assert_eq!(db.family_name(&fontdb::Family::Serif), "Cousine");
+        assert_eq!(db.family_name(&fontdb::Family::Monospace), "Cousine");
+        let cousine = fontdb::Query {
+            families: &[fontdb::Family::Name("Cousine")],
+            ..fontdb::Query::default()
+        };
+        assert!(
+            db.query(&cousine).is_some(),
+            "bundled Cousine must remain the primary face"
+        );
+        assert!(face_covers(&db, 'A'), "Cousine must cover Latin");
+        // When a CJK/Hangul family is installed, the shared db must
+        // resolve coverage so usvg can fall back off Cousine.
+        const CJK_FAMILIES: [&str; 6] = [
+            "Noto Sans CJK KR",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK SC",
+            "Noto Sans KR",
+            "Malgun Gothic",
+            "Apple SD Gothic Neo",
+        ];
+        let has_cjk_family = db.faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| CJK_FAMILIES.contains(&name.as_str()))
+        });
+        if has_cjk_family {
+            assert!(
+                face_covers(&db, '한') || face_covers(&db, '中'),
+                "installed CJK family must cover Hangul or a CJK ideograph"
+            );
+        }
+    }
+
+    #[test]
+    fn native_renders_korean_sequence_diagram() {
+        let source = "@startuml\nAlice -> Bob: 안녕하세요\nBob --> Alice: 확인\n@enduml\n";
+        let png = render_png(source).expect("Korean sequence diagram renders natively");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(
+            png.len() > 500,
+            "Korean PlantUML render too small: {}",
+            png.len()
+        );
+    }
 }
