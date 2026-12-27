@@ -20,8 +20,8 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
@@ -41,6 +41,7 @@ use crate::plantuml::DiagramView;
 use crate::recent;
 use crate::surfaces::{RenderView, SurfaceKind};
 use crate::theme::{self, VariantKind};
+use crate::theme_github::{GitHubError, HttpResponse, HttpTransport};
 use crate::theme_manage;
 use crate::theme_state::{THEME_STATE_FILE, ThemeState};
 use crate::ui_state::{UI_STATE_FILE, UiState};
@@ -52,7 +53,7 @@ use crate::{
 
 use super::preview_view::RENDER_WAKE_POLL;
 use super::{
-    ColorBlock, ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, InlineInputKind,
+    ColorBlock, ContextMenuTarget, EXTERNAL_DROP_EXPAND_DWELL, GithubInstallPhase, InlineInputKind,
     SEARCH_SCAN_DEBOUNCE, SlateApp, TOAST_DISMISS, TOAST_NAME_EXISTS, TOAST_UNDO_DISMISS,
     ThemeColors, ToastAction, ToastMark, clear_recorded_opens, recorded_opens, sha256_hex,
 };
@@ -7295,4 +7296,431 @@ fn customizer_adds_syntax_key(cx: &mut TestAppContext) {
         (String::new(), String::new()),
         "the inputs cleared"
     );
+}
+// ---------------------------------------------------------------------------
+// Issue #149: the `Install from GitHub…` flow and the manual `Update`
+// action — headless UI tests over a scripted mock `HttpTransport`
+// (design §4 "HTTP testability": every GitHub flow runs 100% offline;
+// the transport injection is the acceptance seam).
+// ---------------------------------------------------------------------------
+
+/// Issue #149: a scripted [`HttpTransport`] — every URL is answered by
+/// the handler and recorded, so the tests can assert both the flows and
+/// the REQ-009 opt-in boundary (zero calls outside explicit clicks).
+struct GithubMockTransport {
+    handler: Arc<dyn Fn(&str) -> Result<HttpResponse, GitHubError> + Send + Sync>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl GithubMockTransport {
+    fn new(
+        handler: impl Fn(&str) -> Result<HttpResponse, GitHubError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handler: Arc::new(handler),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl HttpTransport for GithubMockTransport {
+    fn get(
+        &self,
+        url: &str,
+        _max_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<HttpResponse, GitHubError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(url.to_string());
+        (self.handler)(url)
+    }
+}
+
+fn mock_http(status: u16, retry_after: Option<u64>, body: &[u8]) -> HttpResponse {
+    HttpResponse {
+        status,
+        location: None,
+        retry_after,
+        body: body.to_vec(),
+    }
+}
+
+/// A Contents API JSON listing of one manifest file entry.
+fn contents_json(name: &str) -> HttpResponse {
+    mock_http(
+        200,
+        None,
+        format!(r#"[{{"name":"{name}","path":"{name}","type":"file"}}]"#).as_bytes(),
+    )
+}
+
+/// A Contents API JSON listing of several manifest file entries.
+fn contents_json_multi(names: &[&str]) -> HttpResponse {
+    let entries: Vec<String> = names
+        .iter()
+        .map(|name| format!(r#"{{"name":"{name}","path":"{name}","type":"file"}}"#))
+        .collect();
+    mock_http(200, None, format!("[{}]", entries.join(",")).as_bytes())
+}
+
+/// The repository API response carrying `default_branch`.
+fn repo_json(branch: &str) -> HttpResponse {
+    mock_http(
+        200,
+        None,
+        format!(r#"{{"default_branch":"{branch}"}}"#).as_bytes(),
+    )
+}
+
+/// A raw manifest response (the fixture theme — schema 1, one accent).
+fn theme_http_response(id: &str, name: &str, accent: &str) -> HttpResponse {
+    mock_http(200, None, theme_fixture(id, name, accent).as_bytes())
+}
+
+/// Inject the mock as the app's GitHub transport (design §4's seam).
+fn inject_github_transport(
+    app: &Entity<SlateApp>,
+    transport: Arc<GithubMockTransport>,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|_, app_cx| app.update(app_cx, |shell, _| shell.github_transport = transport));
+}
+
+/// Open the install form and set its input text through the real state
+/// (the [`set_pending_input`] seam — the headless platform has no IME,
+/// so programmatic value writes stand in for typing).
+fn open_github_form_and_type(app: &Entity<SlateApp>, value: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.open_github_install(window, shell_cx);
+            let input = shell
+                .github_install
+                .as_ref()
+                .expect("the install form is open")
+                .input
+                .clone();
+            input.update(shell_cx, |state, state_cx| {
+                state.set_value(value.to_string(), window, state_cx)
+            });
+        })
+    });
+}
+
+/// Submit the install form through the real handler (the Enter path's
+/// landing point).
+fn submit_github_form(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.submit_github_install(shell_cx)
+        })
+    });
+}
+
+/// The install form's phase as a test-facing string (`None` = closed).
+fn gh_phase(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, app_cx| {
+        app.read(app_cx)
+            .github_install
+            .as_ref()
+            .map(|install| match &install.phase {
+                GithubInstallPhase::Form => "form".to_string(),
+                GithubInstallPhase::Fetching => "fetching".to_string(),
+                GithubInstallPhase::Selection { themes, .. } => {
+                    format!("selection:{}", themes.len())
+                }
+            })
+    })
+}
+
+/// The in-flight update's theme id (`None` = idle).
+fn gh_updating(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, app_cx| app.read(app_cx).theme_updating.clone())
+}
+
+/// Issue #149: park until `done` holds — the GitHub workers complete on
+/// the background executor, so a single park can return before the
+/// foreground completion lands. Bounded: 200 × (park + 5 ms).
+fn park_until_done(
+    cx: &mut VisualTestContext,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Issue #149 (REQ-007/REQ-009): `owner/repo` with one manifest
+/// installs directly after validation — the `[source]` provenance is
+/// recorded (including the resolved default-branch ref), the theme
+/// shows in the picker immediately with an activation hint, the form
+/// closes, and the opt-in boundary holds: startup, picker open, and
+/// theme selection make zero transport calls before the explicit
+/// submit.
+#[gpui::test]
+fn github_install_single_theme_records_source_and_lists(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let transport = GithubMockTransport::new(|url| {
+        if url.starts_with("https://api.github.com/repos/o/r/contents") {
+            Ok(contents_json("frost.slate-theme.toml"))
+        } else if url.starts_with("https://api.github.com/repos/o/r") {
+            Ok(repo_json("main"))
+        } else if url
+            .starts_with("https://raw.githubusercontent.com/o/r/main/frost.slate-theme.toml")
+        {
+            Ok(theme_http_response("frost", "Frost", "#aabbcc"))
+        } else {
+            Err(GitHubError::NotFound(url.to_string()))
+        }
+    });
+    inject_github_transport(&app, transport.clone(), cx);
+
+    open_theme_menu(&app, cx);
+    select_theme(&app, None, cx);
+    // REQ-009: zero background network calls on startup/open/selection.
+    assert_eq!(transport.call_count(), 0);
+
+    open_github_form_and_type(&app, "o/r", cx);
+    submit_github_form(&app, cx);
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("Installed"))
+    });
+
+    let path = themes_dir().join(format!("frost{}", theme_manage::THEME_FILE_SUFFIX));
+    let text = fs::read_to_string(&path).expect("the installed theme file");
+    // REQ-008: the install records the `[source]` provenance.
+    assert!(text.contains("provider = \"github\""), "{text}");
+    assert!(text.contains("repo = \"o/r\""), "{text}");
+    assert!(text.contains("ref = \"main\""), "{text}");
+    assert!(text.contains("path = \"frost.slate-theme.toml\""), "{text}");
+    // REQ-007: the theme shows in the picker immediately; the form closed.
+    assert_eq!(gh_phase(&app, cx), None);
+    assert_eq!(menu_theme_ids(&app, cx), vec!["frost".to_string()]);
+    let message = menu_message(&app, cx).expect("the install message");
+    assert!(message.contains("Installed Frost"), "{message}");
+    assert!(message.contains("activate"), "{message}");
+}
+
+/// Issue #149 (REQ-007): a multi-theme repository presents the
+/// selection list before any file is written; the chosen candidate
+/// installs and the unchosen one stays out until picked.
+#[gpui::test]
+fn github_install_multi_theme_presents_selection_list(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let transport = GithubMockTransport::new(|url| {
+        if url.starts_with("https://api.github.com/repos/o/r/contents") {
+            Ok(contents_json_multi(&[
+                "aurora.slate-theme.toml",
+                "frost.slate-theme.toml",
+            ]))
+        } else if url.starts_with("https://api.github.com/repos/o/r") {
+            Ok(repo_json("main"))
+        } else if url.contains("raw.githubusercontent.com") {
+            if url.contains("frost") {
+                Ok(theme_http_response("frost", "Frost", "#aabbcc"))
+            } else {
+                Ok(theme_http_response("aurora", "Aurora", "#ddeeff"))
+            }
+        } else {
+            Err(GitHubError::NotFound(url.to_string()))
+        }
+    });
+    inject_github_transport(&app, transport.clone(), cx);
+
+    open_theme_menu(&app, cx);
+    open_github_form_and_type(&app, "o/r", cx);
+    submit_github_form(&app, cx);
+    park_until_done(cx, |cx| {
+        gh_phase(&app, cx).as_deref() == Some("selection:2")
+    });
+    assert_eq!(gh_phase(&app, cx).as_deref(), Some("selection:2"));
+    // REQ-007: nothing is written before the user picks.
+    assert!(
+        !themes_dir()
+            .join(format!("aurora{}", theme_manage::THEME_FILE_SUFFIX))
+            .exists()
+    );
+    assert!(
+        !themes_dir()
+            .join(format!("frost{}", theme_manage::THEME_FILE_SUFFIX))
+            .exists()
+    );
+
+    // The discovery sorts by path: aurora = 0, frost = 1. Pick frost.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.install_selected_github_theme(1, shell_cx)
+        })
+    });
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("Installed Frost"))
+    });
+
+    let text =
+        fs::read_to_string(themes_dir().join(format!("frost{}", theme_manage::THEME_FILE_SUFFIX)))
+            .expect("the installed theme file");
+    assert!(text.contains("repo = \"o/r\""), "{text}");
+    assert_eq!(menu_theme_ids(&app, cx), vec!["frost".to_string()]);
+    // The unchosen candidate stays out.
+    assert!(
+        !themes_dir()
+            .join(format!("aurora{}", theme_manage::THEME_FILE_SUFFIX))
+            .exists()
+    );
+}
+
+/// Issue #149 (REQ-008): the manual `Update` re-fetches the recorded
+/// `[source]` (pinned ref → exactly one raw call), replaces the local
+/// file in place with the id preserved, and a failed update leaves the
+/// existing file byte-for-byte intact with an actionable error.
+#[gpui::test]
+fn github_update_refreshes_in_place_and_preserves_on_failure(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    // A GitHub-installed theme: schema 2 with [source] pinned to v1.0.0.
+    let dir = themes_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("nord{}", theme_manage::THEME_FILE_SUFFIX));
+    fs::write(
+        &path,
+        "schema = 2\nid = \"nord\"\nname = \"Nord\"\n\n[source]\nprovider = \"github\"\nrepo = \"janedoe/nord\"\nref = \"v1.0.0\"\npath = \"nord.slate-theme.toml\"\n\n[light]\n\n[light.chrome]\naccent = \"#111111\"\n",
+    )
+    .unwrap();
+
+    open_theme_menu(&app, cx);
+    assert_eq!(menu_theme_ids(&app, cx), vec!["nord".to_string()]);
+    // Review G1: commit the theme first so the update lands on the
+    // active slot — the repaint reads the slot, and the stale
+    // pre-update theme must not survive the update.
+    select_theme(&app, Some("nord"), cx);
+
+    // Success: the pinned ref resolves without a default-branch call.
+    let ok = GithubMockTransport::new(|url| {
+        if url.starts_with(
+            "https://raw.githubusercontent.com/janedoe/nord/v1.0.0/nord.slate-theme.toml",
+        ) {
+            Ok(theme_http_response("nord", "Nord", "#222222"))
+        } else {
+            Err(GitHubError::NotFound(url.to_string()))
+        }
+    });
+    inject_github_transport(&app, ok.clone(), cx);
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.update_theme("nord".to_string(), shell_cx)
+        })
+    });
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("Updated"))
+    });
+    let updated = fs::read_to_string(&path).expect("the theme file");
+    assert!(updated.contains("#222222"), "{updated}");
+    assert!(updated.contains("id = \"nord\""), "{updated}");
+    assert!(updated.contains("provider = \"github\""), "{updated}");
+    assert_eq!(
+        ok.urls(),
+        vec![
+            "https://raw.githubusercontent.com/janedoe/nord/v1.0.0/nord.slate-theme.toml"
+                .to_string()
+        ]
+    );
+    assert_eq!(gh_updating(&app, cx), None);
+    // Review G1: the committed slot holds the UPDATED theme — a stale
+    // pre-update theme would keep the old colors on screen.
+    let slot = theme::active_user_theme().expect("the active theme slot");
+    assert_eq!(slot.id, "nord");
+    assert_eq!(
+        slot.light
+            .as_ref()
+            .and_then(|variant| variant.chrome.as_ref())
+            .and_then(|chrome| chrome.accent.as_deref()),
+        Some("#222222"),
+        "the slot reflects the updated theme's content"
+    );
+
+    // Failure: the file stays byte-for-byte intact; the error surfaces.
+    let failing = GithubMockTransport::new(|url| Err(GitHubError::NotFound(url.to_string())));
+    inject_github_transport(&app, failing.clone(), cx);
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.set_theme_menu_message("idle".to_string(), shell_cx);
+            shell.update_theme("nord".to_string(), shell_cx)
+        })
+    });
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("Update failed"))
+    });
+    let after = fs::read_to_string(&path).expect("the theme file");
+    assert_eq!(updated, after, "the failed update left the file intact");
+    assert_eq!(gh_updating(&app, cx), None);
+}
+
+/// Issue #149 (REQ-010): invalid input, a 404, and a rate limit each
+/// render a distinct actionable message; the rate-limit message carries
+/// the raw-URL workaround hint (M4's deferred-risk mitigation); an
+/// invalid spec makes zero transport calls; a failed fetch returns the
+/// form to `Form` so the input survives for a retry.
+#[gpui::test]
+fn github_install_error_states_render_actionable_messages(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+
+    open_theme_menu(&app, cx);
+
+    // Invalid spec — parse fails on the UI thread; no network at all.
+    let transport = GithubMockTransport::new(|url| Err(GitHubError::NotFound(url.to_string())));
+    inject_github_transport(&app, transport.clone(), cx);
+    open_github_form_and_type(&app, "not a spec", cx);
+    submit_github_form(&app, cx);
+    cx.run_until_parked();
+    let message = menu_message(&app, cx).expect("the invalid-spec message");
+    assert!(message.contains("invalid GitHub theme input"), "{message}");
+    assert_eq!(transport.call_count(), 0);
+
+    // 404 from the Contents API.
+    open_github_form_and_type(&app, "o/r", cx);
+    submit_github_form(&app, cx);
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("not found"))
+    });
+    let message = menu_message(&app, cx).expect("the 404 message");
+    assert!(message.contains("not found"), "{message}");
+    assert_eq!(gh_phase(&app, cx).as_deref(), Some("form"));
+
+    // Rate limit — the message carries the raw-URL workaround hint.
+    let limited = GithubMockTransport::new(|url| {
+        if url.starts_with("https://api.github.com") {
+            Ok(mock_http(403, Some(30), b"{}"))
+        } else {
+            Err(GitHubError::NotFound(url.to_string()))
+        }
+    });
+    inject_github_transport(&app, limited.clone(), cx);
+    open_github_form_and_type(&app, "o/r", cx);
+    submit_github_form(&app, cx);
+    park_until_done(cx, |cx| {
+        menu_message(&app, cx).is_some_and(|message| message.contains("rate limit"))
+    });
+    let message = menu_message(&app, cx).expect("the rate-limit message");
+    assert!(message.contains("rate limit"), "{message}");
+    assert!(
+        message.contains("raw.githubusercontent.com"),
+        "the rate-limit message must carry the raw-URL workaround hint: {message}"
+    );
+    assert_eq!(gh_phase(&app, cx).as_deref(), Some("form"));
 }

@@ -100,6 +100,9 @@ impl SlateApp {
             // committed theme again — the restore never writes state.
             self.restore_committed_theme(cx);
             self.theme_menu = None;
+            // Issue #149: the install form dies with the picker — an
+            // in-flight fetch's result is dropped when it lands.
+            self.github_install = None;
             cx.notify();
         }
     }
@@ -333,7 +336,9 @@ impl SlateApp {
 
     /// Replaces the menu's scanned lists from a fresh rescan (issue #91
     /// item 8 — every management action ends here except selection).
-    fn rescan_themes(&mut self, cx: &mut Context<Self>) {
+    /// `pub(crate)` for issue #149: the GitHub install and update
+    /// flows end in a rescan like every other management action.
+    pub(crate) fn rescan_themes(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = theme_manage::themes_dir() else {
             return;
         };
@@ -347,7 +352,9 @@ impl SlateApp {
 
     /// Sets the menu's message line (issue #91 item 9 — errors render
     /// here; they never close the app or change the active theme).
-    fn set_theme_menu_message(&mut self, message: String, cx: &mut Context<Self>) {
+    /// `pub(crate)` for issue #149: the GitHub install/update flows
+    /// surface their messages through this same channel.
+    pub(crate) fn set_theme_menu_message(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(menu) = self.theme_menu.as_mut() {
             menu.message = Some(message);
         }
@@ -477,6 +484,8 @@ impl SlateApp {
         // One row per valid user theme: name selects, Edit/Duplicate…/
         // Export…/Delete act, hover previews (issue #92 item 2).
         // Issue #148: `Edit` opens the live customizer on the file.
+        // Issue #149 (REQ-008): themes carrying a GitHub `[source]`
+        // also get the manual `Update` button.
         for theme in &menu.themes {
             let theme_id = theme.id.clone();
             let active = selected_id.as_deref() == Some(theme.id.as_str());
@@ -490,6 +499,18 @@ impl SlateApp {
             let delete_id = theme_id.clone();
             let entity5 = self.entity.clone();
             let preview_id = theme_id.clone();
+            let has_source = theme_has_github_source(theme);
+            let updating = self.theme_updating.as_deref() == Some(theme.id.as_str());
+            let entity6 = self.entity.clone();
+            let update_id = theme_id.clone();
+            let on_update: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>> =
+                if has_source {
+                    Some(Box::new(move |_, _, cx| {
+                        entity6.update(cx, |this, cx| this.update_theme(update_id.clone(), cx))
+                    }))
+                } else {
+                    None
+                };
             list = list.child(user_theme_row(
                 theme,
                 active,
@@ -515,6 +536,8 @@ impl SlateApp {
                         this.preview_theme(Some(preview_id.clone()), cx)
                     })
                 }),
+                on_update,
+                updating,
             ));
         }
         panel = panel.child(list);
@@ -534,6 +557,19 @@ impl SlateApp {
             false,
             &c,
             move |_, _, cx| entity.update(cx, |this, cx| this.prompt_import_theme(cx)),
+            None,
+        ));
+        // Issue #149 (REQ-007): the `Install from GitHub…` entry — the
+        // row opens the inline input form inside the picker panel
+        // (design §4: discovery + fetch run on a background worker;
+        // the network is touched only by this explicit click).
+        let entity = self.entity.clone();
+        panel = panel.child(theme_menu_row(
+            "theme-menu-github-install",
+            "Install from GitHub…",
+            false,
+            &c,
+            move |_, window, cx| entity.update(cx, |this, cx| this.open_github_install(window, cx)),
             None,
         ));
         for (id, kind, label) in [
@@ -591,6 +627,13 @@ impl SlateApp {
             move |_, _, cx| entity.update(cx, |this, cx| this.rescan_themes(cx)),
             None,
         ));
+
+        // Issue #149: the install form (input / progress / selection
+        // list) renders inside the picker panel, above the message
+        // area. `None` when the form is closed.
+        if let Some(section) = self.github_install_section() {
+            panel = panel.child(section);
+        }
 
         // Message area + invalid files (issue #91 item 9).
         if let Some(message) = &menu.message {
@@ -681,8 +724,12 @@ fn theme_menu_row(
 
 /// A user theme row: the name (click selects) plus Edit/Export…/Delete
 /// action buttons on the right (issue #148 adds `Edit` — the live
-/// customizer's entry point). Issue #92: hovering anywhere on the
-/// row previews the theme (`on_preview`).
+/// customizer's entry point). Issue #149 (REQ-008): a theme carrying a
+/// GitHub `[source]` also shows the manual `Update` button (`on_update`
+/// `Some`, labelled "Updating…" while its fetch is in flight).
+/// Issue #92: hovering anywhere on the row previews the theme
+/// (`on_preview`).
+#[allow(clippy::too_many_arguments)]
 fn user_theme_row(
     theme: &Theme,
     active: bool,
@@ -692,8 +739,10 @@ fn user_theme_row(
     on_export: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_delete: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_preview: Box<dyn Fn(&mut Window, &mut App) + 'static>,
+    on_update: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    updating: bool,
 ) -> impl IntoElement {
-    let row = div()
+    let mut row = div()
         .id(format!("theme-row-{}", theme.id))
         .flex()
         .items_center()
@@ -714,13 +763,22 @@ fn user_theme_row(
                 .cursor_pointer()
                 .child(theme.name.clone())
                 .on_click(on_select),
-        )
-        .child(theme_action_button(
-            format!("theme-edit-{}", theme.id),
-            "Edit",
+        );
+    row = row.child(theme_action_button(
+        format!("theme-edit-{}", theme.id),
+        "Edit",
+        colors,
+        on_edit,
+    ));
+    if let Some(on_update) = on_update {
+        row = row.child(theme_action_button(
+            format!("theme-update-{}", theme.id),
+            if updating { "Updating…" } else { "Update" },
             colors,
-            on_edit,
-        ))
+            on_update,
+        ));
+    }
+    row = row
         .child(theme_action_button(
             format!("theme-export-{}", theme.id),
             "Export…",
@@ -790,7 +848,9 @@ fn builtin_theme_row(
 }
 
 /// A small action button inside a user theme row.
-fn theme_action_button(
+/// `pub(crate)` for issue #149: the install form's `Cancel` and the
+/// selection rows reuse the same button styling.
+pub(crate) fn theme_action_button(
     id: String,
     label: &str,
     colors: &ThemeColors,

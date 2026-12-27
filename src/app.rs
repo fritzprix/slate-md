@@ -61,6 +61,7 @@ use crate::rendered;
 use crate::scroll_sync;
 use crate::surfaces;
 use crate::theme::VariantKind;
+use crate::theme_github::{HttpTransport, UreqTransport};
 use crate::theme_state::ThemeState;
 use crate::ui_state;
 use crate::view_mode::ViewMode;
@@ -82,6 +83,7 @@ mod chrome;
 mod explorer;
 mod file_menu;
 mod folder_menu;
+mod github_install;
 #[cfg(test)]
 mod headless_tests;
 mod panes;
@@ -99,6 +101,7 @@ mod zoom_viewer;
 pub(crate) use chrome::*;
 pub(crate) use explorer::*;
 pub(crate) use folder_menu::*;
+pub(crate) use github_install::*;
 pub(crate) use panes::*;
 pub(crate) use preview_view::*;
 pub(crate) use search::*;
@@ -226,6 +229,19 @@ pub struct SlateApp {
     /// right-side non-modal panel editing one user theme. `None` =
     /// closed.
     theme_customizer: Option<CustomizerState>,
+    /// Issue #149 (REQ-007): the open `Install from GitHub…` form
+    /// inside the theme picker — the input and its fetch phase. `None`
+    /// = the form is closed; it dies with the picker and a result
+    /// landing after the close is dropped.
+    github_install: Option<GithubInstallState>,
+    /// Issue #149 (REQ-008): the theme id with an `Update` fetch in
+    /// flight — `None` = idle (one update runs at a time).
+    theme_updating: Option<String>,
+    /// Issue #149: the network boundary for the GitHub install/update
+    /// workers (design §4 "HTTP testability"). `UreqTransport` in
+    /// production; the headless tests inject a scripted mock so every
+    /// flow runs 100% offline (REQ-009/REQ-010).
+    github_transport: Arc<dyn HttpTransport + Send + Sync>,
     /// Issue #113: the File dropdown (menu bar) is open.
     file_menu_open: bool,
     /// Issue #113: the "Open Recent ▸" submenu inside the File
@@ -469,6 +485,13 @@ impl SlateApp {
             theme_menu: None,
             // Issue #148: the live customizer starts closed.
             theme_customizer: None,
+            // Issue #149: the GitHub install form starts closed, no
+            // update runs at boot, and the production transport is the
+            // ureq client — the network is touched only by an explicit
+            // install/selection/update click (REQ-009).
+            github_install: None,
+            theme_updating: None,
+            github_transport: Arc::new(UreqTransport),
             // Issue #113: the File menu and its recent submenu start
             // closed.
             file_menu_open: false,
@@ -585,6 +608,12 @@ impl SlateApp {
     /// is the result).
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.cancel_inline_input(cx) {
+            return;
+        }
+        // Issue #149: the GitHub install form's input takes Escape
+        // before the picker it renders in — the form closes, the
+        // picker stays open.
+        if self.cancel_github_install(cx) {
             return;
         }
         // Issue #125: the folder-delete confirm modal dismisses on
