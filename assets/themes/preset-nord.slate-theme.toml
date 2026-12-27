@@ -1,0 +1,156 @@
+# Built-in theme preset — "Nord" (issue #156, M1).
+#
+# Canonical Nord palette (nordtheme.com): Snow Storm light variant,
+# Polar Night dark variant. Typography per SPEC.md REQ-001:
+# body Inter / heading Inter / mono JetBrains Mono — all bundled
+# (see src/bundled_fonts.rs), so the preset works without system fonts.
+#
+# Light accent is a darkened Nord frost blue (#456A96) so `accent` vs
+# preview `bg` clears the WCAG AA 4.5:1 gate that
+# `Resolved::contrast_warnings` enforces (issue #156); the dark accent
+# is the canonical #88C0D0.
+
+schema = 2
+id = "preset-nord"
+name = "Nord"
+
+[typography]
+body_font = "Inter"
+heading_font = "Inter"
+mono_font = "JetBrains Mono"
+body_size_px = 15.0
+line_height = 1.55
+
+[light]
+
+[light.preview]
+bg = "#ECEFF4"
+ink = "#2E3440"
+ink_dim = "#4C566A"
+accent = "#456A96"
+code_bg = "#E5E9F0"
+code_ink = "#3B4252"
+pre_bg = "#E5E9F0"
+pre_border = "#D8DEE9"
+quote_bar = "#5E81AC"
+quote_ink = "#4C566A"
+border = "#D8DEE9"
+table_head_bg = "#E5E9F0"
+
+[light.chrome]
+accent = "#456A96"
+active_keycap_bg = "#456A96"
+active_keycap_fg = "#ECEFF4"
+active_keycap_border = "#3B5C80"
+panel_bg = "#E8ECF2"
+hairline = "#D8DEE9"
+control_border = "#BCC8D6"
+surface = "#E5E9F0"
+ink = "#2E3440"
+hover_wash = "#DFE5EC"
+keycap_bg = "#E5E9F0"
+keycap_fg = "#4C566A"
+muted = "#7B88A1"
+
+[light.editor]
+background = "#ECEFF4"
+foreground = "#2E3440"
+selection = "#D8DEE9"
+caret = "#2E3440"
+active_line = "#E8ECF2"
+gutter_background = "#E5E9F0"
+line_number = "#8494AC"
+active_line_number = "#4C566A"
+
+[light.syntax]
+attribute = "#8FBCBB"
+boolean = "#D08770"
+comment = "#7B88A1"
+"comment.doc" = "#68758F"
+constant = "#D08770"
+function = "#5E81AC"
+"function.builtin" = "#8FBCBB"
+keyword = "#B48EAD"
+"keyword.control" = "#B48EAD"
+"keyword.reserved" = "#B48EAD"
+label = "#D08770"
+number = "#B48EAD"
+operator = "#5E81AC"
+punctuation = "#6B7A95"
+string = "#6B8E5A"
+"string.escape" = "#BF616A"
+"string.special" = "#B87333"
+"string.special.escape" = "#BF616A"
+tag = "#8FBCBB"
+type = "#C4913D"
+"type.builtin" = "#C4913D"
+variable = "#3B4252"
+"variable.parameter" = "#4C566A"
+"variable.special" = "#5E81AC"
+
+[dark]
+
+[dark.preview]
+bg = "#2E3440"
+ink = "#ECEFF4"
+ink_dim = "#D8DEE9"
+accent = "#88C0D0"
+code_bg = "#3B4252"
+code_ink = "#E5E9F0"
+pre_bg = "#3B4252"
+pre_border = "#434C5E"
+quote_bar = "#81A1C1"
+quote_ink = "#D8DEE9"
+border = "#434C5E"
+table_head_bg = "#3B4252"
+
+[dark.chrome]
+accent = "#88C0D0"
+active_keycap_bg = "#88C0D0"
+active_keycap_fg = "#2E3440"
+active_keycap_border = "#6FA8BC"
+panel_bg = "#272C36"
+hairline = "#3B4252"
+control_border = "#434C5E"
+surface = "#3B4252"
+ink = "#ECEFF4"
+hover_wash = "#353B48"
+keycap_bg = "#3B4252"
+keycap_fg = "#D8DEE9"
+muted = "#7B88A1"
+
+[dark.editor]
+background = "#2E3440"
+foreground = "#ECEFF4"
+selection = "#434C5E"
+caret = "#ECEFF4"
+active_line = "#333A48"
+gutter_background = "#282E39"
+line_number = "#616E88"
+active_line_number = "#D8DEE9"
+
+[dark.syntax]
+attribute = "#8FBCBB"
+boolean = "#D08770"
+comment = "#6C7A93"
+"comment.doc" = "#7B88A1"
+constant = "#D08770"
+function = "#88C0D0"
+"function.builtin" = "#8FBCBB"
+keyword = "#C9A2C7"
+"keyword.control" = "#C9A2C7"
+"keyword.reserved" = "#C9A2C7"
+label = "#D08770"
+number = "#C9A2C7"
+operator = "#81A1C1"
+punctuation = "#8494AC"
+string = "#A3BE8C"
+"string.escape" = "#BF616A"
+"string.special" = "#D8A657"
+"string.special.escape" = "#BF616A"
+tag = "#8FBCBB"
+type = "#EBCB8B"
+"type.builtin" = "#EBCB8B"
+variable = "#D8DEE9"
+"variable.parameter" = "#AEB9CC"
+"variable.special" = "#88C0D0"
