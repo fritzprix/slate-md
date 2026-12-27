@@ -1551,6 +1551,16 @@ comment = "#9d9d9d"
 "##;
 
     #[test]
+    fn schema_one_round_trips_through_serialization() {
+        let theme = Theme::from_toml(FULL_THEME).expect("valid schema-1 theme");
+        let out = toml::to_string(&theme).expect("serialize");
+        let again = Theme::from_toml(&out).expect("re-parse");
+        assert_eq!(theme, again);
+        assert_eq!(again.schema, SCHEMA_VERSION);
+        assert!(again.meta.is_none() && again.typography.is_none() && again.source.is_none());
+    }
+
+    #[test]
     fn valid_theme_with_both_variants_parses() {
         let theme = Theme::from_toml(FULL_THEME).expect("valid theme");
         assert_eq!(theme.schema, SCHEMA_VERSION);

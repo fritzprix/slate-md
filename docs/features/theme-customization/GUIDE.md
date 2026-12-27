@@ -6,9 +6,38 @@
 
 This guide is the user-facing documentation for writing a `slate-md`
 theme and sharing it through GitHub (issue #149, milestone M4). It
-covers the manifest format, the starter template, repository layouts,
-the `Install from GitHub…` flow, manual updates, and the security
+covers the in-app Themes popover, Settings hub, and Theme Customizer,
+the manifest format, the starter template, repository layouts, the
+`Install from GitHub…` flow, manual updates, and the security
 guardrails every fetch obeys.
+
+---
+
+## Using themes in the app
+
+The mode bar keeps `[PDF ▾] [Themes ▾] [Light | Dark] [⚙]`.
+
+- **Themes** is the quick-switch popover. It lists `Built-in`,
+  `Presets`, and `User Themes`. Hovering a row previews that theme;
+  leaving the list or closing the popover restores the committed
+  theme. The footer action `Manage & Customize Themes…` closes the
+  popover (restoring any hover preview) and opens Settings.
+- **Settings** (`⚙`) is the management hub. `Reading` holds the
+  reading-width presets. `Themes` holds `+ New Theme` plus per-row
+  `Edit`, `Duplicate & Edit`, `Export…`, `Delete`, and `Update` for
+  GitHub-installed themes. The collapsible `Theme Files & Import`
+  subsection holds `Import…`, `Install from GitHub…`,
+  `Open Themes Folder`, `Open in External Editor`, and `Rescan`.
+  Light/Dark switching stays on the mode bar.
+- **Theme Customizer** replaces Settings in the same right-side slot.
+  `Typography` and `Preview Colors` start expanded; `Chrome Colors`,
+  `Editor Colors`, `Syntax Colors`, and `Details` start collapsed.
+  Font fields open a searchable picker (`Default`, `Bundled`,
+  `System`). `body_size_px` and `line_height` use bounded steppers.
+  Color swatches open a picker synced with the `#rrggbb` field.
+  Syntax keys are chosen from a filterable schema list. `Escape`
+  closes an open picker first and does not close the customizer;
+  leave with `Save`, `Cancel`, or `← Settings`.
 
 ---
 
@@ -122,7 +151,7 @@ any reports "no theme found". Non-manifest files (`README.md`, images,
 
 ## 4. Installing from GitHub
 
-Open **Themes → Install from GitHub…** and paste any of:
+Open **Settings → Theme Files & Import → Install from GitHub…** and paste any of:
 
 | Input | Example | Behavior |
 |---|---|---|
@@ -141,8 +170,8 @@ Open **Themes → Install from GitHub…** and paste any of:
 
 ## 5. Updating an installed theme
 
-Themes installed from GitHub expose a manual **Update** button in the
-`Themes` picker. Update:
+Themes installed from GitHub expose a manual **Update** button on
+their Settings Themes row. Update:
 
 - re-fetches the exact recorded `repo` / `ref` / `path` (resolving the
   default branch when the source pins no ref),
