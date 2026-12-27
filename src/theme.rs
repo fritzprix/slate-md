@@ -132,7 +132,7 @@ const SOURCE_KEYS: &[&str] = &["provider", "repo", "ref", "path"];
 /// (gpui-component 1.0.0 `src/highlighter/registry.rs:245-292`). Dotted
 /// names whose first segment is one of these are also accepted through
 /// `style`'s prefix fallback (e.g. `keyword.modifier` → `keyword`).
-const SYNTAX_NAMES: &[&str] = &[
+pub(crate) const SYNTAX_NAMES: &[&str] = &[
     "attribute",
     "boolean",
     "comment",
