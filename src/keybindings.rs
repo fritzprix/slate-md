@@ -104,6 +104,7 @@ pub const CATALOG: &[&str] = &[
     "SelectAll",
     "SelectToEnd",
     "SelectToEndOfLine",
+    "SelectToNextWordEnd",
     "SelectToPreviousWordStart",
     "SelectToStart",
     "SelectToStartOfLine",
@@ -249,9 +250,12 @@ pub fn preset_bindings(preset: PresetId) -> Vec<Binding> {
                 // F7 alternates: on Linux/Windows the emacs bindings
                 // above shadow the built-in `ctrl-a` → `SelectAll` and
                 // `ctrl-f` → `Search`, so both actions keep a second
-                // home (SPEC REQ-003).
+                // home (SPEC REQ-003). The `Search` alternate is
+                // `ctrl-shift-f`, not `ctrl-s`: the app-level `SaveFile`
+                // owns `ctrl-s` and must keep working (REQ-004), while
+                // `ctrl-shift-f` is unbound in the built-in map.
                 bindings.push(Binding::new("ctrl-shift-a", "SelectAll"));
-                bindings.push(Binding::new("ctrl-s", "Search"));
+                bindings.push(Binding::new("ctrl-shift-f", "Search"));
             }
             bindings
         }
@@ -559,6 +563,18 @@ fn load_binding_entry(
         match field.as_str() {
             "keys" => keys = value.clone(),
             "action" => action = value.clone(),
+            // DESIGN's `keybindings.toml` contract: `context` is
+            // optional and `"editor"` in v1 (every binding targets
+            // `Context::Editor`). Accept it silently; only an
+            // unsupported value degrades to a warning (ADR-02), and
+            // the entry still loads.
+            "context"
+                if value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("editor")) => {}
+            "context" => result.warnings.push(Warning::FieldIgnored {
+                field: "binding.context".to_string(),
+            }),
             _ => result.warnings.push(Warning::FieldIgnored {
                 field: format!("binding.{field}"),
             }),
@@ -1130,17 +1146,24 @@ mod tests {
     #[test]
     fn emacs_alternates_protect_selectall_and_search_off_macos() {
         let emacs = preset_bindings(PresetId::Emacs);
+        // The emacs preset never rebinds the app-level `ctrl-s`
+        // (`SaveFile`) on any platform — SPEC REQ-003 permits
+        // shadowing only ctrl-b/ctrl-n/ctrl-w, and REQ-004 requires
+        // the app-level shortcuts (⌘/Ctrl+S etc.) to keep working.
+        assert!(!emacs.iter().any(|b| b.keys == "ctrl-s"));
         if cfg!(target_os = "macos") {
             // On macOS the built-in map keeps SelectAll on cmd-a and
             // Search on cmd-f; emacs shadows neither.
             assert!(!emacs.iter().any(|b| b.keys == "ctrl-shift-a"));
-            assert!(!emacs.iter().any(|b| b.keys == "ctrl-s"));
+            assert!(!emacs.iter().any(|b| b.keys == "ctrl-shift-f"));
             return;
         }
         // Linux/Windows: ctrl-a/ctrl-f are shadowed by the emacs
-        // bindings, so both actions keep an alternate (F7).
+        // bindings, so both actions keep an alternate (F7). The
+        // Search alternate avoids the app-level `ctrl-s` —
+        // `ctrl-shift-f` is unbound in the built-in map.
         assert_key(&emacs, "ctrl-shift-a", "SelectAll");
-        assert_key(&emacs, "ctrl-s", "Search");
+        assert_key(&emacs, "ctrl-shift-f", "Search");
     }
 
     /// The F7 spot-check (SPEC REQ-003, MILESTONES exit criteria): no
@@ -1562,6 +1585,32 @@ mod tests {
             assert!(!summary.is_empty());
             assert!(!summary.contains('\n'), "one-line summary: {summary:?}");
         }
+    }
+
+    /// The DESIGN `keybindings.toml` contract ("`context` is optional,
+    /// `"editor"` in v1"): the value `"editor"` (case-insensitive) is
+    /// accepted silently; only an unsupported value degrades to a
+    /// `FieldIgnored` warning, and the entry still loads (ADR-02).
+    #[test]
+    fn loader_accepts_optional_editor_context_field() {
+        let dir = std::env::temp_dir().join(format!("slate-md-kb-context-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_file(
+            &dir,
+            "preset = \"default\"\n\n[[binding]]\nkeys = \"ctrl-k\"\naction = \"Copy\"\ncontext = \"Editor\"\n\n[[binding]]\nkeys = \"ctrl-j\"\naction = \"Paste\"\ncontext = \"sidebar\"\n",
+        );
+        let result = load(&dir);
+        assert_eq!(result.preset, PresetId::Default);
+        assert_eq!(
+            result.user_bindings,
+            vec![binding("ctrl-k", "Copy"), binding("ctrl-j", "Paste")]
+        );
+        assert_eq!(
+            result.warnings,
+            vec![Warning::FieldIgnored {
+                field: "binding.context".to_string(),
+            }]
+        );
     }
 
     #[test]
