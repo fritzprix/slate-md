@@ -210,7 +210,7 @@ fn theme_style(theme: &DiagramTheme) -> String {
 /// `'` inside a block comment is comment text, a `/'` inside a line
 /// comment is commented-out text — and directive detection never
 /// reads a commented-out `!theme` or `skinparam`.
-fn comment_free_lines(source: &str) -> Vec<String> {
+pub(crate) fn comment_free_lines(source: &str) -> Vec<String> {
     let b = source.as_bytes();
     let mut kept = String::with_capacity(source.len());
     let mut i = 0;
