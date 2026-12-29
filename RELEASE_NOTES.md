@@ -17,6 +17,21 @@ Per release, the maintainer:
      leading "v" (`slate-md_0.3.0_amd64.deb`).
 -->
 
+# slate-md `v0.6.0` — upcoming release (draft)
+
+> **Draft entry (issue #194, keybindings M4).** The keybinding feature ships
+> in the next release once stacked PRs #195 (M1), #196 (M2), and #197 (M3)
+> merge. The maintainer finalizes version tokens, asset names, and the
+> highlights below when cutting the tag (per-release workflow: see the
+> comment block below).
+
+**Customizable keys: three built-in presets (Default / eclipse / emacs), a small modal vim mode, one portable `keybindings.toml`, and a Settings → Keybindings section — all offline, no new rendering.**
+
+- **Keybinding presets (#191–#193)**: **Default** reproduces the current built-in map exactly (zero regression); **eclipse** is the standardized IDE scheme (arrows, shift+arrows selection, ctrl+arrows word motion, home/end, ctrl-c/x/v/z); **emacs** is the readline scheme on single ctrl keys (`ctrl-b/f/p/n` move, `ctrl-a/e` line home/end, `ctrl-d` delete char, `ctrl-k` delete to end of line, `ctrl-w` delete word back, `ctrl-/` undo), with Linux/Windows alternates so `ctrl-a`/`ctrl-f` never orphan SelectAll/Search.
+- **Portable `keybindings.toml` (#191)**: one file in the platform config directory holds the preset selection + the user's override bindings — copy it to migrate the whole setup across machines. Best-effort loading (missing/malformed/unknown fields → defaults + warnings, never fatal); hand edits survive saves (`toml_edit` preserves comments and formatting).
+- **Settings → Keybindings (#192, #193)**: preset rows apply **live** and patch only the file's `preset` field; a path row, "Open file" (creates a commented starter template), "Reload" (re-reads manual edits live), and a validation warning list with toast surfacing.
+- **Small modal vim (#193)**: with the vim preset active and the document editor focused, Normal/Insert/Visual modes with motions (`h j k l w b e 0 $ gg G` + arrows), operators (`d c y` + motions, `dd`, `yy`), entry (`i a o A I`), `x`, `p`, and visual `y`/`d`; a NORMAL/INSERT/VISUAL chip renders in the document top bar. `d`/`x` never clobber the system clipboard; text objects, macros, registers, `/` search, counts, and `.` repeat are deferred (OQ-04).
+
 # slate-md `v0.5.0` — minor release
 
 **The stable minor release: an offline pure-Rust PDF export engine, a full theme system (four built-in presets, a live Theme Customizer, GitHub theme install, hot reload), themed diagram rendering, and a rebuilt file explorer with drag-and-drop, trash-aware delete, and inline search — now with corrected showcase rendering, a hardened image pipeline, and the Theme & Settings UX overhaul.**

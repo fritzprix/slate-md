@@ -49,6 +49,18 @@ When working on specific tasks, read only the relevant guide file to preserve co
 
 ---
 
+## 🧩 Key Feature Modules (issue index)
+
+| Module | Purpose | Feature docs |
+|---|---|---|
+| `src/keybindings.rs` | Pure keybinding core: binding model, 43-action catalog, Default/eclipse/emacs/vim presets, resolver, portable `keybindings.toml` loader/saver (M1, issue #191) | [SPEC](docs/features/keybindings/SPEC.md) · [DESIGN](docs/features/keybindings/DESIGN.md) · [MILESTONES](docs/features/keybindings/MILESTONES.md) |
+| `src/keymap_layer.rs` | Runtime keymap layer: built-in snapshot, `KeyBinding::load` construction, deterministic live rebuild (M2, issue #192) | as above |
+| `src/app/vim_mode.rs` | Small modal vim: intercept state machine (Normal/Insert/Visual), pure motion core, document-bar mode chip (M3, issue #193) | as above |
+
+> M1–M3 land on `main` through the stacked PRs #195 / #196 / #197 (open at the time of writing). This index anticipates them per issue #194 (M4) and the self-healing protocol below.
+
+---
+
 ## 🔄 Self-Healing & Immediate Update Protocol
 1. **Detect Drift**: if you discover new files, changed commands, refactored modules, or updated user instructions during your work:
 2. **Update Immediately**: edit the relevant modular guide in `docs/guidelines/` with targeted edits (`workspace__strReplace`); do not rewrite whole files unless asked.
