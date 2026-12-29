@@ -151,11 +151,18 @@ fn rebuild_with(cx: &mut App, preset: PresetId, user: &[Binding]) {
     let snapshot = SNAPSHOT.with(|slot| slot.borrow().clone());
     cx.clear_key_bindings();
     cx.bind_keys(snapshot.iter().cloned());
+    // Register the *deduplicated* preset + user layers from the
+    // resolver (REQ-001 first-occurrence-wins, D6): gpui's keymap is
+    // last-wins, so chaining the raw layers would execute the *last*
+    // duplicate `(keys, context)` entry at runtime while
+    // [`merged_warnings`] reports the *first* as kept — an inversion.
+    // The built-in layer is registered separately above (the startup
+    // snapshot), so the resolver runs with an empty built-in input
+    // here; the duplicate warnings are the display surface's job —
+    // [`merged_warnings`] resolves against the real snapshot at
+    // `init`/`set_preset`/`reload` time.
     let mut dynamic: Vec<KeyBinding> = Vec::new();
-    for binding in keybindings::preset_bindings(preset)
-        .into_iter()
-        .chain(user.iter().cloned())
-    {
+    for binding in keybindings::resolve(&[], preset, user).bindings {
         if let Some(loaded) = dynamic_binding(&binding, cx) {
             dynamic.push(loaded);
         }
@@ -398,6 +405,48 @@ mod tests {
             );
             assert_eq!(loaded.keystrokes().len(), 1);
             assert!(loaded.action().name().ends_with("::DeleteToEndOfLine"));
+        });
+    }
+
+    /// G1 regression (REQ-001 / D6): duplicate `(keys, context)` user
+    /// entries are deduplicated by the resolver *before* registration —
+    /// the first occurrence is what runs, matching what
+    /// [`merged_warnings`] reports as kept. gpui's keymap is
+    /// last-wins, so chaining the raw layers would execute the *last*
+    /// duplicate instead and invert the reported winner.
+    #[gpui::test]
+    fn rebuild_registers_first_duplicate_user_entry(cx: &mut TestAppContext) {
+        let user = vec![
+            Binding::new("ctrl-k", "Copy"),
+            Binding::new("ctrl-k", "Paste"),
+        ];
+        cx.update(|app| {
+            // `rebuild_with` clears the keymap and re-registers the
+            // (empty in tests) snapshot plus the resolved dynamic
+            // layers, so every `"Input"`-context `ctrl-k` entry left
+            // is one this rebuild placed.
+            rebuild_with(app, PresetId::Default, &user);
+            let registered: Vec<String> = app
+                .key_bindings()
+                .borrow()
+                .bindings()
+                .filter(|b| {
+                    b.predicate().map(|p| p.to_string()).as_deref() == Some("Input")
+                        && b.keystrokes()
+                            .iter()
+                            .any(|k| keystroke_to_string(k.inner()) == "ctrl-k")
+                })
+                .map(|b| b.action().name().to_string())
+                .collect();
+            assert_eq!(
+                registered.len(),
+                1,
+                "exactly one duplicate may survive dedup: {registered:?}"
+            );
+            assert!(
+                registered[0].ends_with("::Copy"),
+                "the first occurrence must win (REQ-001): {registered:?}"
+            );
         });
     }
 }
