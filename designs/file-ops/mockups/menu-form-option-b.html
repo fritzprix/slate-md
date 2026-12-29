@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280×800 (window frame representative) -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Option B — 모드 바 ⋯ 버튼 드롭다운</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { width:1280px; height:800px; font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; background:#e9e9ec; color:#18181b; overflow:hidden; position:relative; }
+  .banner { height:56px; background:#111827; color:#fff; display:flex; align-items:center; gap:12px; padding:0 20px; font-size:13px; }
+  .banner .opt { background:#2563eb; border-radius:6px; padding:3px 10px; font-weight:700; font-size:12px; }
+  .banner .tradeoff { margin-left:auto; color:#9ca3af; font-size:12px; }
+  .banner .tgt { color:#6b7280; font-size:11px; }
+  .window { width:1280px; height:664px; background:#fff; display:flex; flex-direction:column; }
+  .titlebar { height:32px; background:#f4f4f5; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 12px; gap:8px; position:relative; }
+  .dots { display:flex; gap:6px; }
+  .dot { width:10px; height:10px; border-radius:50%; }
+  .title { position:absolute; left:0; right:0; text-align:center; font-size:11px; color:#71717a; pointer-events:none; }
+  .modebar { height:46px; background:#fff; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 10px; position:relative; z-index:5; }
+  .slot { display:flex; align-items:center; gap:6px; }
+  .slot-center { flex:1; display:flex; justify-content:center; }
+  .iconbtn { width:30px; height:28px; border:1px solid #e4e4e7; border-radius:6px; background:#fff; display:flex; align-items:center; justify-content:center; font-size:13px; color:#3f3f46; }
+  .iconbtn.pressed { border-color:#2563eb; color:#1d4ed8; background:#eef2ff; }
+  .seg { display:flex; background:#f4f4f5; border:1px solid #e4e4e7; border-radius:8px; padding:2px; gap:2px; }
+  .seg button { border:1px solid transparent; background:transparent; padding:4px 12px; border-radius:6px; font-size:12px; color:#52525b; display:flex; align-items:center; gap:6px; }
+  .seg button.active { background:#fff; color:#18181b; box-shadow:0 1px 2px rgba(0,0,0,.08); border:1px solid #e4e4e7; font-weight:600; }
+  .keycap { font-family:ui-monospace,Consolas,monospace; font-size:9px; border:1px solid #d4d4d8; border-bottom-width:2px; border-radius:3px; padding:0 3px; color:#71717a; background:#fafafa; }
+  .textbtn { height:28px; padding:0 10px; border:1px solid #e4e4e7; border-radius:6px; background:#fff; font-size:12px; color:#3f3f46; display:flex; align-items:center; }
+  .miniseg { display:flex; border:1px solid #e4e4e7; border-radius:6px; overflow:hidden; }
+  .miniseg span { font-size:11px; padding:5px 8px; color:#71717a; background:#fff; }
+  .miniseg span.on { background:#eef2ff; color:#1d4ed8; font-weight:600; }
+  .body { flex:1; display:flex; min-height:0; }
+  .explorer { width:256px; background:#f7f7f8; border-right:1px solid #e4e4e7; display:flex; flex-direction:column; }
+  .ex-header { height:36px; display:flex; align-items:center; justify-content:space-between; padding:0 10px; border-bottom:1px solid #e4e4e7; }
+  .ex-title { font-size:11px; font-weight:700; letter-spacing:.06em; color:#71717a; text-transform:uppercase; }
+  .newfile-btn { font-size:11px; color:#3f3f46; border:1px solid #e4e4e7; background:#fff; border-radius:5px; padding:2px 7px; }
+  .tree { flex:1; padding:6px 4px; font-size:12.5px; }
+  .row { display:flex; align-items:center; gap:6px; height:26px; padding:0 8px; border-radius:5px; color:#3f3f46; }
+  .row .chev { font-size:9px; color:#a1a1aa; width:10px; }
+  .row.open-file { background:#eef2ff; color:#1d4ed8; font-weight:600; }
+  .dirty { width:7px; height:7px; border-radius:50%; background:#f59e0b; margin-left:auto; }
+  .docpane { flex:1; display:flex; flex-direction:column; background:#fff; min-width:0; }
+  .doc-topbar { height:34px; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 14px; gap:8px; font-size:12.5px; }
+  .doc-topbar .fname { font-weight:600; }
+  .ddot { width:7px; height:7px; border-radius:50%; background:#f59e0b; }
+  .split { flex:1; display:flex; min-height:0; }
+  .src { width:50%; border-right:1px solid #e4e4e7; padding:14px 16px; font-family:ui-monospace,"SF Mono",Consolas,monospace; font-size:12px; line-height:1.7; color:#3f3f46; background:#fcfcfc; white-space:pre; overflow:hidden; }
+  .prev { width:50%; padding:18px 22px; font-size:13.5px; line-height:1.65; color:#27272a; overflow:hidden; }
+  .prev h1 { font-size:20px; margin-bottom:10px; }
+  .prev p { margin-bottom:10px; color:#3f3f46; }
+  .prev ul { margin:0 0 10px 18px; color:#3f3f46; }
+  .prev pre { background:#f4f4f5; border-radius:8px; padding:10px 12px; font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+  .dropdown { position:absolute; top:138px; right:14px; background:#fff; border:1px solid #e4e4e7; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.14); padding:4px; font-size:12.5px; min-width:230px; z-index:10; }
+  .dd-item { display:flex; align-items:center; justify-content:space-between; gap:24px; padding:6px 10px; border-radius:5px; color:#3f3f46; }
+  .dd-item.hl { background:#eef2ff; color:#1d4ed8; }
+  .dd-item .sc { color:#a1a1aa; font-family:ui-monospace,Consolas,monospace; font-size:10.5px; }
+  .dd-sep { height:1px; background:#e4e4e7; margin:4px 6px; }
+  .dd-head { padding:6px 10px 2px; font-size:10px; font-weight:700; letter-spacing:.06em; color:#a1a1aa; text-transform:uppercase; }
+  .notes { height:80px; background:#111827; color:#d1d5db; padding:10px 20px; font-size:12px; line-height:1.55; }
+  .notes b { color:#fff; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <span class="opt">Option B</span>
+    <span><b>모드 바 ⋯ 버튼 드롭다운</b> — 기존 오버레이 메뉴 패턴 재사용</span>
+    <span class="tgt">desktop 1280×800</span>
+    <span class="tradeoff">레이아웃 불변·패턴 일관 / "메뉴" 발견성은 메뉴 바보다 낮음</span>
+  </div>
+
+  <div class="window">
+    <div class="titlebar">
+      <div class="dots"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span></div>
+      <div class="title">slate-md — notes</div>
+    </div>
+    <div class="modebar">
+      <div class="slot"><span class="iconbtn">☰</span></div>
+      <div class="slot-center">
+        <div class="seg">
+          <button class="active">Split <span class="keycap">⌘1</span></button>
+          <button>Raw <span class="keycap">⌘2</span></button>
+          <button>Rendered <span class="keycap">⌘3</span></button>
+        </div>
+      </div>
+      <div class="slot">
+        <span class="textbtn">Themes</span>
+        <span class="miniseg"><span class="on">Light</span><span>Dark</span></span>
+        <span class="iconbtn">⚙</span>
+        <span class="iconbtn pressed">⋯</span>
+      </div>
+    </div>
+    <div class="body">
+      <div class="explorer">
+        <div class="ex-header"><span class="ex-title">notes</span><span class="newfile-btn">+ New File</span></div>
+        <div class="tree">
+          <div class="row"><span class="chev">▾</span><span>📁</span><span>projects</span></div>
+          <div class="row open-file" style="padding-left:26px"><span>📄</span><span>app-design.md</span><span class="dirty"></span></div>
+          <div class="row" style="padding-left:26px"><span class="chev">▸</span><span>📁</span><span>assets</span></div>
+          <div class="row"><span>📄</span><span>welcome.md</span></div>
+          <div class="row"><span>📄</span><span>changelog.md</span></div>
+        </div>
+      </div>
+      <div class="docpane">
+        <div class="doc-topbar"><span class="fname">app-design.md</span><span class="ddot"></span></div>
+        <div class="split">
+          <div class="src"># App Design
+
+Notes app shell layout.
+
+- two-column 1:4
+- explorer : document
+
+```rust
+fn main() {
+    application().run(|cx| {
+        // mode bar + explorer
+    });
+}
+```</div>
+          <div class="prev">
+            <h1>App Design</h1>
+            <p>Notes app shell layout.</p>
+            <ul><li>two-column 1:4</li><li>explorer : document</li></ul>
+            <pre>fn main() {
+    application().run(|cx| { ... });
+}</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="dropdown">
+    <div class="dd-head">File</div>
+    <div class="dd-item hl"><span>New File</span><span class="sc">⌘N</span></div>
+    <div class="dd-item"><span>Open Folder…</span><span class="sc">⌘O</span></div>
+    <div class="dd-item"><span>Open Recent</span><span class="sc">▸</span></div>
+    <div class="dd-sep"></div>
+    <div class="dd-item"><span>Save</span><span class="sc">⌘S</span></div>
+    <div class="dd-item"><span>Close File</span><span class="sc">⌘W</span></div>
+    <div class="dd-sep"></div>
+    <div class="dd-item"><span>Quit</span><span class="sc">⌘Q</span></div>
+  </div>
+
+  <div class="notes">
+    <b>핵심:</b> 모드 바 오른쪽 끝의 <b>⋯</b> 버튼 하나로 File 명령 드롭다운을 엽니다 — 테마 피커(Themes)·폴더 우클릭 메뉴와 동일한 오버레이 패턴(클릭 캐처 + Esc-dismiss) 재사용. &nbsp;•&nbsp; chrome 레이아웃 변화 없음(46px 모드 바 내 해결), 새 화면·신규 컴포넌트 최소화. &nbsp;•&nbsp; <b>트레이드오프:</b> "메뉴 바" 메타포가 약해 첫 사용자의 발견성이 떨어지고, View/Help 성격의 항목을 넣을 자리가 좁음.
+  </div>
+</body>
+</html>

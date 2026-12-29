@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280×800 (window frame representative) -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Conflict Option A — 확인 대화상자</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { width:1280px; height:800px; font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; background:#e9e9ec; color:#18181b; overflow:hidden; position:relative; }
+  .banner { height:56px; background:#111827; color:#fff; display:flex; align-items:center; gap:12px; padding:0 20px; font-size:13px; }
+  .banner .opt { background:#2563eb; border-radius:6px; padding:3px 10px; font-weight:700; font-size:12px; }
+  .banner .tradeoff { margin-left:auto; color:#9ca3af; font-size:12px; }
+  .banner .tgt { color:#6b7280; font-size:11px; }
+  .window { width:1280px; height:664px; background:#fff; display:flex; flex-direction:column; position:relative; }
+  .titlebar { height:32px; background:#f4f4f5; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 12px; position:relative; }
+  .dots { display:flex; gap:6px; }
+  .dot { width:10px; height:10px; border-radius:50%; }
+  .title { position:absolute; left:0; right:0; text-align:center; font-size:11px; color:#71717a; }
+  .modebar { height:46px; background:#fff; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 10px; }
+  .slot { display:flex; align-items:center; gap:6px; }
+  .slot-center { flex:1; display:flex; justify-content:center; }
+  .iconbtn { width:30px; height:28px; border:1px solid #e4e4e7; border-radius:6px; background:#fff; display:flex; align-items:center; justify-content:center; font-size:13px; color:#3f3f46; }
+  .seg { display:flex; background:#f4f4f5; border:1px solid #e4e4e7; border-radius:8px; padding:2px; gap:2px; }
+  .seg button { border:1px solid transparent; background:transparent; padding:4px 12px; border-radius:6px; font-size:12px; color:#52525b; }
+  .seg button.active { background:#fff; color:#18181b; box-shadow:0 1px 2px rgba(0,0,0,.08); border:1px solid #e4e4e7; font-weight:600; }
+  .keycap { font-family:ui-monospace,Consolas,monospace; font-size:9px; border:1px solid #d4d4d8; border-bottom-width:2px; border-radius:3px; padding:0 3px; color:#71717a; background:#fafafa; }
+  .body { flex:1; display:flex; min-height:0; }
+  .explorer { width:256px; background:#f7f7f8; border-right:1px solid #e4e4e7; display:flex; flex-direction:column; }
+  .ex-header { height:36px; display:flex; align-items:center; justify-content:space-between; padding:0 10px; border-bottom:1px solid #e4e4e7; }
+  .ex-title { font-size:11px; font-weight:700; letter-spacing:.06em; color:#71717a; text-transform:uppercase; }
+  .tree { flex:1; padding:6px 4px; font-size:12.5px; }
+  .row { display:flex; align-items:center; gap:6px; height:26px; padding:0 8px; border-radius:5px; color:#3f3f46; }
+  .row .chev { font-size:9px; color:#a1a1aa; width:10px; }
+  .row.conflict { background:#fef3c7; outline:1px solid #f59e0b; outline-offset:-1px; }
+  .docpane { flex:1; display:flex; flex-direction:column; background:#fff; }
+  .doc-topbar { height:34px; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 14px; gap:8px; font-size:12.5px; }
+  .prev { padding:18px 22px; font-size:13.5px; line-height:1.65; color:#27272a; }
+  .prev h1 { font-size:20px; margin-bottom:10px; }
+  .prev p { color:#3f3f46; }
+  .scrim { position:absolute; inset:0; background:rgba(0,0,0,.28); z-index:15; }
+  .dialog { position:absolute; top:250px; left:480px; width:340px; background:#fff; border-radius:10px; box-shadow:0 16px 40px rgba(0,0,0,.28); padding:16px 18px; z-index:16; }
+  .dialog h2 { font-size:13.5px; margin-bottom:4px; }
+  .dialog .sub { font-size:11.5px; color:#71717a; margin-bottom:10px; }
+  .dialog ul { list-style:none; margin:0 0 14px; }
+  .dialog li { font-size:12px; color:#3f3f46; padding:4px 8px; background:#f4f4f5; border-radius:5px; margin-bottom:4px; font-family:ui-monospace,Consolas,monospace; }
+  .dialog .btns { display:flex; justify-content:flex-end; gap:8px; }
+  .dialog button { border-radius:6px; padding:6px 12px; font-size:12px; border:1px solid #e4e4e7; background:#fff; color:#3f3f46; }
+  .dialog button.primary { background:#2563eb; border-color:#2563eb; color:#fff; font-weight:600; }
+  .notes { height:80px; background:#111827; color:#d1d5db; padding:10px 20px; font-size:12px; line-height:1.55; }
+  .notes b { color:#fff; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <span class="opt">Option A</span>
+    <span><b>확인 대화상자</b> — 충돌 목록을 보여주고 Overwrite / Skip / Cancel 선택</span>
+    <span class="tgt">desktop 1280×800</span>
+    <span class="tradeoff">사용자 통제 최고 / 드롭마다 dialogs — 일괄 드롭 시 번거로움</span>
+  </div>
+  <div class="window">
+    <div class="titlebar"><div class="dots"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span></div><div class="title">slate-md — notes</div></div>
+    <div class="modebar">
+      <div class="slot"><span class="iconbtn">☰</span></div>
+      <div class="slot-center"><div class="seg"><button class="active">Rendered <span class="keycap">⌘3</span></button></div></div>
+      <div class="slot"><span class="iconbtn">⚙</span></div>
+    </div>
+    <div class="body">
+      <div class="explorer">
+        <div class="ex-header"><span class="ex-title">notes</span></div>
+        <div class="tree">
+          <div class="row"><span class="chev">▾</span><span>📁</span><span>projects</span></div>
+          <div class="row" style="padding-left:26px"><span>📄</span><span>app-design.md</span></div>
+          <div class="row"><span class="chev">▾</span><span>📁</span><span>assets</span></div>
+          <div class="row conflict" style="padding-left:26px"><span>🖼</span><span>photo.png</span></div>
+          <div class="row conflict" style="padding-left:26px"><span>📄</span><span>spec.md</span></div>
+          <div class="row"><span>📄</span><span>welcome.md</span></div>
+        </div>
+      </div>
+      <div class="docpane">
+        <div class="doc-topbar"><span>app-design.md</span></div>
+        <div class="prev"><h1>App Design</h1><p>Notes app shell layout.</p></div>
+      </div>
+    </div>
+    <div class="scrim"></div>
+    <div class="dialog">
+      <h2>2 files already exist in assets/</h2>
+      <div class="sub">dropped from file manager — choose how to resolve</div>
+      <ul><li>photo.png</li><li>spec.md</li></ul>
+      <div class="btns"><button>Cancel</button><button>Skip</button><button class="primary">Overwrite</button></div>
+    </div>
+  </div>
+  <div class="notes">
+    <b>핵심:</b> 드롭 시 기존 파일과 이름이 겹치면 <b>확인 대화상자</b>가 열려 충돌 목록(주황 하이라이트 행)을 보여주고 <b>Overwrite / Skip / Cancel</b>을 고릅니다 — 데이터 손실 리스크 0, 사용자 통제 최고. &nbsp;•&nbsp; <b>트레이드오프:</b> 파일 여러 개를 드롭할 때마다 dialog가 떠서 일괄 작업이 번거로움(파일별 질문은 더 번거로움).
+  </div>
+</body>
+</html>

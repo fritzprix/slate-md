@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Option C (context-aware, global search)</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { position:relative; width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .modebar { height:46px; display:flex; align-items:center; gap:14px; padding:0 12px; background:#fff; border-bottom:1px solid #e4e4e7; font-size:12.5px; color:#374151; }
+  .modebar .sp { flex:1; }
+  .app { display:flex; min-height:640px; }
+  .side { width:256px; border-right:1px solid #e4e4e7; background:#fafafa; display:flex; flex-direction:column; }
+  .xhdr { display:flex; justify-content:space-between; align-items:center; padding:6px 8px; font-size:12.5px; font-weight:600; border-bottom:1px solid #eef0f2; }
+  .xhdr .xnew { color:#2563eb; font-weight:500; }
+  .row { display:flex; align-items:center; gap:6px; padding:4px 8px 4px 6px; font-size:12.5px; border-radius:4px; }
+  .row.file { padding-left:38px; }
+  .row.open { background:#dbeafe; font-weight:700; }
+  .row.hl { background:#eef2f5; }
+  .chev { width:10px; color:#6b7280; }
+  .blank { height:120px; }
+  .main { flex:1; padding:24px; }
+  .ph { background:#e5e7eb; border-radius:6px; color:var(--muted); display:flex; align-items:center; justify-content:center; font-size:13px; }
+  .menu { position:absolute; background:#fff; border:1px solid #d4d4d8; border-radius:6px; box-shadow:0 8px 24px rgba(0,0,0,.14); padding:4px 0; font-size:12.5px; }
+  .menu div.it { padding:5px 12px; cursor:pointer; }
+  .menu .cap { padding:4px 12px 2px; font-size:10.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.04em; }
+  .m-folder { top:118px; left:150px; width:160px; }
+  .m-empty { top:300px; left:60px; width:170px; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option C — 대상별 매트릭스 + Search는 전역(빈 공간/헤더 전용)</strong>
+    <span class="tradeoff">Tradeoff: Search 진입점이 하나로 단순화, 폴더 맥락 검색 발견성 저하</span>
+  </div>
+  <div class="frame">
+    <div class="modebar"><span>☰</span><span class="sp"></span><span>Split</span><span>Raw</span><span>Rendered</span><span class="sp"></span><span>Themes</span><span>Light</span><span>Dark</span><span>⚙</span></div>
+    <div class="app">
+      <div class="side">
+        <div class="xhdr"><span>slate-docs</span><span class="xnew">+ New File</span></div>
+        <div class="row hl"><span class="chev">▾</span>📁 docs</div>
+        <div class="row file">📄 intro.md</div>
+        <div class="row file open">📄 spec.md</div>
+        <div class="row"><span class="chev">▸</span>📁 archive</div>
+        <div class="row file">📄 README.md</div>
+        <div class="blank"></div>
+      </div>
+      <div class="main"><div class="ph" style="height:48px;margin-bottom:16px">spec.md — editor</div><div class="ph" style="height:420px">markdown content</div></div>
+    </div>
+    <div class="menu m-folder">
+      <div class="cap">folder row</div>
+      <div class="it">New File</div>
+      <div class="it">New Folder</div>
+      <div class="it">Delete</div>
+    </div>
+    <div class="menu m-empty">
+      <div class="cap">empty space / header</div>
+      <div class="it">New File</div>
+      <div class="it">New Folder</div>
+      <div class="it">Search</div>
+    </div>
+  </div>
+  <div class="notes">
+    <strong>이 옵션이 강조하는 것</strong>
+    <ul>
+      <li>폴더: New File / New Folder / Delete · 파일: Delete · 빈 공간·헤더: New File / New Folder / Search</li>
+      <li>Search는 워크스페이스 전역 검색으로 단일 해석 — 범주 모호성 제거</li>
+      <li>파일 메뉴는 Delete만(최소) — Rename은 비목표로 유지</li>
+    </ul>
+  </div>
+</body>
+</html>

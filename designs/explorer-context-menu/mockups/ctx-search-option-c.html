@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Search Option C (filter + content matches)</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .modebar { height:46px; display:flex; align-items:center; gap:14px; padding:0 12px; background:#fff; border-bottom:1px solid #e4e4e7; font-size:12.5px; color:#374151; }
+  .modebar .sp { flex:1; }
+  .app { display:flex; min-height:640px; }
+  .side { width:256px; border-right:1px solid #e4e4e7; background:#fafafa; display:flex; flex-direction:column; }
+  .xhdr { display:flex; justify-content:space-between; align-items:center; padding:6px 8px; font-size:12.5px; font-weight:600; border-bottom:1px solid #eef0f2; }
+  .xhdr .xnew { color:#2563eb; font-weight:500; }
+  .frow { padding:4px 8px; }
+  .frow input { width:100%; font-size:12.5px; padding:3px 6px; border:1.5px solid #2563eb; border-radius:4px; outline:none; }
+  .row { display:flex; align-items:center; gap:6px; padding:4px 8px 4px 6px; font-size:12.5px; border-radius:4px; }
+  .row.file { padding-left:38px; }
+  .row.open { background:#dbeafe; font-weight:700; }
+  .chev { width:10px; color:#6b7280; }
+  .sec { padding:6px 8px 2px; font-size:10.5px; color:#9ca3af; text-transform:uppercase; letter-spacing:.04em; }
+  .hit { display:flex; flex-direction:column; gap:1px; padding:4px 8px 4px 22px; font-size:11.5px; }
+  .hit .f { color:#2563eb; }
+  .hit .ctx { color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .blank { height:120px; }
+  .main { flex:1; padding:24px; }
+  .ph { background:#e5e7eb; border-radius:6px; color:var(--muted); display:flex; align-items:center; justify-content:center; font-size:13px; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option C — 인라인 필터 + 파일 내용 매칭 (grep 스타일)</strong>
+    <span class="tradeoff">Tradeoff:最强한 검색력, 내용 스캔 성능·구현 복잡도 증가</span>
+  </div>
+  <div class="frame">
+    <div class="modebar"><span>☰</span><span class="sp"></span><span>Split</span><span>Raw</span><span>Rendered</span><span class="sp"></span><span>Themes</span><span>Light</span><span>Dark</span><span>⚙</span></div>
+    <div class="app">
+      <div class="side">
+        <div class="xhdr"><span>slate-docs</span><span class="xnew">+ New File</span></div>
+        <div class="frow"><input value="spec" placeholder="filter"></div>
+        <div class="row"><span class="chev">▾</span>📁 docs</div>
+        <div class="row file open">📄 spec.md</div>
+        <div class="sec">matches in files</div>
+        <div class="hit"><span class="f">intro.md:12</span><span class="ctx">…see spec §3 for details…</span></div>
+        <div class="hit"><span class="f">README.md:2</span><span class="ctx">…spec index lives here…</span></div>
+        <div class="blank"></div>
+      </div>
+      <div class="main"><div class="ph" style="height:48px;margin-bottom:16px">spec.md — editor</div><div class="ph" style="height:420px">markdown content</div></div>
+    </div>
+  </div>
+  <div class="notes">
+    <strong>이 옵션이 강조하는 것</strong>
+    <ul>
+      <li>필터 행 + 두 섹션: 이름 매칭(트리 필터) 아래 "matches in files" 내용 매칭 목록(file:line + 컨텍스트 줄)</li>
+      <li>내용 매칭 클릭 = 해당 파일 열고 매칭 줄로 스크롤</li>
+      <li>내용 스캔은 백그라운드(비동기) — 결과 지연 시 로딩 표시 필요</li>
+    </ul>
+  </div>
+</body>
+</html>

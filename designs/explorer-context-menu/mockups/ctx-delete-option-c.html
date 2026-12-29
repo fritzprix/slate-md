@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Delete Option C (smart)</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { position:relative; width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .modebar { height:46px; display:flex; align-items:center; gap:14px; padding:0 12px; background:#fff; border-bottom:1px solid #e4e4e7; font-size:12.5px; color:#374151; }
+  .modebar .sp { flex:1; }
+  .app { display:flex; min-height:640px; }
+  .side { width:256px; border-right:1px solid #e4e4e7; background:#fafafa; display:flex; flex-direction:column; }
+  .xhdr { display:flex; justify-content:space-between; align-items:center; padding:6px 8px; font-size:12.5px; font-weight:600; border-bottom:1px solid #eef0f2; }
+  .xhdr .xnew { color:#2563eb; font-weight:500; }
+  .row { display:flex; align-items:center; gap:6px; padding:4px 8px 4px 6px; font-size:12.5px; border-radius:4px; }
+  .row.file { padding-left:38px; }
+  .row.open { background:#dbeafe; font-weight:700; }
+  .row.hl { background:#eef2f5; }
+  .chev { width:10px; color:#6b7280; }
+  .blank { height:120px; }
+  .main { flex:1; padding:24px; }
+  .ph { background:#e5e7eb; border-radius:6px; color:var(--muted); display:flex; align-items:center; justify-content:center; font-size:13px; }
+  .catcher { position:absolute; inset:0; background:rgba(0,0,0,.18); }
+  .dialog { position:absolute; top:250px; left:470px; width:360px; background:#fff; border:1px solid #d4d4d8; border-radius:8px; box-shadow:0 16px 40px rgba(0,0,0,.25); padding:16px; }
+  .dialog h3 { font-size:14px; margin-bottom:6px; }
+  .dialog p { font-size:12.5px; color:var(--muted); }
+  .dialog .btns { display:flex; justify-content:flex-end; gap:8px; margin-top:14px; }
+  .dialog button { font-size:12.5px; padding:5px 12px; border-radius:5px; border:1px solid #d4d4d8; background:#fff; cursor:pointer; }
+  .dialog button.danger { background:#dc2626; border-color:#dc2626; color:#fff; }
+  .toast { position:absolute; bottom:18px; right:18px; background:#1f2937; color:#fff; font-size:12px; padding:9px 12px; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.3); display:flex; gap:10px; align-items:center; }
+  .toast .undo { color:#93c5fd; font-weight:600; cursor:pointer; }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option C — 스마트: 파일은 Undo 토스트, 폴더는 확인 모달</strong>
+    <span class="tradeoff">Tradeoff: 마찰과 안전의 균형, 두 가지 행동 학습 필요</span>
+  </div>
+  <div class="frame">
+    <div class="modebar"><span>☰</span><span class="sp"></span><span>Split</span><span>Raw</span><span>Rendered</span><span class="sp"></span><span>Themes</span><span>Light</span><span>Dark</span><span>⚙</span></div>
+    <div class="app">
+      <div class="side">
+        <div class="xhdr"><span>slate-docs</span><span class="xnew">+ New File</span></div>
+        <div class="row hl"><span class="chev">▾</span>📁 docs</div>
+        <div class="row file">📄 intro.md</div>
+        <div class="row file open">📄 spec.md</div>
+        <div class="row"><span class="chev">▸</span>📁 archive</div>
+        <div class="row file">📄 README.md</div>
+        <div class="blank"></div>
+      </div>
+      <div class="main"><div class="ph" style="height:48px;margin-bottom:16px">spec.md — editor</div><div class="ph" style="height:420px">markdown content</div></div>
+    </div>
+    <div class="catcher"></div>
+    <div class="dialog">
+      <h3>Delete folder "docs"?</h3>
+      <p>Removes the folder and its 2 files (no Undo after confirm).</p>
+      <div class="btns"><button>Cancel</button><button class="danger">Delete</button></div>
+    </div>
+    <div class="toast"><span>"intro.md" deleted</span><span class="undo">Undo</span></div>
+  </div>
+  <div class="notes">
+    <strong>이 옵션이 강조하는 것</strong>
+    <ul>
+      <li>파일 삭제: 확인 없이 즉시 + Undo 토스트(5초) — 좌측 하단 토스트는 직전 파일 삭제 예시</li>
+      <li>폴더 삭제: 하위 개수 표시 확인 모달(복구 없음) — 파괴 반경이 큰 경우만 마찰</li>
+      <li>두 피드백 언어가 한 화면에 공존 — 토스트와 모달의 책임 구분 명확화 필요</li>
+    </ul>
+  </div>
+</body>
+</html>

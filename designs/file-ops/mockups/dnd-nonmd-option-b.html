@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<!-- Target: desktop 1280×800 (window frame representative) -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Non-md Option B — 모든 파일 표시, 비-md는 회색</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { width:1280px; height:800px; font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; background:#e9e9ec; color:#18181b; overflow:hidden; position:relative; }
+  .banner { height:56px; background:#111827; color:#fff; display:flex; align-items:center; gap:12px; padding:0 20px; font-size:13px; }
+  .banner .opt { background:#2563eb; border-radius:6px; padding:3px 10px; font-weight:700; font-size:12px; }
+  .banner .tradeoff { margin-left:auto; color:#9ca3af; font-size:12px; }
+  .banner .tgt { color:#6b7280; font-size:11px; }
+  .window { width:1280px; height:664px; background:#fff; display:flex; flex-direction:column; position:relative; }
+  .titlebar { height:32px; background:#f4f4f5; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 12px; position:relative; }
+  .dots { display:flex; gap:6px; }
+  .dot { width:10px; height:10px; border-radius:50%; }
+  .title { position:absolute; left:0; right:0; text-align:center; font-size:11px; color:#71717a; }
+  .modebar { height:46px; background:#fff; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 10px; }
+  .slot { display:flex; align-items:center; gap:6px; }
+  .slot-center { flex:1; display:flex; justify-content:center; }
+  .iconbtn { width:30px; height:28px; border:1px solid #e4e4e7; border-radius:6px; background:#fff; display:flex; align-items:center; justify-content:center; font-size:13px; color:#3f3f46; }
+  .seg { display:flex; background:#f4f4f5; border:1px solid #e4e4e7; border-radius:8px; padding:2px; gap:2px; }
+  .seg button { border:1px solid transparent; background:transparent; padding:4px 12px; border-radius:6px; font-size:12px; color:#52525b; }
+  .seg button.active { background:#fff; color:#18181b; box-shadow:0 1px 2px rgba(0,0,0,.08); border:1px solid #e4e4e7; font-weight:600; }
+  .keycap { font-family:ui-monospace,Consolas,monospace; font-size:9px; border:1px solid #d4d4d8; border-bottom-width:2px; border-radius:3px; padding:0 3px; color:#71717a; background:#fafafa; }
+  .body { flex:1; display:flex; min-height:0; }
+  .explorer { width:256px; background:#f7f7f8; border-right:1px solid #e4e4e7; display:flex; flex-direction:column; }
+  .ex-header { height:36px; display:flex; align-items:center; justify-content:space-between; padding:0 10px; border-bottom:1px solid #e4e4e7; }
+  .ex-title { font-size:11px; font-weight:700; letter-spacing:.06em; color:#71717a; text-transform:uppercase; }
+  .tree { flex:1; padding:6px 4px; font-size:12.5px; }
+  .row { display:flex; align-items:center; gap:6px; height:26px; padding:0 8px; border-radius:5px; color:#3f3f46; }
+  .row .chev { font-size:9px; color:#a1a1aa; width:10px; }
+  .row.fresh { background:#dbeafe; outline:1px solid #2563eb; outline-offset:-1px; color:#1e40af; font-weight:600; }
+  .row.muted { color:#a1a1aa; font-style:italic; }
+  .docpane { flex:1; display:flex; flex-direction:column; background:#fff; }
+  .doc-topbar { height:34px; border-bottom:1px solid #e4e4e7; display:flex; align-items:center; padding:0 14px; gap:8px; font-size:12.5px; }
+  .prev { padding:18px 22px; font-size:13.5px; line-height:1.65; color:#27272a; }
+  .prev h1 { font-size:20px; margin-bottom:10px; }
+  .prev p { color:#3f3f46; }
+  .notes { height:80px; background:#111827; color:#d1d5db; padding:10px 20px; font-size:12px; line-height:1.55; }
+  .notes b { color:#fff; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <span class="opt">Option B</span>
+    <span><b>모든 파일 표시</b> — 비-Markdown 행은 회색 이탤릭(읽기 전용 느낌)</span>
+    <span class="tgt">desktop 1280×800</span>
+    <span class="tradeoff">드롭 결과를 트리에서 바로 확인 / 트리 노이즈 증가·정체성 희석</span>
+  </div>
+  <div class="window">
+    <div class="titlebar"><div class="dots"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span></div><div class="title">slate-md — notes</div></div>
+    <div class="modebar">
+      <div class="slot"><span class="iconbtn">☰</span></div>
+      <div class="slot-center"><div class="seg"><button class="active">Rendered <span class="keycap">⌘3</span></button></div></div>
+      <div class="slot"><span class="iconbtn">⚙</span></div>
+    </div>
+    <div class="body">
+      <div class="explorer">
+        <div class="ex-header"><span class="ex-title">notes</span></div>
+        <div class="tree">
+          <div class="row"><span class="chev">▾</span><span>📁</span><span>projects</span></div>
+          <div class="row" style="padding-left:26px"><span>📄</span><span>app-design.md</span></div>
+          <div class="row"><span class="chev">▾</span><span>📁</span><span>assets</span></div>
+          <div class="row muted" style="padding-left:26px"><span>🖼</span><span>photo.png</span></div>
+          <div class="row muted" style="padding-left:26px"><span>📄</span><span>notes.txt</span></div>
+          <div class="row fresh" style="padding-left:26px"><span>📄</span><span>spec.md</span></div>
+          <div class="row"><span>📄</span><span>welcome.md</span></div>
+        </div>
+      </div>
+      <div class="docpane">
+        <div class="doc-topbar"><span>app-design.md</span></div>
+        <div class="prev"><h1>App Design</h1><p>Notes app shell layout.</p></div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <b>핵심:</b> 트리가 디스크의 <b>모든 파일</b>을 표시하되, 비-Markdown 항목은 <b>회색 이탤릭</b> 행으로 구분 — 드롭 결과가 바로 눈에 보이고, 클릭 시에는 "Markdown 전용 에디터" 안내 토스트(열기 비활성). &nbsp;•&nbsp; <b>트레이드오프:</b> 이미지·설정 파일 등 트리 노이즈 증가, "마크다운 에디터" 정체성 희석 — 행 필터 토글 같은 보완 장치가 필요할 수 있음.
+  </div>
+</body>
+</html>

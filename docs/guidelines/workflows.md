@@ -9,7 +9,7 @@
 Git history shows a strict issue → branch → PR → main flow (GitHub issue numbers drive everything):
 
 1. Take a GitHub issue on `fritzprix/slate-md` (e.g. `#26`).
-2. Work on a branch named `devloops/issue-NN` (the `devloops/` prefix comes from external issue-orchestration tooling; a `.devloops.yml` is referenced by CI comments but is not tracked in this repo).
+2. Work on a branch named `devloops/issue-NN` (the `devloops/` prefix comes from external issue-orchestration tooling; an untracked local `.devloops.yml` at the repo root makes the loop config explicit — `forge: github`, `test_cmd: cargo test`, `stack_prs: false` — and is intentionally not committed).
 3. Commit with Conventional Commits, subject carrying the issue ref:
    - `feat(app): diagram zoom viewer — modal overlay with zoom controls (issue #12)`
    - `fix(rendered): PlantUML figure card + inline math error message (issue #24)`
