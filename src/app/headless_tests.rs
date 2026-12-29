@@ -10226,6 +10226,61 @@ fn vim_motions_move_the_cursor(cx: &mut TestAppContext) {
     cleanup_temp_md(&path);
 }
 
+/// G2 regression (REQ-006): every motion composes with a pending
+/// operator — `dj` deletes down to the next line instead of leaving
+/// the operator armed while the cursor merely moves.
+#[gpui::test]
+fn vim_dj_composes_operator_with_motion(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = vim_setup(&app, &mut cx, "hello world\nsecond line\n", "vim-dj.md");
+    vim_key(&mut cx, "d");
+    vim_key(&mut cx, "j");
+    assert_eq!(
+        editor_text(&app, &mut cx),
+        "second line\n",
+        "dj deletes to the line below"
+    );
+    assert_eq!(vim_mode::mode(), vim_mode::VimMode::Normal);
+    cleanup_temp_md(&path);
+}
+
+/// G4 regression: space is vim's `l` (move right), not `h`.
+#[gpui::test]
+fn vim_space_moves_right(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = vim_setup(&app, &mut cx, "hello\n", "vim-space.md");
+    vim_key(&mut cx, "space");
+    assert_eq!(editor_cursor(&app, &mut cx), 1, "space → next char (l)");
+    cleanup_temp_md(&path);
+}
+
+/// G3 regression: a backwards visual selection collapses to the
+/// selection start (min of anchor and head), not to the anchor — the
+/// old collapse landed past the deleted text.
+#[gpui::test]
+fn vim_backward_visual_delete_collapses_to_start(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = vim_setup(&app, &mut cx, "hello world\nsecond line\n", "vim-vbd.md");
+    vim_key(&mut cx, "w"); // cursor → 6 (word start)
+    vim_key(&mut cx, "v"); // anchor = 6
+    vim_key(&mut cx, "b"); // head → 0 (backwards selection 0..6)
+    vim_key(&mut cx, "d");
+    assert_eq!(
+        editor_text(&app, &mut cx),
+        "world\nsecond line\n",
+        "the backwards selection is deleted"
+    );
+    assert_eq!(
+        editor_cursor(&app, &mut cx),
+        0,
+        "the collapse lands on the selection start, not the anchor (6)"
+    );
+    cleanup_temp_md(&path);
+}
+
 /// `dw` removes the word, leaves the system clipboard untouched, and
 /// the undo/dirty flows behave like the built-in keys.
 #[gpui::test]

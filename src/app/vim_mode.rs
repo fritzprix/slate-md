@@ -47,12 +47,13 @@
 //!
 //! # Small-vim key table (issue #193 scope)
 //!
-//! - Normal: motions `h j k l w b e 0 $ gg G` (+ arrows), operators
-//!   `d c y` + motion and `dd` / `yy` / `cc`, entry `i a o A I`,
+//! - Normal: motions `h j k l w b e 0 $ gg G` (+ arrows; space is
+//!   `l`), operators `d c y` + any motion and `dd` / `yy` / `cc`
+//!   (`i a A I o x p` clear a pending operator), entry `i a o A I`,
 //!   `x` delete char, `p` paste, `v` visual, `Esc` → Normal.
 //! - Visual: motions extend the selection from the anchor; `y d c x`
-//!   act on the selection and collapse to the anchor; `v`/`Esc` →
-//!   Normal.
+//!   act on the selection and collapse to the selection start (the
+//!   min of anchor and head); `v`/`Esc` → Normal.
 //! - Insert: everything types through; only `Esc` is consumed
 //!   (→ Normal). ADR-05: opening a document starts in Normal.
 //!
@@ -277,6 +278,7 @@ fn handle_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     }
 
     let key = event.keystroke.key.as_str();
+    let mode_before = VIM.with(|v| v.borrow().mode);
     let consumed = VIM.with(|v| {
         let mut vim = v.borrow_mut();
         match vim.mode {
@@ -296,6 +298,12 @@ fn handle_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     });
     if consumed {
         cx.stop_propagation();
+        // A mode transition touches no `editor_state`, so nothing else
+        // repaints the D9 chip — notify the app explicitly (the entity
+        // `update` channel is interceptor-safe, module docs).
+        if VIM.with(|v| v.borrow().mode) != mode_before {
+            app.update(cx, |_, cx| cx.notify());
+        }
     }
 }
 
@@ -362,17 +370,26 @@ fn normal_key(
     if vim.pending_g {
         vim.pending_g = false;
         if cmd == "g" {
-            set_selection(app, cx, 0..0);
-            return true;
+            // Routed through the operator path so `dgg`/`ygg`/`cgg`
+            // compose (REQ-006: `d c y` + every motion).
+            return operator_or_motion(vim, cursor, text, |_, _| 0, app, window, cx);
         }
         // Otherwise the pending `g` is cancelled and this key is
         // handled as itself below.
     }
     match cmd {
-        "h" | "left" | " " => motion(app, cx, prev_char(text, cursor)),
-        "l" | "right" => motion(app, cx, next_char(text, cursor)),
-        "j" | "down" => motion(app, cx, move_down(text, cursor)),
-        "k" | "up" => motion(app, cx, move_up(text, cursor)),
+        // Every simple motion composes with a pending operator
+        // (REQ-006); space is vim's `l` (move right).
+        "h" | "left" => {
+            operator_or_motion(vim, cursor, text, |t, o| prev_char(t, o), app, window, cx)
+        }
+        "l" | "right" | " " => {
+            operator_or_motion(vim, cursor, text, |t, o| next_char(t, o), app, window, cx)
+        }
+        "j" | "down" => {
+            operator_or_motion(vim, cursor, text, |t, o| move_down(t, o), app, window, cx)
+        }
+        "k" | "up" => operator_or_motion(vim, cursor, text, |t, o| move_up(t, o), app, window, cx),
         "w" => operator_or_motion(
             vim,
             cursor,
@@ -402,7 +419,7 @@ fn normal_key(
         ),
         "0" => operator_or_motion(vim, cursor, text, |t, o| line_start(t, o), app, window, cx),
         "$" => operator_or_motion(vim, cursor, text, |t, o| line_end(t, o), app, window, cx),
-        "G" => motion(app, cx, text.len()),
+        "G" => operator_or_motion(vim, cursor, text, |_t, _o| text.len(), app, window, cx),
         "g" => {
             vim.pending_g = true;
             true
@@ -413,16 +430,20 @@ fn normal_key(
         "x" => {
             // Delete the character under the cursor — through the
             // built-in `Delete` action, which never touches the system
-            // clipboard (gpui-base `delete_selections`).
+            // clipboard (gpui-base `delete_selections`). `x` is not a
+            // motion: a pending operator is cleared, not composed.
+            vim.pending_op = None;
             set_selection(app, cx, cursor..next_char(text, cursor));
             window.dispatch_action(Box::new(Delete), cx);
             true
         }
         "i" => {
+            vim.pending_op = None;
             vim.mode = VimMode::Insert;
             true
         }
         "a" => {
+            vim.pending_op = None;
             set_selection(
                 app,
                 cx,
@@ -432,11 +453,13 @@ fn normal_key(
             true
         }
         "A" => {
+            vim.pending_op = None;
             set_selection(app, cx, line_end(text, cursor)..line_end(text, cursor));
             vim.mode = VimMode::Insert;
             true
         }
         "I" => {
+            vim.pending_op = None;
             set_selection(app, cx, line_start(text, cursor)..line_start(text, cursor));
             vim.mode = VimMode::Insert;
             true
@@ -445,6 +468,7 @@ fn normal_key(
             // Open the line below: park the cursor at the line end,
             // then the built-in `Enter` (deferred) inserts the newline;
             // insert mode is entered immediately.
+            vim.pending_op = None;
             set_selection(app, cx, line_end(text, cursor)..line_end(text, cursor));
             window.dispatch_action(
                 Box::new(Enter {
@@ -457,6 +481,7 @@ fn normal_key(
             true
         }
         "p" => {
+            vim.pending_op = None;
             window.dispatch_action(Box::new(Paste), cx);
             true
         }
@@ -499,8 +524,9 @@ fn visual_key(
         }
     }
     match cmd {
-        "h" | "left" | " " => extend_selection(app, cx, anchor, prev_char(text, cursor)),
-        "l" | "right" => extend_selection(app, cx, anchor, next_char(text, cursor)),
+        "h" | "left" => extend_selection(app, cx, anchor, prev_char(text, cursor)),
+        // Space is vim's `l` (move right) in visual mode too.
+        "l" | "right" | " " => extend_selection(app, cx, anchor, next_char(text, cursor)),
         "j" | "down" => extend_selection(app, cx, anchor, move_down(text, cursor)),
         "k" | "up" => extend_selection(app, cx, anchor, move_up(text, cursor)),
         "w" => extend_selection(app, cx, anchor, next_word_start(text, cursor)),
@@ -515,21 +541,22 @@ fn visual_key(
         }
         "y" => {
             // Copy the selection through the built-in `Copy`, then
-            // collapse to the anchor once the deferred copy ran.
+            // collapse to the selection start once the deferred copy
+            // ran — a backwards selection must not land past it.
             window.dispatch_action(Box::new(Copy), cx);
-            defer_collapse(app.clone(), window, cx, anchor);
+            defer_collapse(app.clone(), window, cx, selection_start(app, cx));
             vim.to_normal();
             true
         }
         "d" | "x" => {
             window.dispatch_action(Box::new(Delete), cx);
-            defer_collapse(app.clone(), window, cx, anchor);
+            defer_collapse(app.clone(), window, cx, selection_start(app, cx));
             vim.to_normal();
             true
         }
         "c" | "s" => {
             window.dispatch_action(Box::new(Delete), cx);
-            defer_collapse(app.clone(), window, cx, anchor);
+            defer_collapse(app.clone(), window, cx, selection_start(app, cx));
             vim.mode = VimMode::Insert;
             true
         }
@@ -591,7 +618,7 @@ fn operator_or_motion(
     vim: &mut VimState,
     cursor: usize,
     text: &str,
-    target: fn(&str, usize) -> usize,
+    target: impl Fn(&str, usize) -> usize,
     app: &Entity<SlateApp>,
     window: &mut Window,
     cx: &mut App,
@@ -606,11 +633,11 @@ fn operator_or_motion(
             }
             VimOperator::Yank => {
                 window.dispatch_action(Box::new(Copy), cx);
-                defer_collapse(app.clone(), window, cx, cursor);
+                defer_collapse(app.clone(), window, cx, range.start);
             }
             VimOperator::Change => {
                 window.dispatch_action(Box::new(Delete), cx);
-                defer_collapse(app.clone(), window, cx, cursor);
+                defer_collapse(app.clone(), window, cx, range.start);
                 vim.mode = VimMode::Insert;
             }
         }
@@ -630,6 +657,15 @@ fn editor_snapshot(app: &Entity<SlateApp>, cx: &App) -> (usize, String) {
     let shell = app.read(cx);
     let editor = shell.editor_state.read(cx);
     (editor.cursor(), editor.text().to_string())
+}
+
+/// The active selection's start offset (the min of anchor and head).
+/// `editor.cursor()` is the selection *end* (gpui-base
+/// `CursorSelection::cursor_offset`, state.rs ~4227), so `anchor.min`
+/// with it degenerates to the anchor — a backwards selection must read
+/// the start from the selection itself (`selected_range().start`).
+fn selection_start(app: &Entity<SlateApp>, cx: &App) -> usize {
+    app.read(cx).editor_state.read(cx).selected_range().start
 }
 
 /// Collapse the selection to `offset` (a cursor move — not an undoable
@@ -652,14 +688,14 @@ fn extend_selection(app: &Entity<SlateApp>, cx: &mut App, anchor: usize, target:
     set_selection(app, cx, anchor.min(target)..anchor.max(target))
 }
 
-/// Collapse to `anchor` after a deferred `Copy`/`Delete` consumed the
-/// selection — deferred so it runs after the queued edit (the
-/// `cx.defer` queue is FIFO).
-fn defer_collapse(app: Entity<SlateApp>, window: &mut Window, cx: &mut App, anchor: usize) {
+/// Collapse to `offset` (the selection start) after a deferred
+/// `Copy`/`Delete` consumed the selection — deferred so it runs after
+/// the queued edit (the `cx.defer` queue is FIFO).
+fn defer_collapse(app: Entity<SlateApp>, window: &mut Window, cx: &mut App, offset: usize) {
     window.defer(cx, move |_, cx| {
         let editor = app.read(cx).editor_state.clone();
         editor.update(cx, |state, state_cx| {
-            state.set_selected_range(anchor..anchor, state_cx);
+            state.set_selected_range(offset..offset, state_cx);
         });
     });
 }
