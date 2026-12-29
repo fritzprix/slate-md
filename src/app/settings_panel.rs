@@ -19,6 +19,7 @@
 //! (REQ-004): opening the customizer closes Settings.
 
 use super::*;
+use crate::keybindings::PresetId;
 use crate::theme::Theme;
 use crate::theme_manage;
 use crate::theme_presets;
@@ -85,6 +86,62 @@ impl SlateApp {
     /// Issue #172: expand or collapse `Theme Files & Import`.
     pub(crate) fn toggle_settings_files(&mut self, cx: &mut Context<Self>) {
         self.settings_files_open = !self.settings_files_open;
+        cx.notify();
+    }
+
+    /// Issue #192 (M2, C4): a Keybindings preset row click. Applies the
+    /// preset live through the C2 keymap layer, best-effort persists the
+    /// selection with `save_preset` (a failed save never blocks the
+    /// switch — DESIGN "Recovery"; the failure surfaces through the
+    /// toast), and refreshes the warnings row.
+    pub(crate) fn select_keybinding_preset(&mut self, preset: PresetId, cx: &mut Context<Self>) {
+        self.keybinding_preset = preset;
+        keymap_layer::set_preset(preset, cx);
+        self.keybinding_warnings = keymap_layer::active_warnings();
+        if let Some(dir) = recent::config_dir() {
+            if let Err(err) = keybindings::save_preset(&dir, preset) {
+                self.show_toast(
+                    format!("keybindings: preset applied, but the save failed: {err}"),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Issue #192 (M2, C4): the `Reload` row — re-read
+    /// `<config>/keybindings.toml` from disk and re-apply live, so a
+    /// hand-edited file takes effect without a restart (the M2 manual
+    /// smoke path). The file's `preset` field wins over the in-session
+    /// selection; the warnings row and toast reflect the new load
+    /// (count + first warning, the existing toast copy style).
+    pub(crate) fn reload_keybindings(&mut self, cx: &mut Context<Self>) {
+        keymap_layer::reload(cx);
+        self.keybinding_preset = keymap_layer::active_preset();
+        self.keybinding_warnings = keymap_layer::active_warnings();
+        if let Some(first) = self.keybinding_warnings.first() {
+            let count = self.keybinding_warnings.len();
+            self.show_toast(format!("keybindings: {count} warning(s); {first}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Issue #192 (M2, C4): the `Open file` row — create the config
+    /// directory and the starter template when missing, then open the
+    /// file with the OS default handler (the `open_themes_folder`
+    /// contract; under `#[cfg(test)]` the path is recorded instead of
+    /// spawned).
+    pub(crate) fn open_keybindings_file(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = recent::config_dir() else {
+            self.show_toast("keybindings: config directory unavailable", cx);
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        if let Err(err) = keybindings::ensure_template_file(&dir) {
+            self.show_toast(format!("keybindings: cannot write the template: {err}"), cx);
+            return;
+        }
+        open_path_with_default_app(&dir.join(keybindings::FILE_NAME));
         cx.notify();
     }
 
@@ -293,6 +350,83 @@ impl SlateApp {
         let message = self.settings_message.clone();
         let invalid = self.settings_invalid.clone();
 
+        // ----- Keybindings (issue #192, M2 / DESIGN C4) ---------------
+        // Three M2 preset rows (Default / eclipse / emacs — the Vim row
+        // lands in M3 with its modal implementation, so M2 ships no
+        // inert row). A click applies the preset live through the C2
+        // keymap layer and best-effort persists the selection. The
+        // path/warning rows follow the settings-invalid quiet-state
+        // idiom (muted `text_xs`, hidden warning rows when empty).
+        let mut keybinding_rows = Vec::new();
+        for (preset, label) in [
+            (PresetId::Default, "Default"),
+            (PresetId::Eclipse, "Eclipse"),
+            (PresetId::Emacs, "Emacs"),
+        ] {
+            let row_entity = entity.clone();
+            let active = self.keybinding_preset == preset;
+            keybinding_rows.push(settings_row(
+                format!("settings-keybinding-preset-{}", label.to_lowercase()),
+                label,
+                active,
+                &c,
+                Box::new(move |_, cx| {
+                    row_entity.update(cx, |this, cx| this.select_keybinding_preset(preset, cx))
+                }),
+            ));
+        }
+
+        let path_text = match recent::config_dir() {
+            Some(dir) => dir.join(keybindings::FILE_NAME).display().to_string(),
+            None => "config directory unavailable".to_string(),
+        };
+        let path_selector = "settings-keybindings-path".to_string();
+        let keybinding_path_row = div()
+            .id("settings-keybindings-path")
+            .debug_selector(move || path_selector.clone())
+            .px_2()
+            .py(px(1.))
+            .text_xs()
+            .text_color(rgb(c.muted))
+            .child(path_text)
+            .into_any_element();
+
+        let open_file_entity = entity.clone();
+        let open_file_row = settings_action_row(
+            "settings-keybindings-open-file",
+            "Open file",
+            &c,
+            Box::new(move |_, cx| {
+                open_file_entity.update(cx, |this, cx| this.open_keybindings_file(cx))
+            }),
+        );
+
+        let reload_entity = entity.clone();
+        let reload_row = settings_action_row(
+            "settings-keybindings-reload",
+            "Reload",
+            &c,
+            Box::new(move |_, cx| reload_entity.update(cx, |this, cx| this.reload_keybindings(cx))),
+        );
+
+        let keybinding_warning_rows: Vec<AnyElement> = self
+            .keybinding_warnings
+            .iter()
+            .enumerate()
+            .map(|(index, warning)| {
+                let selector = format!("settings-keybindings-warning-{index}");
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector.clone())
+                    .px_2()
+                    .py(px(1.))
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(warning.to_string())
+                    .into_any_element()
+            })
+            .collect();
+
         let mut panel = div()
             .id("settings-panel")
             .debug_selector(|| "settings-panel".to_string())
@@ -330,6 +464,18 @@ impl SlateApp {
                 &c,
             ))
             .children(remote_rows)
+            .child(settings_divider(&c))
+            .child(settings_section(
+                "settings-section-keybindings",
+                "Keybindings",
+                "Editor shortcut presets, overrides, and file warnings.",
+                &c,
+            ))
+            .children(keybinding_rows)
+            .child(keybinding_path_row)
+            .child(open_file_row)
+            .child(reload_row)
+            .children(keybinding_warning_rows)
             .child(settings_divider(&c))
             .child(settings_section(
                 "settings-section-themes",

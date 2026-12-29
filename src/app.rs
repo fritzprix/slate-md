@@ -51,6 +51,8 @@ use crate::doc::Document;
 use crate::editor_highlight;
 use crate::editor_theme;
 use crate::fs_ops;
+use crate::keybindings;
+use crate::keymap_layer;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown::{self, Block};
 use crate::markdown_render;
@@ -220,6 +222,15 @@ pub struct SlateApp {
     /// Issue #172: whether the collapsible `Theme Files & Import`
     /// subsection is expanded. Starts collapsed.
     settings_files_open: bool,
+    /// Issue #192 (M2, C4): the active keybindings preset — seeded from
+    /// the startup `keybindings.toml` load (`keymap_layer::init` runs
+    /// before the window opens, in `main.rs` and the test seed alike);
+    /// the Settings Keybindings section selects and persists through it.
+    keybinding_preset: keybindings::PresetId,
+    /// Issue #192 (M2, C4): the warnings of the last keybindings load —
+    /// file-level warnings plus the resolver's duplicate detection; the
+    /// Settings warnings row renders them (REQ-007 runtime surfacing).
+    keybinding_warnings: Vec<keybindings::Warning>,
     /// The opened workspace folder, if any.
     workspace_root: Option<PathBuf>,
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
@@ -527,6 +538,13 @@ impl SlateApp {
             settings_invalid: Vec::new(),
             settings_message: None,
             settings_files_open: false,
+            // Issue #192 (M2, C2): mirror the keymap layer's startup
+            // state — `keymap_layer::init` ran before the window opened
+            // (main.rs; the headless seed mirrors it), so these fields
+            // hold the loaded preset and warnings. With no file (first
+            // run, F6) they are the silent `Default` with no warnings.
+            keybinding_preset: keymap_layer::active_preset(),
+            keybinding_warnings: keymap_layer::active_warnings(),
             workspace_root: None,
             tree: None,
             expanded: HashSet::new(),
