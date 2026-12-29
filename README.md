@@ -137,7 +137,7 @@ cargo check && cargo test
 - **Theme system** (`src/theme.rs`, `src/theme_manage.rs`, `src/theme_state.rs`, `src/editor_theme.rs`) — TOML schema, validation with contrast warnings, variant resolution, and editor color mapping.
 - **Rendering & export pipelines** (`src/markdown_render/`, `src/surfaces.rs`, `src/plantuml/`, `src/pdf_export/`) — GPUI element rendering, dedicated worker threads for Mermaid/LaTeX/PlantUML with SHA-256 caching, and pure-Rust PDF export.
 - **Tests** — colocated unit tests plus a headless structural UI harness (`src/app/headless_tests.rs`) that boots the real app on GPUI's test platform without a display server.
-- **Feature Docs** — [Theme Authoring Guide](docs/features/theme-customization/GUIDE.md) · Image Display ([SPEC](docs/features/image-display/SPEC.md) · [DESIGN](docs/features/image-display/DESIGN.md) · [MILESTONES](docs/features/image-display/MILESTONES.md))
+- **Feature Docs** — [Theme Authoring Guide](docs/features/theme-customization/GUIDE.md) · Image Display ([SPEC](docs/features/image-display/SPEC.md) · [DESIGN](docs/features/image-display/DESIGN.md) · [MILESTONES](docs/features/image-display/MILESTONES.md)) · Open Text Files ([SPEC](docs/features/open-text-files/SPEC.md) · [DESIGN](docs/features/open-text-files/DESIGN.md) · [MILESTONES](docs/features/open-text-files/MILESTONES.md))
 
 ## License
 
