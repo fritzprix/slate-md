@@ -101,6 +101,7 @@ mod settings_panel;
 mod tests;
 mod theme_customizer;
 mod theme_menu;
+pub(crate) mod vim_mode;
 mod zoom_viewer;
 
 pub(crate) use chrome::*;
@@ -1461,6 +1462,13 @@ impl Focusable for SlateApp {
 
 impl Render for SlateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Issue #193 (keybindings M3): per-frame vim snapshot — stores
+        // the app entity for the keystroke interceptor (registered in
+        // `keymap_layer::init`; it cannot capture the entity because
+        // init runs before the window opens), resets the modal state
+        // on a document swap, and computes the document-top-bar mode
+        // chip state (DESIGN D9) that `doc_bar` renders.
+        vim_mode::sync(self, window, cx);
         // Issue #80: refresh the resolved chrome colors before any
         // builder reads them — every frame, from the one theme source
         // (the gpui-component mode). Repaint contract: a variant switch

@@ -351,17 +351,18 @@ impl SlateApp {
         let invalid = self.settings_invalid.clone();
 
         // ----- Keybindings (issue #192, M2 / DESIGN C4) ---------------
-        // Three M2 preset rows (Default / eclipse / emacs — the Vim row
-        // lands in M3 with its modal implementation, so M2 ships no
-        // inert row). A click applies the preset live through the C2
-        // keymap layer and best-effort persists the selection. The
-        // path/warning rows follow the settings-invalid quiet-state
-        // idiom (muted `text_xs`, hidden warning rows when empty).
+        // The four preset rows (Default / eclipse / emacs / vim — the
+        // Vim row lands with its modal implementation, issue #193 M3).
+        // A click applies the preset live through the C2 keymap layer
+        // and best-effort persists the selection. The path/warning
+        // rows follow the settings-invalid quiet-state idiom (muted
+        // `text_xs`, hidden warning rows when empty).
         let mut keybinding_rows = Vec::new();
         for (preset, label) in [
             (PresetId::Default, "Default"),
             (PresetId::Eclipse, "Eclipse"),
             (PresetId::Emacs, "Emacs"),
+            (PresetId::Vim, "Vim"),
         ] {
             let row_entity = entity.clone();
             let active = self.keybinding_preset == preset;
