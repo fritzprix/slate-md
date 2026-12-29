@@ -1,7 +1,4 @@
-use std::io::{self, Read};
-
-
-use super::probe::{find_sub, MAX_SCAN};
+use super::probe::find_sub;
 
 /// PNG signature and the terminal IEND chunk (length + type + CRC).
 pub(crate) const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -26,40 +23,6 @@ pub(crate) fn garbage_snippet(buf: &[u8]) -> String {
     let head = String::from_utf8_lossy(&buf[..buf.len().min(200)]);
     let one_line = head.replace('\n', " ").replace('\r', " ");
     one_line.chars().take(160).collect()
-}
-
-/// Read from `reader` until one complete PNG is available. `Ok(None)`
-/// means EOF hit first (the daemon died mid-stream or emitted no
-/// image). Bytes after the image are discarded: the protocol is one
-/// diagram per request, and any stray trailing output would be skipped
-/// by the next scan anyway.
-pub(crate) fn read_one_image(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut overflow_checked = false;
-    loop {
-        if let Some((img, _consumed)) = scan_png(&buf) {
-            return Ok(Some(img));
-        }
-        if !overflow_checked && buf.len() > MAX_SCAN {
-            overflow_checked = true;
-            if find_sub(&buf, PNG_SIG).is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "plantuml produced no PNG (output started with: {})",
-                        garbage_snippet(&buf)
-                    ),
-                ));
-            }
-        }
-        match reader.read(&mut chunk) {
-            Ok(0) => return Ok(None),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 // ----- system probes (issue #4 change 4) -----

@@ -3,20 +3,40 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
 
 use super::cache::cache_key;
+use super::framing::validate_daemon_framing;
 use super::native::{self, NativeError, Route};
-use super::png::read_one_image;
-use super::probe::{JAR_FILENAME, PLANTUML_RELEASES_URL, Probes};
+use super::png::{PNG_SIG, garbage_snippet, scan_png};
+use super::probe::{JAR_FILENAME, MAX_SCAN, PLANTUML_RELEASES_URL, Probes, find_sub};
 use super::smetana::{collect_plantuml, ensure_smetana};
 use super::theming::inject_theme;
 use crate::diagram_theme::DiagramTheme;
 use crate::render_cache::LruCache;
+
+/// Issue #189: the render timeout for one JVM daemon request. The
+/// `-pipe` protocol has no completion signal beyond the PNG itself,
+/// so an unbounded read lets one swallowed diagram wedge the whole
+/// pipeline forever; a request that emits nothing within this budget
+/// fails as a stream failure — the wedged daemon is killed and the
+/// next request respawns it. Unit tests inject a short timeout via
+/// [`PlantumlEngine::set_jvm_render_timeout`].
+pub(crate) const JVM_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Human-readable duration for the timeout message ("30s" / "400ms").
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 1 {
+        format!("{secs}s")
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
 
 /// One job sent to the worker thread. Issue #131: the job carries the
 /// theme the render must use — the variant can flip between jobs, so
@@ -115,9 +135,16 @@ enum RenderFailure {
 /// (killed), and the next request spawns a fresh one. Issue #168: a
 /// syntax error is no longer a stream failure — [`Daemon::render`]
 /// scans the request's stderr window for PlantUML's `ERROR` report
-/// and the daemon survives it.
+/// and the daemon survives it. Issue #189: stdout is drained by a
+/// dedicated reader thread forwarding chunks over a channel, and
+/// [`Daemon::render`] is bounded by a timeout — a swallowed diagram
+/// (the jar consumes stdin without emitting a PNG or EOF) fails
+/// instead of blocking the worker forever.
 pub(crate) struct Daemon {
     child: Child,
+    /// Issue #189: stdout chunks forwarded by the per-daemon reader
+    /// thread; the channel ends (`Disconnected`) when the child dies.
+    stdout: Receiver<Vec<u8>>,
     stderr: Arc<Mutex<StderrLog>>,
 }
 
@@ -132,6 +159,28 @@ impl Daemon {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        // Issue #189: drain stdout on its own thread and forward the
+        // chunks over an mpsc channel — `ChildStdout::read()` is a
+        // blocking OS read, so the old inline read loop let one
+        // swallowed diagram occupy the worker forever. The reader
+        // ends with the child (kill → EOF or error), which ends the
+        // channel: the receiver sees `Disconnected`.
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stdout_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         // Drain stderr on its own thread so a chatty JVM can never fill
         // the pipe and deadlock the daemon. Issue #168: append into the
         // shared log incrementally — the worker inspects stderr while
@@ -156,7 +205,11 @@ impl Daemon {
                 }
             });
         }
-        Ok(Self { child, stderr: log })
+        Ok(Self {
+            child,
+            stdout: stdout_rx,
+            stderr: log,
+        })
     }
 
     /// `true` while the child has not exited.
@@ -204,14 +257,18 @@ impl Daemon {
         }
     }
 
-    /// Send one diagram, receive its PNG. Issue #168: after the PNG
-    /// arrives, the request's stderr window is settled and scanned — a
-    /// PlantUML `ERROR` report becomes a [`RenderOutcome::DiagramError`]
-    /// carrying the concise one-line message, and the error PNG is
-    /// dropped instead of cached. An `Err` (or EOF mapped to one)
-    /// means the daemon is no longer trustworthy; the caller drops it
-    /// so the next request respawns.
-    fn render(&mut self, source: &str) -> io::Result<RenderOutcome> {
+    /// Send one diagram, receive its PNG within `timeout`. Issue
+    /// #168: after the PNG arrives, the request's stderr window is
+    /// settled and scanned — a PlantUML `ERROR` report becomes a
+    /// [`RenderOutcome::DiagramError`] carrying the concise one-line
+    /// message, and the error PNG is dropped instead of cached. Issue
+    /// #189: the read is bounded — a swallowed diagram (the jar
+    /// consumes stdin without emitting a PNG or EOF) fails with
+    /// `TimedOut` instead of blocking the worker forever. An `Err`
+    /// (timeout, EOF, or non-PNG output) means the daemon is no
+    /// longer trustworthy; the caller drops it so the next request
+    /// respawns.
+    fn render(&mut self, source: &str, timeout: Duration) -> io::Result<RenderOutcome> {
         let stdin = self
             .child
             .stdin
@@ -223,16 +280,12 @@ impl Daemon {
         }
         stdin.flush()?;
         let mark = self.stderr_mark();
-        let stdout =
-            self.child.stdout.as_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "daemon stdout missing")
-            })?;
-        let bytes = read_one_image(stdout)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "plantuml daemon closed the stream without a PNG",
-            )
-        })?;
+        let bytes = self.read_image_bounded(timeout)?;
+        // Issue #189: keep the one-diagram-per-request protocol —
+        // chunks that already arrived beyond the image (a stray second
+        // PNG or text) are discarded here instead of desyncing the
+        // next request's scan.
+        while self.stdout.try_recv().is_ok() {}
         self.settle_stderr();
         let message = {
             let log = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +294,56 @@ impl Daemon {
         match message {
             Some(message) => Ok(RenderOutcome::DiagramError(message)),
             None => Ok(RenderOutcome::Image(bytes)),
+        }
+    }
+
+    /// Issue #189: accumulate stdout chunks until one complete PNG
+    /// (signature through the terminal `IEND` chunk) is available,
+    /// bounded by `timeout`. Mirrors the contract the old
+    /// `read_one_image` had: `TimedOut` when the daemon swallows the
+    /// request, `UnexpectedEof` when the stream ends first,
+    /// `InvalidData` when the output is not a PNG at all (a `MAX_SCAN`
+    /// overflow without a signature).
+    fn read_image_bounded(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut overflow_checked = false;
+        loop {
+            if let Some((img, _consumed)) = scan_png(&buf) {
+                return Ok(img);
+            }
+            if !overflow_checked && buf.len() > MAX_SCAN {
+                overflow_checked = true;
+                if find_sub(&buf, PNG_SIG).is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "plantuml produced no PNG (output started with: {})",
+                            garbage_snippet(&buf)
+                        ),
+                    ));
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "plantuml: render timed out after {} — the daemon consumed the diagram without emitting a PNG",
+                        fmt_duration(timeout)
+                    ),
+                ));
+            }
+            match self.stdout.recv_timeout(deadline - now) {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "plantuml daemon closed the stream without a PNG",
+                    ));
+                }
+            }
         }
     }
 }
@@ -348,23 +451,36 @@ impl Jvm {
     }
 }
 
-/// Worker thread body: renders natively first (issue #47) and only
-/// touches the JVM daemon for diagram types the native renderer does
-/// not implement — and only when `java` and `plantuml.jar` are both
-/// present. Owns the daemon, serializes render requests, and reports
-/// outcomes on the result channel. Runs entirely off the UI thread —
-/// the editor never waits on a render.
+/// One job for the JVM fallback worker (issue #189): the dispatcher
+/// has already validated the framing, so the worker only owns the
+/// persistent daemon and the Smetana injection.
+pub(crate) enum JvmJob {
+    Render { key: [u8; 32], source: String },
+    Shutdown,
+}
+
+/// Worker thread body (issue #189 restructure, proposed fix 3):
+/// renders natively inline (fast and deterministic) and routes
+/// JVM fallback jobs to a dedicated worker thread — a slow or wedged
+/// JVM job can no longer occupy this loop and delay native
+/// `plantuml-core` diagrams queued behind it. Owns the JVM job
+/// channel; native outcomes are reported on the shared result
+/// channel (the JVM worker sends its own outcomes to it directly).
+/// Runs entirely off the UI thread — the editor never waits on a
+/// render.
 pub(crate) fn worker_loop(
     jobs: Receiver<Job>,
     results: Sender<Outcome>,
     jvm: Jvm,
-    config: RenderConfig,
+    jvm_jobs: Sender<JvmJob>,
 ) {
-    let mut daemon: Option<Daemon> = None;
     while let Ok(job) = jobs.recv() {
         let Job::Render { key, source, theme } = job else {
-            // Shutdown: leaving the loop drops `daemon`, killing the
-            // child (issue #4 change 2).
+            // Shutdown: tell the JVM worker to exit too — it kills the
+            // daemon on the way out (issue #4 change 2) — then leave
+            // the loop. Dropping `jvm_jobs` would end it just the
+            // same; the explicit job keeps the drain deterministic.
+            let _ = jvm_jobs.send(JvmJob::Shutdown);
             break;
         };
         // Issue #131: paint the diagram with the job's theme. The
@@ -382,9 +498,7 @@ pub(crate) fn worker_loop(
                 continue;
             }
             Err(err) => {
-                if native::route(&err, jvm.ready()) == Route::FallbackJvm {
-                    // Fall through to the JVM daemon below.
-                } else {
+                if native::route(&err, jvm.ready()) != Route::FallbackJvm {
                     let mut error = err.reason();
                     if matches!(err, NativeError::Unsupported(_) | NativeError::Empty) {
                         // `route` surfaces these only when no JVM is ready.
@@ -394,18 +508,71 @@ pub(crate) fn worker_loop(
                     let _ = results.send(Outcome::Failed { key, error });
                     continue;
                 }
+                // Issue #189 (proposed fix 1): the framing guard runs
+                // HERE — a source the jar would swallow (mismatched,
+                // unclosed, or multi-block) fails immediately without
+                // ever reaching the persistent daemon, even while a
+                // previous JVM job is wedged.
+                if let Err(message) = validate_daemon_framing(&prepared) {
+                    let _ = results.send(Outcome::Failed {
+                        key,
+                        error: message,
+                    });
+                    continue;
+                }
+                // Hand the job to the JVM worker. A send failure means
+                // the worker is gone (only possible outside a clean
+                // shutdown); surface it instead of leaving the key
+                // pending forever. Jobs queued behind a worker that
+                // died *unexpectedly* (a panic) are lost with it —
+                // the engine's `poll` Disconnected arm is the last
+                // resort for those.
+                if jvm_jobs
+                    .send(JvmJob::Render {
+                        key,
+                        source: prepared,
+                    })
+                    .is_err()
+                {
+                    let _ = results.send(Outcome::Failed {
+                        key,
+                        error: "plantuml: the render worker stopped unexpectedly".to_string(),
+                    });
+                }
             }
         }
-        // ----- JVM fallback path (issue #4): daemon flow unchanged -----
+    }
+}
+
+/// Issue #189 (proposed fix 3): the JVM fallback worker — owns the
+/// persistent daemon, separated from the dispatcher so a wedged JVM
+/// job never delays native renders. Issue #189 (proposed fix 2):
+/// every daemon read is bounded by `render_timeout`; a timed-out
+/// request drops (kills) the wedged daemon — which unblocks and ends
+/// its reader threads — and the next request respawns a fresh one.
+fn jvm_worker_loop(
+    jvm_jobs: Receiver<JvmJob>,
+    results: Sender<Outcome>,
+    jvm: Jvm,
+    config: RenderConfig,
+    render_timeout: Duration,
+) {
+    let mut daemon: Option<Daemon> = None;
+    while let Ok(job) = jvm_jobs.recv() {
+        let JvmJob::Render { key, source } = job else {
+            // Shutdown: leaving the loop drops `daemon`, killing the
+            // child (issue #4 change 2).
+            break;
+        };
+        let prepared = ensure_smetana(&source, config.smetana);
         let (Some(java), Some(jar)) = (jvm.java.clone(), jvm.jar.clone()) else {
-            // Unreachable: `route` falls back only when the JVM is ready.
+            // Unreachable: the dispatcher forwards only when ready.
             let _ = results.send(Outcome::Failed {
                 key,
                 error: "JVM fallback requested but java or plantuml.jar is missing".to_string(),
             });
             continue;
         };
-        let prepared = ensure_smetana(&prepared, config.smetana);
         let respawn = match &mut daemon {
             Some(d) => !d.alive(),
             None => true,
@@ -429,7 +596,7 @@ pub(crate) fn worker_loop(
         // failure arm (drop the broken daemon → next request respawns).
         let outcome = {
             let d = daemon.as_mut().expect("daemon just spawned or alive");
-            match d.render(&prepared) {
+            match d.render(&prepared, render_timeout) {
                 Ok(RenderOutcome::Image(bytes)) => Ok(bytes),
                 Ok(RenderOutcome::DiagramError(message)) => Err(RenderFailure::Diagram(message)),
                 Err(e) => Err(RenderFailure::Stream {
@@ -452,6 +619,10 @@ pub(crate) fn worker_loop(
                     error: message,
                 });
             }
+            // Issue #189: a timeout (or any stream failure) drops the
+            // daemon — `Daemon::drop` kills the child, which unblocks
+            // and ends its reader threads — and the next request
+            // respawns a fresh one.
             Err(RenderFailure::Stream { cause, stderr }) => {
                 daemon = None;
                 let detail = if stderr.trim().is_empty() {
@@ -462,6 +633,15 @@ pub(crate) fn worker_loop(
                 let _ = results.send(Outcome::Failed { key, error: detail });
             }
         }
+    }
+    // Defensive: fail anything still queued behind an exit that was
+    // not a clean in-order drain (a channel disconnect), so no key
+    // hangs in the engine's `pending` set.
+    while let Ok(JvmJob::Render { key, .. }) = jvm_jobs.try_recv() {
+        let _ = results.send(Outcome::Failed {
+            key,
+            error: "plantuml: the render worker stopped".to_string(),
+        });
     }
 }
 
@@ -480,9 +660,10 @@ impl PlantumlEngine {
                 jar: probes.jar,
                 jar_expected: probes.jar_expected,
             },
+            jvm_render_timeout: JVM_RENDER_TIMEOUT,
             tx: None,
             rx: None,
-            worker: None,
+            workers: Vec::new(),
             // Issue #131: bounded LRU caches — the theme hash is part
             // of every key, so both themes' renders coexist under the
             // entry/byte budgets instead of growing unbounded.
@@ -493,22 +674,42 @@ impl PlantumlEngine {
         }
     }
 
+    /// Issue #189 (test seam): shorten the bounded JVM render
+    /// timeout — unit tests run the wedge → timeout → kill → respawn
+    /// cycle in milliseconds instead of waiting out the 30 s default.
+    /// Must be set before the first submission (`ensure_requests`
+    /// spawns the workers lazily and they capture the value once).
+    #[cfg(test)]
+    pub(crate) fn set_jvm_render_timeout(&mut self, timeout: Duration) {
+        self.jvm_render_timeout = timeout;
+    }
+
     /// Submit render jobs for every `plantuml` block (at any nesting)
-    /// that is neither cached nor already in flight. Idempotent; the
-    /// app calls this before each frame's snapshot. Since issue #47
-    /// this always runs — the native path needs no prerequisites.
-    /// Issue #131: `theme` keys the cache and rides the jobs; a cache
-    /// hit refreshes the entry's LRU position.
+    /// that is neither cached, failed, nor already in flight.
+    /// Idempotent; the app calls this before each frame's snapshot.
+    /// Since issue #47 this always runs — the native path needs no
+    /// prerequisites. Issue #131: `theme` keys the cache and rides
+    /// the jobs; a cache hit refreshes the entry's LRU position.
+    /// Issue #189 (proposed fix 4): mirrors `SurfaceEngine` — keys
+    /// already recorded in `failed` are never re-submitted (a
+    /// timed-out diagram must not spin a kill → respawn loop), and
+    /// identical sources within one call are queued once.
     pub fn ensure_requests(&mut self, blocks: &[Block], theme: &DiagramTheme) {
         let mut sources = Vec::new();
         collect_plantuml(blocks, &mut sources);
         let theme_hash = theme.hash_tag();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen: HashSet<[u8; 32]> = HashSet::new();
         let jobs: Vec<([u8; 32], String)> = sources
             .into_iter()
             .filter_map(|source| {
                 let key = cache_key(&source, &self.config, &theme_hash);
-                if self.pending.contains(&key) || cache.get(&key).is_some() {
+                if self.pending.contains(&key)
+                    || failed.peek(&key).is_some()
+                    || cache.get(&key).is_some()
+                    || !seen.insert(key)
+                {
                     None
                 } else {
                     Some((key, source.to_string()))
@@ -516,6 +717,7 @@ impl PlantumlEngine {
             })
             .collect();
         drop(cache);
+        drop(failed);
         if jobs.is_empty() {
             return;
         }
@@ -532,19 +734,32 @@ impl PlantumlEngine {
     }
 
     pub(crate) fn spawn_worker(&mut self) {
-        if self.worker.is_some() {
+        if !self.workers.is_empty() {
             return;
         }
         let (jtx, jrx) = mpsc::channel();
         let (otx, orx) = mpsc::channel();
-        // The worker renders natively first; the JVM config only tells
-        // it whether a fallback daemon is available (issue #47).
-        let jvm = self.jvm.clone();
+        // Issue #189: the dispatcher renders natively inline and
+        // forwards JVM-routed jobs to a dedicated worker thread, so a
+        // slow or wedged JVM job can never delay native diagrams;
+        // both report on the one result channel. The JVM config only
+        // tells the workers whether a fallback daemon is available
+        // (issue #47) and how long one render may take (issue #189).
+        let (vtx, vrx) = mpsc::channel::<JvmJob>();
+        let dispatcher_jvm = self.jvm.clone();
+        let worker_jvm = self.jvm.clone();
+        let dispatcher_results = otx.clone();
         let config = self.config;
-        let worker = std::thread::spawn(move || worker_loop(jrx, otx, jvm, config));
+        let render_timeout = self.jvm_render_timeout;
+        let dispatcher = std::thread::spawn(move || {
+            worker_loop(jrx, dispatcher_results, dispatcher_jvm, vtx);
+        });
+        let jvm_worker = std::thread::spawn(move || {
+            jvm_worker_loop(vrx, otx, worker_jvm, config, render_timeout);
+        });
         self.tx = Some(jtx);
         self.rx = Some(orx);
-        self.worker = Some(worker);
+        self.workers = vec![dispatcher, jvm_worker];
     }
 
     /// Move finished renders into the cache (call once per frame).
@@ -573,7 +788,17 @@ impl PlantumlEngine {
                     self.pending.remove(&key);
                     self.done = true;
                 }
-                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Issue #189 (defensive): every worker sender is
+                    // gone — a worker died unexpectedly and queued
+                    // jobs were lost with it. Clear `pending` so
+                    // `has_pending()` cannot stay permanently true
+                    // (the render-wake poller would spin forever).
+                    self.pending.clear();
+                    self.done = true;
+                    break;
+                }
             }
         }
     }
