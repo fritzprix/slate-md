@@ -467,18 +467,6 @@ impl SlateApp {
             .children(remote_rows)
             .child(settings_divider(&c))
             .child(settings_section(
-                "settings-section-keybindings",
-                "Keybindings",
-                "Editor shortcut presets, overrides, and file warnings.",
-                &c,
-            ))
-            .children(keybinding_rows)
-            .child(keybinding_path_row)
-            .child(open_file_row)
-            .child(reload_row)
-            .children(keybinding_warning_rows)
-            .child(settings_divider(&c))
-            .child(settings_section(
                 "settings-section-themes",
                 "Themes",
                 "Select a theme, or create and edit copies.",
@@ -493,6 +481,24 @@ impl SlateApp {
         if let Some(section) = github_section {
             panel = panel.child(section);
         }
+        // The Keybindings section sits last: the Themes rows above it are
+        // the ones the headless tests click, and their fold position must
+        // not shift when a milestone adds rows to the Keybindings section
+        // (issue #193 — CI proved the fold boundary is platform-metric
+        // dependent, so the click-heavy section keeps a stable spot).
+        panel = panel
+            .child(settings_divider(&c))
+            .child(settings_section(
+                "settings-section-keybindings",
+                "Keybindings",
+                "Editor shortcut presets, overrides, and file warnings.",
+                &c,
+            ))
+            .children(keybinding_rows)
+            .child(keybinding_path_row)
+            .child(open_file_row)
+            .child(reload_row)
+            .children(keybinding_warning_rows);
         if let Some(message) = message {
             panel = panel.child(
                 div()

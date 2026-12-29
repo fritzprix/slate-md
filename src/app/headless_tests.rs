@@ -3020,7 +3020,6 @@ fn settings_theme_and_variant_choices_apply(cx: &mut TestAppContext) {
         "the built-in row exists"
     );
 
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-theme-nord-name");
     click_probe(cx, "settings-theme-nord-name");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -3185,6 +3184,9 @@ fn settings_hosts_theme_management(cx: &mut TestAppContext) {
         "settings-open-external",
         "settings-rescan",
     ] {
+        // The expanded rows can sit below the fold depending on platform
+        // row metrics (issue #193 CI): scroll each into view first.
+        scroll_probe_into_panel(&app, cx, "settings-panel", selector);
         assert!(
             cx.debug_bounds(selector).is_some(),
             "missing file action {selector:?}"
@@ -3238,7 +3240,6 @@ fn customizer_replaces_settings_slot(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
     assert!(cx.debug_bounds("settings-panel").is_some());
 
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-edit-nord");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -3283,7 +3284,6 @@ fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppCo
     );
     assert!(cx.debug_bounds("settings-message").is_none());
 
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-delete-zebra");
     click_probe(cx, "settings-delete-zebra");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -8490,7 +8490,6 @@ fn customizer_back_to_settings_guards_dirty_edits(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-edit-nord");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -8504,7 +8503,6 @@ fn customizer_back_to_settings_guards_dirty_edits(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings-panel").is_some());
     assert!(cx.debug_bounds("theme-customizer-panel").is_none());
 
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-edit-nord");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -9423,7 +9421,6 @@ fn settings_delete_active_theme_falls_back_to_builtin(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-delete-nord");
     click_probe(cx, "settings-delete-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -9488,6 +9485,9 @@ fn narrow_window_keeps_settings_and_customizer_scrollable(cx: &mut TestAppContex
     click_probe(cx, "settings-files-toggle");
     cx.run_until_parked();
     draw_frame(&app, cx);
+    // A 360px-tall window hides the expanded rows below the fold; "still
+    // reachable" means scroll-into-view works (issue #193 CI).
+    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-import");
     assert!(
         cx.debug_bounds("settings-import").is_some(),
         "Theme Files & Import remains reachable in a short window"
@@ -9544,21 +9544,44 @@ fn scroll_probe_into_panel(
         let panel_bounds = cx
             .debug_bounds(panel)
             .unwrap_or_else(|| panic!("no panel probe for {panel:?}"));
-        let target = cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("no probe for {selector:?}"));
         let panel_top = px_f32(panel_bounds.origin.y);
         let panel_bottom = panel_top + px_f32(panel_bounds.size.height);
-        let target_top = px_f32(target.origin.y);
-        let target_bottom = target_top + px_f32(target.size.height);
-        if target_bottom > panel_top && target_top < panel_bottom {
-            return;
-        }
         let center = Point::new(
             px(px_f32(panel_bounds.origin.x) + px_f32(panel_bounds.size.width) / 2.0),
             px(panel_top + px_f32(panel_bounds.size.height) / 2.0),
         );
-        let delta_y = if target_top >= panel_bottom {
+        let Some(target) = cx.debug_bounds(selector) else {
+            // Not laid out yet — below the fold or inside a collapsed
+            // section. Scroll down and retry; the post-loop panic covers
+            // exhaustion.
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Pixels(Point::new(px(0.), px(-80.))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+            cx.run_until_parked();
+            continue;
+        };
+        let target_top = px_f32(target.origin.y);
+        let target_bottom = target_top + px_f32(target.size.height);
+        // Require FULL visibility: click_probe fires at the bounds centre,
+        // and a row that is only partially clipped can put that centre
+        // under the panel's clipped edge, where the click misses. Row
+        // metrics differ per platform, so the fold boundary is not a
+        // stable contract (issue #193 — CI failures on ubuntu and
+        // windows). Rows taller than the panel fall back to centre
+        // visibility, which is the best a click can do for them.
+        let fully_visible = target_top >= panel_top - 2.0 && target_bottom <= panel_bottom + 2.0;
+        let taller_than_panel = px_f32(target.size.height) >= px_f32(panel_bounds.size.height);
+        let centre_visible = target_bottom > panel_top && target_top < panel_bottom;
+        if fully_visible || (taller_than_panel && centre_visible) {
+            return;
+        }
+        // Scroll toward the target: down when it sits below the fold or is
+        // clipped at the bottom, up when it is above or clipped at the top.
+        let delta_y = if target_bottom > panel_bottom || target_top >= panel_bottom {
             px(-80.)
         } else {
             px(80.)
@@ -9841,6 +9864,9 @@ fn corrupt_file_boots_default_with_a_warning_row(cx: &mut TestAppContext) {
     assert_eq!(warnings, vec![Warning::FileUnreadable]);
     open_settings(&app, cx);
     draw_frame(&app, cx);
+    // The Keybindings section sits last (issue #193): scroll the warning
+    // row into view before asserting it is laid out.
+    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-keybindings-warning-0");
     assert!(
         cx.debug_bounds("settings-keybindings-warning-0").is_some(),
         "the corrupt-file warning must render in the Settings row"
@@ -9866,6 +9892,9 @@ fn keybindings_section_renders_the_m2_rows(cx: &mut TestAppContext) {
         "settings-keybindings-open-file",
         "settings-keybindings-reload",
     ] {
+        // The Keybindings section sits last in the panel (issue #193), so
+        // each probe must be scrolled into view before it is asserted.
+        scroll_probe_into_panel(&app, cx, "settings-panel", selector);
         assert!(
             cx.debug_bounds(selector).is_some(),
             "the {selector:?} probe must be laid out"
