@@ -31,6 +31,7 @@ mod explorer_search;
 mod fs_ops;
 mod image_surface;
 mod keybindings;
+mod keymap_layer;
 mod link_routing;
 mod markdown;
 mod markdown_render;
@@ -196,6 +197,14 @@ fn main() {
             // Dismiss the folder context menu (issue #7).
             KeyBinding::new("escape", CancelMenu, None),
         ]);
+
+        // Issue #192 (keybindings M2, DESIGN C2): snapshot the keymap
+        // above (component built-ins + the app bindings just registered)
+        // and layer the resolved preset + user `keybindings.toml`
+        // bindings on top in the editor ("Input") context, so they win
+        // same-depth ties while the editor is focused (issue #99). Runs
+        // once per app start; the Settings rows drive the live rebuilds.
+        keymap_layer::init(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
