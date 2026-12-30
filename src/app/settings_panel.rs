@@ -1,22 +1,25 @@
-//! Issue #100: the right-side Settings panel — Reading width, Theme,
-//! and Remote images (issue #170) controls in one flex row beside the
-//! document.
+//! Issue #100: the Settings surface — Reading width, Theme, Remote
+//! images, and the theme/keybindings controls.
 //!
-//! Issue #172 rebuilds the panel as the theme-management hub: `Reading`
-//! and `Themes` are visually separated, `Light / Dark` is gone (the top
-//! bar owns that switch), theme rows carry Edit / Duplicate & Edit /
-//! Export / Delete / Update, and the collapsible `Theme Files & Import`
-//! subsection hosts Import, GitHub install, folder/editor access,
-//! Rescan, and invalid-file feedback. Status messages from every
-//! Settings action render even while that subsection is collapsed.
+//! Issue #199 (design `designs/settings-tabs-keybinding-editor/design.md`
+//! §5.1, Decision 1): the in-flow 300px right rail became a **centered
+//! overlay window** over the document area with a left **vertical tab
+//! nav** — `General / Appearance / Keybindings / Files & Import`. A dimmed
+//! scrim covers the body area only (the mode bar's `⚙` stays clickable to
+//! close); clicking the scrim closes the overlay. `Escape` closes it
+//! through `CancelMenu` (`app.rs`'s `on_cancel_menu`).
 //!
-//! The panel is a plain in-flow child of the body row (`app.rs`'s
-//! `render`): no backdrop, no click catcher, no dimming — the document
-//! stays visible and usable next to it (issue #100 goal). The `⚙`
-//! button in the mode bar's right slot (`chrome.rs`) toggles it, and
-//! Escape closes it through `CancelMenu` (`app.rs`'s `on_cancel_menu`).
-//! Settings and the Theme Customizer share one right-side slot
-//! (REQ-004): opening the customizer closes Settings.
+//! Every interactive row keeps its probe ID from the rail era
+//! (`settings-width-*`, `settings-theme-*`, `settings-keybinding-*`, …);
+//! the container probe is now `settings-overlay` and each nav row is
+//! `settings-tab-<name>`. The `Theme Files & Import` fold is gone — its
+//! rows live in the dedicated `Files & Import` tab. Status messages from
+//! every Settings action render in an overlay-level footer visible across
+//! all tabs.
+//!
+//! Settings and the Theme Customizer share one slot (REQ-004): opening
+//! the customizer closes Settings, and `⚙` is a no-op while the
+//! customizer is open.
 
 use super::*;
 use crate::keybindings::PresetId;
@@ -25,7 +28,39 @@ use crate::theme_manage;
 use crate::theme_presets;
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px, rgb,
+    rgba,
 };
+
+/// Issue #199: the four Settings tabs of the overlay's left nav.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsTab {
+    General,
+    Appearance,
+    Keybindings,
+    FilesImport,
+}
+
+impl SettingsTab {
+    /// The nav row's stable probe ID (issue #199 acceptance criteria).
+    pub(crate) fn probe_id(self) -> &'static str {
+        match self {
+            SettingsTab::General => "settings-tab-general",
+            SettingsTab::Appearance => "settings-tab-appearance",
+            SettingsTab::Keybindings => "settings-tab-keybindings",
+            SettingsTab::FilesImport => "settings-tab-files",
+        }
+    }
+
+    /// The nav row's visible label.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Keybindings => "Keybindings",
+            SettingsTab::FilesImport => "Files & Import",
+        }
+    }
+}
 
 impl SlateApp {
     /// Issue #100 item 1: the `⚙` button handler — toggles the panel.
@@ -46,25 +81,49 @@ impl SlateApp {
     }
 
     /// Issue #172: open Settings and rescan the themes dir. A no-op
-    /// when the customizer already holds the right-side slot.
+    /// when the customizer already holds the slot. Issue #199: the
+    /// overlay takes keyboard focus on the next frame (the
+    /// `settings_focus_pending` flag consumed in `app.rs`'s `render`)
+    /// so editor keystrokes cannot leak behind the scrim.
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
         if self.theme_customizer.is_some() {
             return;
         }
         self.settings_open = true;
+        self.settings_focus_pending = true;
         self.refresh_settings_lists();
         cx.notify();
     }
 
     /// Issue #172: close Settings and drop the GitHub install form that
     /// lives inside it. An in-flight fetch's result is dropped when it
-    /// lands.
+    /// lands. Issue #199: the editor focus is restored on the next
+    /// frame when a document is open (the `settings_focus_return` flag
+    /// consumed in `app.rs`'s `render`) — the click that closes the
+    /// overlay may already have moved focus, so the restore decision
+    /// cannot be sampled at open time.
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         if !self.settings_open && self.github_install.is_none() {
             return;
         }
+        if self.settings_open {
+            self.settings_focus_return = self.document.is_some();
+        }
         self.settings_open = false;
+        self.settings_focus_pending = false;
         self.github_install = None;
+        cx.notify();
+    }
+
+    /// Issue #199: switch the overlay's active tab. The selection
+    /// persists across close/reopen (the `settings_tab` field is not
+    /// reset by `close_settings`), so the customizer's return path and
+    /// the GitHub-install flow land on the tab they left.
+    pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.settings_tab == tab {
+            return;
+        }
+        self.settings_tab = tab;
         cx.notify();
     }
 
@@ -81,12 +140,6 @@ impl SlateApp {
                 self.settings_invalid = Vec::new();
             }
         }
-    }
-
-    /// Issue #172: expand or collapse `Theme Files & Import`.
-    pub(crate) fn toggle_settings_files(&mut self, cx: &mut Context<Self>) {
-        self.settings_files_open = !self.settings_files_open;
-        cx.notify();
     }
 
     /// Issue #192 (M2, C4): a Keybindings preset row click. Applies the
@@ -145,11 +198,13 @@ impl SlateApp {
         cx.notify();
     }
 
-    /// Issue #100 item 3 / issue #172: the panel itself. Reading and
-    /// Themes are separated by headers, captions, and a divider. Active
+    /// Issue #199: the Settings overlay — a centered modal window over
+    /// the document area with a left vertical tab nav. Reading and
+    /// Themes keep their section headers, captions, and dividers; active
     /// choices keep the accent `✓` marker. Every interactive row is a
-    /// `debug_selector` probe for the headless tests.
-    pub(crate) fn settings_panel(&self, cx: &App) -> AnyElement {
+    /// `debug_selector` probe for the headless tests; the container is
+    /// `settings-overlay` and the nav rows are `settings-tab-*`.
+    pub(crate) fn settings_overlay(&self, window: &Window, cx: &App) -> AnyElement {
         let c = self.theme_colors;
         let entity = self.entity.clone();
         let selected_theme = crate::theme::active_user_theme().map(|theme| theme.id);
@@ -279,76 +334,79 @@ impl SlateApp {
             theme_rows.push(self.settings_user_theme_row(theme, selected_theme.as_deref(), &c));
         }
 
-        let files_entity = entity.clone();
-        let files_open = self.settings_files_open;
-        let files_header = settings_action_row(
-            "settings-files-toggle",
-            if files_open {
-                "▾ Theme Files & Import"
-            } else {
-                "▸ Theme Files & Import"
-            },
+        // ----- Files & Import pane (issue #199) -----------------------
+        // The issue #172 `Theme Files & Import` fold is gone: these rows
+        // are the dedicated tab's content, so they are built
+        // unconditionally and only laid out while that tab is active.
+        let mut files_rows = Vec::new();
+        let import_entity = entity.clone();
+        files_rows.push(settings_action_row(
+            "settings-import",
+            "Import…",
             &c,
             Box::new(move |_, cx| {
-                files_entity.update(cx, |this, cx| this.toggle_settings_files(cx))
+                import_entity.update(cx, |this, cx| this.prompt_import_theme(cx))
             }),
-        );
+        ));
+        let github_entity = entity.clone();
+        files_rows.push(settings_action_row(
+            "settings-github-install",
+            "Install from GitHub…",
+            &c,
+            Box::new(move |window, cx| {
+                github_entity.update(cx, |this, cx| this.open_github_install(window, cx))
+            }),
+        ));
+        let folder_entity = entity.clone();
+        files_rows.push(settings_action_row(
+            "settings-open-folder",
+            "Open Themes Folder",
+            &c,
+            Box::new(move |_, cx| {
+                folder_entity.update(cx, |this, cx| this.open_themes_folder(cx))
+            }),
+        ));
+        let external_entity = entity.clone();
+        files_rows.push(settings_action_row(
+            "settings-open-external",
+            "Open in External Editor",
+            &c,
+            Box::new(move |_, cx| {
+                external_entity.update(cx, |this, cx| this.open_theme_file_externally(cx))
+            }),
+        ));
+        let rescan_entity = entity.clone();
+        files_rows.push(settings_action_row(
+            "settings-rescan",
+            "Rescan",
+            &c,
+            Box::new(move |_, cx| rescan_entity.update(cx, |this, cx| this.rescan_themes(cx))),
+        ));
 
-        let mut files_body = Vec::new();
-        if files_open {
-            let import_entity = entity.clone();
-            files_body.push(settings_action_row(
-                "settings-import",
-                "Import…",
-                &c,
-                Box::new(move |_, cx| {
-                    import_entity.update(cx, |this, cx| this.prompt_import_theme(cx))
-                }),
-            ));
-            let github_entity = entity.clone();
-            files_body.push(settings_action_row(
-                "settings-github-install",
-                "Install from GitHub…",
-                &c,
-                Box::new(move |window, cx| {
-                    github_entity.update(cx, |this, cx| this.open_github_install(window, cx))
-                }),
-            ));
-            let folder_entity = entity.clone();
-            files_body.push(settings_action_row(
-                "settings-open-folder",
-                "Open Themes Folder",
-                &c,
-                Box::new(move |_, cx| {
-                    folder_entity.update(cx, |this, cx| this.open_themes_folder(cx))
-                }),
-            ));
-            let external_entity = entity.clone();
-            files_body.push(settings_action_row(
-                "settings-open-external",
-                "Open in External Editor",
-                &c,
-                Box::new(move |_, cx| {
-                    external_entity.update(cx, |this, cx| this.open_theme_file_externally(cx))
-                }),
-            ));
-            let rescan_entity = entity.clone();
-            files_body.push(settings_action_row(
-                "settings-rescan",
-                "Rescan",
-                &c,
-                Box::new(move |_, cx| rescan_entity.update(cx, |this, cx| this.rescan_themes(cx))),
-            ));
-        }
-
-        let github_section = if files_open {
-            self.github_install_section()
-        } else {
-            None
-        };
-
-        let message = self.settings_message.clone();
+        // The corrupt-theme-file rows live in this tab now (issue #199:
+        // errors are never hidden behind a collapsed fold).
         let invalid = self.settings_invalid.clone();
+        let files_invalid_rows: Vec<AnyElement> = invalid
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let name = file
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                let selector = format!("settings-invalid-{index}");
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector.clone())
+                    .px_2()
+                    .py(px(1.))
+                    .text_xs()
+                    .text_color(rgb(c.muted))
+                    .child(format!("{name}: {}", file.errors.join("; ")))
+                    .into_any_element()
+            })
+            .collect();
 
         // ----- Keybindings (issue #192, M2 / DESIGN C4) ---------------
         // The four preset rows (Default / eclipse / emacs / vim — the
@@ -428,112 +486,210 @@ impl SlateApp {
             })
             .collect();
 
-        let mut panel = div()
-            .id("settings-panel")
-            .debug_selector(|| "settings-panel".to_string())
-            .flex_none()
-            .w(px(300.))
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .px_2()
-            .py_2()
-            .border_l_1()
-            .border_color(rgb(c.hairline))
-            .bg(rgb(c.panel_bg))
-            .text_color(rgb(c.ink))
-            .child(
-                div()
-                    .id("settings-title")
-                    .px_2()
-                    .pb(px(4.))
-                    .text_sm()
-                    .child("Settings"),
-            )
-            .child(settings_section(
-                "settings-section-reading",
-                "Reading",
-                "Column width for the rendered document.",
-                &c,
-            ))
-            .children(width_rows)
-            .child(settings_divider(&c))
-            .child(settings_section(
-                "settings-section-remote-images",
-                "Remote images",
-                "Fetch https:// images in preview and PDF export.",
-                &c,
-            ))
-            .children(remote_rows)
-            .child(settings_divider(&c))
-            .child(settings_section(
-                "settings-section-themes",
-                "Themes",
-                "Select a theme, or create and edit copies.",
-                &c,
-            ))
-            .child(new_theme_row)
-            .children(theme_rows)
-            .child(settings_divider(&c))
-            .child(files_header)
-            .children(files_body);
-
-        if let Some(section) = github_section {
-            panel = panel.child(section);
-        }
-        // The Keybindings section sits last: the Themes rows above it are
-        // the ones the headless tests click, and their fold position must
-        // not shift when a milestone adds rows to the Keybindings section
-        // (issue #193 — CI proved the fold boundary is platform-metric
-        // dependent, so the click-heavy section keeps a stable spot).
-        panel = panel
-            .child(settings_divider(&c))
-            .child(settings_section(
-                "settings-section-keybindings",
-                "Keybindings",
-                "Editor shortcut presets, overrides, and file warnings.",
-                &c,
-            ))
-            .children(keybinding_rows)
-            .child(keybinding_path_row)
-            .child(open_file_row)
-            .child(reload_row)
-            .children(keybinding_warning_rows);
-        if let Some(message) = message {
-            panel = panel.child(
-                div()
-                    .id("settings-message")
-                    .debug_selector(|| "settings-message".to_string())
-                    .px_2()
-                    .py(px(2.))
-                    .text_xs()
-                    .text_color(rgb(c.accent))
-                    .child(message),
-            );
-        }
-        if files_open {
-            for (index, file) in invalid.iter().enumerate() {
-                let name = file
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| file.path.display().to_string());
-                let selector = format!("settings-invalid-{index}");
-                panel = panel.child(
-                    div()
-                        .id(selector.clone())
-                        .debug_selector(move || selector.clone())
-                        .px_2()
-                        .py(px(1.))
-                        .text_xs()
-                        .text_color(rgb(c.muted))
-                        .child(format!("{name}: {}", file.errors.join("; "))),
-                );
+        // ----- Tab panes (issue #199) ----------------------------------
+        // Only the active tab's rows are laid out; every probe ID keeps
+        // its rail-era name so the headless suite's row-level assertions
+        // stay valid (the container and the fold toggle are the only
+        // renames/removals).
+        let mut pane: Vec<AnyElement> = Vec::new();
+        match self.settings_tab {
+            SettingsTab::General => {
+                pane.push(settings_section(
+                    "settings-section-reading",
+                    "Reading",
+                    "Column width for the rendered document.",
+                    &c,
+                ));
+                pane.extend(width_rows);
+                pane.push(settings_divider(&c));
+                pane.push(settings_section(
+                    "settings-section-remote-images",
+                    "Remote images",
+                    "Fetch https:// images in preview and PDF export.",
+                    &c,
+                ));
+                pane.extend(remote_rows);
+            }
+            SettingsTab::Appearance => {
+                pane.push(settings_section(
+                    "settings-section-themes",
+                    "Themes",
+                    "Select a theme, or create and edit copies.",
+                    &c,
+                ));
+                pane.push(new_theme_row);
+                pane.extend(theme_rows);
+            }
+            SettingsTab::Keybindings => {
+                pane.push(settings_section(
+                    "settings-section-keybindings",
+                    "Keybindings",
+                    "Editor shortcut presets, overrides, and file warnings.",
+                    &c,
+                ));
+                pane.extend(keybinding_rows);
+                pane.push(keybinding_path_row);
+                pane.push(open_file_row);
+                pane.push(reload_row);
+                pane.extend(keybinding_warning_rows);
+            }
+            SettingsTab::FilesImport => {
+                pane.push(settings_section(
+                    "settings-section-files",
+                    "Files & Import",
+                    "Theme files, imports, GitHub installs, and invalid-file feedback.",
+                    &c,
+                ));
+                pane.extend(files_rows);
+                if let Some(section) = self.github_install_section() {
+                    pane.push(section);
+                }
+                pane.extend(files_invalid_rows);
             }
         }
 
+        let mut content = div()
+            .id("settings-content")
+            .debug_selector(|| "settings-content".to_string())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .px_3()
+            .py_2();
+        for element in pane {
+            content = content.child(element);
+        }
+
+        // ----- Left vertical nav (issue #199) --------------------------
+        let mut nav = div()
+            .id("settings-nav")
+            .debug_selector(|| "settings-nav".to_string())
+            .flex_none()
+            .w(px(176.))
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(c.hairline))
+            .child(
+                div()
+                    .id("settings-title")
+                    .debug_selector(|| "settings-title".to_string())
+                    .px_3()
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .text_sm()
+                    .child("Settings"),
+            );
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Appearance,
+            SettingsTab::Keybindings,
+            SettingsTab::FilesImport,
+        ] {
+            let tab_entity = entity.clone();
+            let active = self.settings_tab == tab;
+            let selector = tab.probe_id().to_string();
+            nav = nav.child(
+                div()
+                    .id(selector.clone())
+                    .debug_selector(move || selector.clone())
+                    .mx_2()
+                    .my(px(2.))
+                    .px_2()
+                    .py(px(6.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(rgb(if active { c.accent } else { c.panel_bg }))
+                    .text_color(rgb(if active { 0xffffff } else { c.ink }))
+                    .when(!active, |row| row.hover(|style| style.bg(rgb(c.hover_wash))))
+                    .child(tab.label())
+                    .on_click(move |_, _, cx| {
+                        tab_entity.update(cx, |this, cx| this.select_settings_tab(tab, cx))
+                    }),
+            );
+        }
+
+        // The status message is an overlay-level footer below the nav +
+        // content row: visible on every tab (issue #199 keeps the
+        // `settings-message` contract).
+        let message_footer: Option<AnyElement> =
+            self.settings_message.as_ref().map(|message| {
+                div()
+                    .id("settings-message")
+                    .debug_selector(|| "settings-message".to_string())
+                    .px_3()
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(rgb(c.accent))
+                    .border_t_1()
+                    .border_color(rgb(c.hairline))
+                    .child(message.clone())
+                    .into_any_element()
+            });
+
+        // ----- Overlay window + scrim (issue #199) ---------------------
+        // The window is clamped to the viewport with a 48px margin
+        // (design §5.1: `min(920, w-48) × min(600, h-48)`); the scrim
+        // covers the body area only, so the mode bar's `⚙` stays
+        // clickable to close.
+        let bounds = window.bounds().size;
+        let width = (920.0f32).min(f32::from(bounds.width) - 48.0).max(320.0);
+        let height = (600.0f32).min(f32::from(bounds.height) - 48.0).max(240.0);
+
+        let scrim_entity = entity.clone();
+        let mut overlay = div()
+            .id("settings-overlay")
+            .debug_selector(|| "settings-overlay".to_string())
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .bg(rgb(c.panel_bg))
+            .text_color(rgb(c.ink))
+            // Clicks inside the window must not fall through to the
+            // scrim's close handler (the explorer's stop-propagation
+            // idiom, `explorer.rs`).
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("settings-overlay-row")
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(nav)
+                    .child(content),
+            );
+        if let Some(footer) = message_footer {
+            overlay = overlay.child(footer);
+        }
+
+        let backdrop = div()
+            .id("settings-overlay-backdrop")
+            .debug_selector(|| "settings-overlay-backdrop".to_string())
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(super::chrome::BACKDROP))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                scrim_entity.update(cx, |this, cx| this.close_settings(cx));
+            })
+            .child(overlay);
+
         let _ = cx;
-        panel.into_any_element()
+        backdrop.into_any_element()
     }
 
     /// One user-theme row in Settings: the name selects, and the row

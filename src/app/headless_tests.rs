@@ -1305,6 +1305,8 @@ fn settings_panel_preset_rows_apply_and_persist(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw_frame(&app, cx);
 
+    // Issue #199: the theme rows live in the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     for selector in [
         "settings-theme-builtin",
         "settings-theme-preset-nord",
@@ -2900,9 +2902,9 @@ fn backdrop_click_closes_and_modal_click_does_not(cx: &mut TestAppContext) {
 // ----- Issue #100: the right-side Settings panel -----------------------
 
 /// Clicks the element carrying `selector`'s debug probe (its bounds'
-/// center). The panel and its rows are plain in-flow children of the
-/// body row — no overlay, no click catcher — so a bounds click is the
-/// real interaction.
+/// center). Issue #199: the Settings rows live inside the overlay
+/// window (its scrim stops propagation outside the window), so a
+/// bounds click on a laid-out row is the real interaction.
 fn click_probe(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -2914,15 +2916,24 @@ fn click_probe(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_click(center, Modifiers::none());
 }
 
+/// Issue #199: switch the Settings overlay's nav to `tab` and redraw —
+/// each tab's rows are laid out only while its tab is active.
+fn select_settings_tab(app: &Entity<SlateApp>, cx: &mut VisualTestContext, tab: &'static str) {
+    click_probe(cx, tab);
+    cx.run_until_parked();
+    draw_frame(app, cx);
+}
+
 /// The Settings panel's open flag.
 fn settings_open(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> bool {
     cx.update(|_, app_cx| app.read(app_cx).settings_open)
 }
 
-/// Issue #100 item 5: the `⚙` button opens the panel and a second
-/// click closes it. While open, the panel is a ~300px right-side row
-/// child and the document column stays visible beside it (no dimmed
-/// backdrop exists to test — the panel is plain in-flow).
+/// Issue #199: the `⚙` button opens the Settings overlay and a second
+/// click closes it. The overlay is a centered, viewport-clamped window
+/// over the body area; the dimmed scrim covers the body only, so the
+/// mode bar's `⚙` stays clickable, and the document column keeps its
+/// full width behind the scrim.
 #[gpui::test]
 fn settings_button_opens_and_closes_panel(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
@@ -2931,26 +2942,41 @@ fn settings_button_opens_and_closes_panel(cx: &mut TestAppContext) {
 
     assert!(!settings_open(&app, cx), "closed at startup");
     assert!(
-        cx.debug_bounds("settings-panel").is_none(),
+        cx.debug_bounds("settings-overlay").is_none(),
         "no panel probe while closed"
     );
+    let column_closed = cx
+        .debug_bounds("document-column")
+        .expect("document column");
 
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    assert!(settings_open(&app, cx), "⚙ opens the panel");
-    let panel = cx.debug_bounds("settings-panel").expect("panel probe");
+    assert!(settings_open(&app, cx), "⚙ opens the overlay");
+    let panel = cx.debug_bounds("settings-overlay").expect("overlay probe");
+    // Issue #199: the overlay clamps to min(920, viewport-48) wide.
+    let w = px_f32(panel.size.width);
+    assert!(w > 320.0 && w <= 920.5, "overlay width clamped, got {w}");
     assert!(
-        (px_f32(panel.size.width) - 300.0).abs() <= 2.5,
-        "panel is ~300px wide, got {:?}",
-        panel.size
+        cx.debug_bounds("settings-overlay-backdrop").is_some(),
+        "the dimmed scrim paints"
     );
-    // The document stays visible beside it.
+    for tab in [
+        "settings-tab-general",
+        "settings-tab-appearance",
+        "settings-tab-keybindings",
+        "settings-tab-files",
+    ] {
+        assert!(cx.debug_bounds(tab).is_some(), "missing nav probe {tab:?}");
+    }
+    // Issue #199: the document column keeps its full width behind the
+    // scrim — the old rail squeezed it by 300px; the overlay does not.
     let column = cx.debug_bounds("document-column").expect("document column");
     assert!(
-        px_f32(column.size.width) > 900.0 && px_f32(column.size.width) < 1500.0,
-        "document column shares the row, got {:?}",
-        column.size
+        (px_f32(column.size.width) - px_f32(column_closed.size.width)).abs() <= 2.5,
+        "the overlay must not squeeze the document column: {:?} vs {:?}",
+        column.size,
+        column_closed.size
     );
     // The top bar keeps [Themes] [Light | Dark] next to the ⚙ — the
     // Themes button is probe-backed (this PR adds it so the picker's
@@ -2962,7 +2988,90 @@ fn settings_button_opens_and_closes_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(!settings_open(&app, cx), "a second click closes");
-    assert!(cx.debug_bounds("settings-panel").is_none());
+    assert!(cx.debug_bounds("settings-overlay").is_none());
+}
+
+/// Issue #199 (design §5.1 focus trap): while the overlay is open the
+/// editor receives no keystrokes — opening takes keyboard focus to the
+/// shell, so typed keys land nowhere; closing restores the editor
+/// focus exactly when the editor held it at open time.
+#[gpui::test]
+fn settings_overlay_blocks_editor_keystrokes(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let file = write_temp_md("settings-keystroke.md", "hello\n");
+    open_file(&app, cx, &file);
+    draw_frame(&app, cx);
+    // Focus the editor the way a user click into the document would.
+    cx.update(|window, app_cx| {
+        let handle = app
+            .read(app_cx)
+            .editor_state
+            .read(app_cx)
+            .focus_handle(app_cx)
+            .clone();
+        window.focus(&handle, app_cx);
+    });
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(settings_open(&app, cx), "the overlay is open");
+
+    cx.simulate_keystrokes("xyz");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert_eq!(
+        editor_text(&app, &mut cx),
+        "hello\n",
+        "keystrokes must not leak to the editor behind the scrim"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "Escape closes the overlay");
+    // The editor focus is restored: typing edits the document again
+    // (the caret position is whatever the editor kept, so the exact
+    // text depends on it — the contract is that keys land again).
+    cx.simulate_keystrokes("abc");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert_ne!(
+        editor_text(&app, &mut cx),
+        "hello\n",
+        "closing the overlay restores the editor focus"
+    );
+    cleanup_temp_md(&file);
+}
+
+/// Issue #199: clicking the dimmed scrim (outside the overlay window)
+/// closes the overlay; the mode bar's `⚙` above the scrim still toggles
+/// it (covered by `settings_button_opens_and_closes_panel`).
+#[gpui::test]
+fn settings_overlay_scrim_click_closes(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let overlay = cx
+        .debug_bounds("settings-overlay")
+        .expect("overlay probe");
+    // A point in the scrim left of the overlay window — the overlay is
+    // centered, so half of its origin x is always scrim.
+    let point = Point::new(
+        px(px_f32(overlay.origin.x) / 2.0),
+        px(px_f32(overlay.origin.y) + px_f32(overlay.size.height) / 2.0),
+    );
+    cx.simulate_click(point, Modifiers::none());
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "a scrim click closes the overlay");
+    assert!(cx.debug_bounds("settings-overlay").is_none());
 }
 
 /// Issue #100 item 5: a Reading width row in the panel changes the
@@ -3011,6 +3120,8 @@ fn settings_theme_and_variant_choices_apply(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
+    // Issue #199: the theme rows live in the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     assert!(
         cx.debug_bounds("settings-theme-nord").is_some(),
         "the scanned user theme gets a row"
@@ -3066,7 +3177,7 @@ fn escape_closes_settings_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(!settings_open(&app, cx), "Escape closes the panel");
-    assert!(cx.debug_bounds("settings-panel").is_none());
+    assert!(cx.debug_bounds("settings-overlay").is_none());
 }
 
 /// Issue #100 item 5: the `Themes` button still opens the theme
@@ -3126,8 +3237,10 @@ fn manage_themes_footer_opens_settings(cx: &mut TestAppContext) {
         assert_eq!(theme::active_theme_id(VariantKind::Light), "nord");
         assert_eq!(ThemeColors::active(app_cx).accent, 0xff0000);
     });
-    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(cx.debug_bounds("settings-overlay").is_some());
     assert!(cx.debug_bounds("settings-section-reading").is_some());
+    // Issue #199: Themes moved to the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     assert!(cx.debug_bounds("settings-section-themes").is_some());
 }
 
@@ -3145,8 +3258,25 @@ fn settings_hosts_theme_management(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw_frame(&app, cx);
 
+    // Issue #199: the General tab is the default — its sections and
+    // rows are laid out on open.
+    for selector in ["settings-section-reading", "settings-width-compact"] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "missing settings probe {selector:?}"
+        );
+    }
+    assert!(cx.debug_bounds("settings-variant-light").is_none());
+    assert!(cx.debug_bounds("settings-variant-dark").is_none());
+
+    // The Themes rows live in the Appearance tab; a closed tab's rows
+    // are not laid out.
+    assert!(
+        cx.debug_bounds("settings-section-themes").is_none(),
+        "the Appearance pane is not laid out on the General tab"
+    );
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     for selector in [
-        "settings-section-reading",
         "settings-section-themes",
         "settings-theme-new",
         "settings-theme-builtin",
@@ -3157,36 +3287,31 @@ fn settings_hosts_theme_management(cx: &mut TestAppContext) {
         "settings-edit-zebra",
         "settings-export-zebra",
         "settings-delete-zebra",
-        "settings-files-toggle",
     ] {
         assert!(
             cx.debug_bounds(selector).is_some(),
             "missing settings probe {selector:?}"
         );
     }
-    assert!(cx.debug_bounds("settings-variant-light").is_none());
-    assert!(cx.debug_bounds("settings-variant-dark").is_none());
+
+    // Issue #199: the `Theme Files & Import` fold became the dedicated
+    // Files & Import tab — its rows appear on tab switch.
     assert!(
         cx.debug_bounds("settings-import").is_none(),
-        "Theme Files & Import starts collapsed"
+        "the Files & Import pane is not laid out on the Appearance tab"
     );
-
-    // Issue #192: the Keybindings section lengthened the panel — the
-    // toggle row can sit below the fold, so scroll it into view first.
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-files-toggle");
-    click_probe(cx, "settings-files-toggle");
-    cx.run_until_parked();
-    draw_frame(&app, cx);
+    select_settings_tab(&app, cx, "settings-tab-files");
     for selector in [
+        "settings-section-files",
         "settings-import",
         "settings-github-install",
         "settings-open-folder",
         "settings-open-external",
         "settings-rescan",
     ] {
-        // The expanded rows can sit below the fold depending on platform
-        // row metrics (issue #193 CI): scroll each into view first.
-        scroll_probe_into_panel(&app, cx, "settings-panel", selector);
+        // Rows can sit below the fold depending on platform row metrics
+        // (issue #193 CI): scroll each into view first.
+        scroll_probe_into_panel(&app, cx, "settings-overlay", selector);
         assert!(
             cx.debug_bounds(selector).is_some(),
             "missing file action {selector:?}"
@@ -3207,6 +3332,8 @@ fn settings_new_theme_opens_customizer(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
+    // Issue #199: the theme rows live in the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     click_probe(cx, "settings-theme-new");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -3216,7 +3343,7 @@ fn settings_new_theme_opens_customizer(cx: &mut TestAppContext) {
         assert!(!shell.settings_open, "Settings yielded the slot");
         assert!(shell.theme_customizer.is_some(), "the customizer opened");
     });
-    assert!(cx.debug_bounds("settings-panel").is_none());
+    assert!(cx.debug_bounds("settings-overlay").is_none());
     assert!(cx.debug_bounds("theme-customizer-panel").is_some());
     assert!(
         themes_dir()
@@ -3238,14 +3365,16 @@ fn customizer_replaces_settings_slot(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(cx.debug_bounds("settings-overlay").is_some());
 
+    // Issue #199: the theme rows live in the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(cx.debug_bounds("theme-customizer-panel").is_some());
     assert!(
-        cx.debug_bounds("settings-panel").is_none(),
+        cx.debug_bounds("settings-overlay").is_none(),
         "Settings and the customizer never share the row"
     );
 
@@ -3261,12 +3390,12 @@ fn customizer_replaces_settings_slot(cx: &mut TestAppContext) {
         assert!(!shell.settings_open);
     });
     assert!(cx.debug_bounds("theme-customizer-panel").is_some());
-    assert!(cx.debug_bounds("settings-panel").is_none());
+    assert!(cx.debug_bounds("settings-overlay").is_none());
 }
 
-/// Gatekeeper G1 on issue #172: Themes-section actions (`Delete`,
-/// `Export…`, `Update`) write `settings_message`, which must stay
-/// visible while `Theme Files & Import` is collapsed.
+/// Gatekeeper G1 on issue #172, issue #199 shape: Themes-tab actions
+/// (`Delete`, `Export…`, `Update`) write `settings_message`, which
+/// renders in the overlay-level footer regardless of the active tab.
 #[gpui::test]
 fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
@@ -3280,10 +3409,13 @@ fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppCo
 
     assert!(
         cx.debug_bounds("settings-import").is_none(),
-        "Theme Files & Import starts collapsed"
+        "the Files & Import pane is not laid out on the General tab"
     );
     assert!(cx.debug_bounds("settings-message").is_none());
 
+    // Issue #199: the theme rows live in the Appearance tab; the status
+    // message footer is overlay-level, so it renders regardless of tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     click_probe(cx, "settings-delete-zebra");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -3292,11 +3424,11 @@ fn settings_theme_action_message_visible_when_files_collapsed(cx: &mut TestAppCo
     assert!(message.contains("Deleted zebra"), "message: {message}");
     assert!(
         cx.debug_bounds("settings-message").is_some(),
-        "Themes-section feedback must render while Theme Files & Import is collapsed"
+        "Themes-tab feedback renders in the overlay-level footer"
     );
     assert!(
         cx.debug_bounds("settings-import").is_none(),
-        "Delete must not expand Theme Files & Import"
+        "the Files & Import pane stays closed on the Appearance tab"
     );
 }
 // ----- issue #113: the in-window File menu ----------------------------
@@ -8490,6 +8622,9 @@ fn customizer_back_to_settings_guards_dirty_edits(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
+    // Issue #199: the theme rows live in the Appearance tab; the tab
+    // selection persists, so the customizer's return path lands here too.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -8500,7 +8635,7 @@ fn customizer_back_to_settings_guards_dirty_edits(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
     assert!(customizer_state(&app, cx).is_none());
     assert!(settings_open(&app, cx));
-    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(cx.debug_bounds("settings-overlay").is_some());
     assert!(cx.debug_bounds("theme-customizer-panel").is_none());
 
     click_probe(cx, "settings-edit-nord");
@@ -9421,6 +9556,8 @@ fn settings_delete_active_theme_falls_back_to_builtin(cx: &mut TestAppContext) {
     click_probe(cx, "settings-button");
     cx.run_until_parked();
     draw_frame(&app, cx);
+    // Issue #199: the theme rows live in the Appearance tab.
+    select_settings_tab(&app, cx, "settings-tab-appearance");
     click_probe(cx, "settings-delete-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -9465,11 +9602,13 @@ fn narrow_window_keeps_settings_and_customizer_scrollable(cx: &mut TestAppContex
     draw_frame(&app, cx);
 
     let settings = cx
-        .debug_bounds("settings-panel")
-        .expect("settings panel probed");
+        .debug_bounds("settings-overlay")
+        .expect("settings overlay probed");
+    // Issue #199: the overlay clamps to min(920, 720-48)=672 wide on the
+    // narrow window.
     assert!(
-        (px_f32(settings.size.width) - 300.0).abs() <= 2.5,
-        "Settings stays ~300px wide, got {:?}",
+        (px_f32(settings.size.width) - 672.0).abs() <= 2.5,
+        "Settings clamps to the narrow window, got {:?}",
         settings.size.width
     );
     assert!(
@@ -9477,23 +9616,24 @@ fn narrow_window_keeps_settings_and_customizer_scrollable(cx: &mut TestAppContex
         "Settings is clipped to the short window, got {:?}",
         settings.size.height
     );
-    assert!(
-        cx.debug_bounds("settings-files-toggle").is_some(),
-        "the lower Settings section stays laid out for scrolling"
-    );
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-files-toggle");
-    click_probe(cx, "settings-files-toggle");
+    // Issue #199: the Files & Import tab replaces the fold — its rows
+    // appear on tab switch and stay reachable by scrolling. A 360px-tall
+    // window hides rows below the fold; "still reachable" means
+    // scroll-into-view works (issue #193 CI).
+    click_probe(cx, "settings-tab-files");
     cx.run_until_parked();
     draw_frame(&app, cx);
-    // A 360px-tall window hides the expanded rows below the fold; "still
-    // reachable" means scroll-into-view works (issue #193 CI).
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-import");
+    scroll_probe_into_panel(&app, cx, "settings-overlay", "settings-import");
     assert!(
         cx.debug_bounds("settings-import").is_some(),
-        "Theme Files & Import remains reachable in a short window"
+        "the Files & Import rows remain reachable in a short window"
     );
 
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-edit-nord");
+    // Issue #199: the theme rows live in the Appearance tab.
+    click_probe(cx, "settings-tab-appearance");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    scroll_probe_into_panel(&app, cx, "settings-overlay", "settings-edit-nord");
     click_probe(cx, "settings-edit-nord");
     cx.run_until_parked();
     draw_frame(&app, cx);
@@ -9864,9 +10004,11 @@ fn corrupt_file_boots_default_with_a_warning_row(cx: &mut TestAppContext) {
     assert_eq!(warnings, vec![Warning::FileUnreadable]);
     open_settings(&app, cx);
     draw_frame(&app, cx);
-    // The Keybindings section sits last (issue #193): scroll the warning
-    // row into view before asserting it is laid out.
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-keybindings-warning-0");
+    // Issue #199: the Keybindings tab hosts the warning rows — switch
+    // to it, then scroll the warning row into view before asserting it
+    // is laid out.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+    scroll_probe_into_panel(&app, cx, "settings-overlay", "settings-keybindings-warning-0");
     assert!(
         cx.debug_bounds("settings-keybindings-warning-0").is_some(),
         "the corrupt-file warning must render in the Settings row"
@@ -9882,6 +10024,8 @@ fn keybindings_section_renders_the_m2_rows(cx: &mut TestAppContext) {
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
     open_settings(&app, cx);
     draw_frame(&app, cx);
+    // Issue #199: the binding rows live in the Keybindings tab.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
     for selector in [
         "settings-section-keybindings",
         "settings-keybinding-preset-default",
@@ -9894,7 +10038,7 @@ fn keybindings_section_renders_the_m2_rows(cx: &mut TestAppContext) {
     ] {
         // The Keybindings section sits last in the panel (issue #193), so
         // each probe must be scrolled into view before it is asserted.
-        scroll_probe_into_panel(&app, cx, "settings-panel", selector);
+        scroll_probe_into_panel(&app, cx, "settings-overlay", selector);
         assert!(
             cx.debug_bounds(selector).is_some(),
             "the {selector:?} probe must be laid out"
@@ -9915,10 +10059,12 @@ fn preset_row_click_applies_live_and_preserves_comments(cx: &mut TestAppContext)
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
     open_settings(&app, cx);
     draw_frame(&app, cx);
+    // Issue #199: the binding rows live in the Keybindings tab.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
     scroll_probe_into_panel(
         &app,
         cx,
-        "settings-panel",
+        "settings-overlay",
         "settings-keybinding-preset-eclipse",
     );
     click_probe(cx, "settings-keybinding-preset-eclipse");
@@ -9961,7 +10107,9 @@ fn open_file_row_creates_the_template_and_records_the_open(cx: &mut TestAppConte
     assert!(!keybindings_toml_path().exists());
     open_settings(&app, cx);
     draw_frame(&app, cx);
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-keybindings-open-file");
+    // Issue #199: the binding rows live in the Keybindings tab.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+    scroll_probe_into_panel(&app, cx, "settings-overlay", "settings-keybindings-open-file");
     clear_recorded_opens();
     click_probe(cx, "settings-keybindings-open-file");
     cx.run_until_parked();
@@ -10001,7 +10149,9 @@ fn reload_row_rereads_the_hand_edited_file(cx: &mut TestAppContext) {
     );
     open_settings(&app, cx);
     draw_frame(&app, cx);
-    scroll_probe_into_panel(&app, cx, "settings-panel", "settings-keybindings-reload");
+    // Issue #199: the binding rows live in the Keybindings tab.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+    scroll_probe_into_panel(&app, cx, "settings-overlay", "settings-keybindings-reload");
     click_probe(cx, "settings-keybindings-reload");
     cx.run_until_parked();
     draw_frame(&app, cx);

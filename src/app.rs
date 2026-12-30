@@ -219,10 +219,22 @@ pub struct SlateApp {
     settings_invalid: Vec<crate::theme_manage::InvalidFile>,
     /// Issue #172: the last Settings management message (import,
     /// install, export, delete, rescan). Replaced by the next operation.
+    /// Issue #199: rendered as the overlay-level footer, visible on
+    /// every tab.
     settings_message: Option<String>,
-    /// Issue #172: whether the collapsible `Theme Files & Import`
-    /// subsection is expanded. Starts collapsed.
-    settings_files_open: bool,
+    /// Issue #199: the overlay's active tab (the left vertical nav).
+    /// Persists across close/reopen so the customizer's return path and
+    /// the GitHub-install flow land back on the tab they left.
+    settings_tab: settings_panel::SettingsTab,
+    /// Issue #199: set by `open_settings`, consumed by `render` — the
+    /// overlay takes keyboard focus once on open so editor keystrokes
+    /// cannot leak behind the scrim (the focus guard, D10).
+    settings_focus_pending: bool,
+    /// Issue #199: recorded when the overlay steals focus — whether the
+    /// document editor held it. Consumed by `render` when the overlay
+    /// closes: the editor focus is restored so the vim chip guard (and
+    /// ordinary editing) resume exactly as before the overlay.
+    settings_focus_return: bool,
     /// Issue #192 (M2, C4): the active keybindings preset — seeded from
     /// the startup `keybindings.toml` load (`keymap_layer::init` runs
     /// before the window opens, in `main.rs` and the test seed alike);
@@ -538,7 +550,9 @@ impl SlateApp {
             settings_themes: Vec::new(),
             settings_invalid: Vec::new(),
             settings_message: None,
-            settings_files_open: false,
+            settings_tab: settings_panel::SettingsTab::General,
+            settings_focus_pending: false,
+            settings_focus_return: false,
             // Issue #192 (M2, C2): mirror the keymap layer's startup
             // state — `keymap_layer::init` ran before the window opened
             // (main.rs; the headless seed mirrors it), so these fields
@@ -1462,6 +1476,30 @@ impl Focusable for SlateApp {
 
 impl Render for SlateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Issue #199: consume the Settings overlay's focus transitions
+        // BEFORE the vim snapshot, so the chip guard sees the
+        // post-transition focus state in the same frame. Opening takes
+        // keyboard focus to the shell (editor keystrokes cannot leak
+        // behind the scrim); closing restores the editor focus when a
+        // document is open and the customizer did not take the slot —
+        // the pre-overlay UX always left the editor as the focused
+        // surface, and the click that closes the overlay may already
+        // have moved focus elsewhere.
+        if self.settings_open && self.settings_focus_pending {
+            self.settings_focus_pending = false;
+            window.focus(&self.focus_handle, cx);
+        }
+        if !self.settings_open
+            && self.settings_focus_return
+            && self.theme_customizer.is_none()
+            && self.document.is_some()
+        {
+            self.settings_focus_return = false;
+            self.editor_state.update(cx, |state, cx| {
+                let handle = state.focus_handle(cx).clone();
+                window.focus(&handle, cx);
+            });
+        }
         // Issue #193 (keybindings M3): per-frame vim snapshot — stores
         // the app entity for the keystroke interceptor (registered in
         // `keymap_layer::init`; it cannot capture the entity because
@@ -1665,12 +1703,13 @@ impl Render for SlateApp {
             .on_action(cx.listener(Self::on_export_pdf_action));
         root = root.child(menu_bar.into_any_element());
         root = root.child(mode_bar);
-        // Issue #100 item 2: the main split and the Settings panel
-        // share one flex row under the mode bar. The panel is a fixed
-        // ~300px row child (no backdrop, no click catcher, no dimming)
-        // and the document area takes the rest — visible and usable
-        // beside it. With the panel closed the row is the full width,
-        // so the geometry matches the previous direct-child layout.
+        // Issue #199 (design §5.1, Decision 1): the main split and the
+        // Settings overlay. The body row keeps the document column and
+        // (when open) the Theme Customizer in-flow; the Settings overlay
+        // is an absolutely-positioned child of the `body-wrap` below the
+        // mode bar — a dimmed scrim covers the body area only, so the
+        // `⚙` button stays clickable to close, and the document column
+        // keeps its full width (no more 300px squeeze).
         let mut body = div()
             .id("body-row")
             .flex()
@@ -1679,15 +1718,24 @@ impl Render for SlateApp {
             .w_full()
             .min_h_0()
             .child(div().id("document-area").flex_1().min_w_0().child(split));
-        // Issue #172 (REQ-004): Settings and the Theme Customizer share
-        // one right-side slot. The customizer wins when both flags are
-        // set, so the document column is never squeezed by two panels.
+        // Issue #172 (REQ-004): the customizer owns the in-flow right
+        // slot; the Settings overlay never renders beside it (the
+        // `open_settings` guards keep the two mutually exclusive).
         if self.theme_customizer.is_some() {
             body = body.child(self.customizer_panel(cx));
-        } else if self.settings_open {
-            body = body.child(self.settings_panel(cx));
         }
-        root = root.child(body.into_any_element());
+        let mut body_wrap = div()
+            .id("body-wrap")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(body);
+        if self.settings_open && self.theme_customizer.is_none() {
+            body_wrap = body_wrap.child(self.settings_overlay(window, cx));
+        }
+        root = root.child(body_wrap.into_any_element());
         if let Some(menu) = menu_overlay {
             root = root.child(menu);
         }

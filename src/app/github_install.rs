@@ -169,13 +169,13 @@ impl SlateApp {
     /// Issue #149: open the `Install from GitHub…` form inside Settings
     /// — a fresh single-line input takes focus (the explorer's
     /// issue-#66 pattern). A no-op when the form is already open.
-    /// Issue #172: the form lives in the collapsible `Theme Files &
-    /// Import` subsection, so opening it expands that subsection.
+    /// Issue #199: the form lives in the `Files & Import` tab, so
+    /// opening it switches the overlay to that tab.
     pub(crate) fn open_github_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.github_install.is_some() {
             return;
         }
-        self.settings_files_open = true;
+        self.settings_tab = settings_panel::SettingsTab::FilesImport;
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder(GITHUB_INSTALL_PLACEHOLDER));
         self.subscribe_github_install(&input, window, cx);
