@@ -127,6 +127,19 @@ pub(crate) use zoom_viewer::*;
 /// enough that the settle is imperceptible.
 pub(crate) const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 
+/// Issue #201 (M3, DESIGN Decision 3): the pending action behind the
+/// Save / Discard prompt that a dirty keybinding draft shows when
+/// closing Settings or reloading would otherwise drop the staged
+/// edits silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingKeybindingAction {
+    /// The prompt guards closing the Settings panel (ESC, the `⚙`
+    /// toggle, or the close button).
+    CloseSettings,
+    /// The prompt guards re-reading `keybindings.toml` from disk.
+    ReloadKeybindings,
+}
+
 /// The root application view.
 pub struct SlateApp {
     /// Handle to this view, cloned into event closures.
@@ -219,6 +232,14 @@ pub struct SlateApp {
     keybinding_capture_hint: Option<String>,
     keybinding_search: String,
     keybinding_search_input: Option<Entity<InputState>>,
+    /// Issue #201 (M3, DESIGN Decision 3): the pending Save / Discard
+    /// prompt shown while the keybinding draft is dirty and closing
+    /// Settings or reloading would otherwise drop the staged edits
+    /// silently. Set by `request_close_settings` / `reload_keybindings`;
+    /// resolved by `resolve_keybinding_prompt` (Save writes first — a
+    /// failed save keeps the prompt for retry — Discard reverts the
+    /// live draft to the last saved/loaded state).
+    keybinding_prompt: Option<PendingKeybindingAction>,
     /// Issue #100: the user themes scanned when the panel last opened
     /// (the picker's rescan, `theme_menu.rs`); refreshed on every open
     /// so a freshly imported theme shows without a restart.
@@ -560,6 +581,7 @@ impl SlateApp {
             keybinding_capture_hint: None,
             keybinding_search: String::new(),
             keybinding_search_input: None,
+            keybinding_prompt: None,
             settings_themes: Vec::new(),
             settings_invalid: Vec::new(),
             settings_message: None,
@@ -836,6 +858,15 @@ impl SlateApp {
         if self.keybinding_capture.recording().is_some() && self.settings_open {
             return;
         }
+        // Issue #201 (M3, DESIGN Decision 3): while Settings is open,
+        // Ctrl-S / Cmd-S is the keybindings save — not the document's
+        // SaveFile. (The Keybindings section is the Settings panel's
+        // shortcut surface on this base; the issue #199 tab overlay
+        // narrows this to the active tab when it lands.)
+        if self.settings_open {
+            self.save_keybindings(cx);
+            return;
+        }
         // Issue #10: ⌘S during an inline block edit saves the spliced
         // source, so fold the open edit into the buffer first.
         self.commit_block_edit(window, cx);
@@ -953,7 +984,9 @@ impl SlateApp {
             return;
         }
         if self.settings_open {
-            self.close_settings(cx);
+            // Issue #201 (M3): a dirty keybinding draft prompts
+            // Save / Discard instead of closing silently.
+            self.request_close_settings(cx);
         }
         self.commit_block_edit(window, cx);
         self.close_context_menu(cx);

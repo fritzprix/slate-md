@@ -59,6 +59,12 @@ struct LastState {
     /// and reset by [`reload`]; disk persistence is #201, so this slot
     /// is the only place unsaved rebinding edits live.
     draft: Vec<Binding>,
+    /// Issue #201 (M3, DESIGN Decision 3): the user bindings at the
+    /// last save/load point — the dirty baseline. [`is_dirty`] compares
+    /// the draft against it; [`save`] advances it on a successful
+    /// write; [`discard`] reverts the draft back to it. Seeded from the
+    /// load by [`init`] and re-seeded by [`reload`].
+    saved_user: Vec<Binding>,
 }
 
 thread_local! {
@@ -97,6 +103,9 @@ pub fn init(cx: &mut App) {
         *slot.borrow_mut() = LastState {
             load,
             warnings,
+            // Issue #201: the load point is the dirty baseline — a
+            // freshly loaded file is never dirty.
+            saved_user: draft.clone(),
             draft,
         }
     });
@@ -144,6 +153,9 @@ pub fn reload(cx: &mut App) {
             load,
             warnings,
             draft: user.clone(),
+            // Issue #201: a reload re-seeds both the draft and the
+            // baseline from the file — the state is clean after it.
+            saved_user: user.clone(),
         }
     });
     rebuild_with(cx, preset, &user);
@@ -196,6 +208,50 @@ pub fn restore_user_bindings(action: &str, cx: &mut App) {
     let mut user = active_user_bindings();
     crate::keybinding_editor::restore_action(&mut user, action);
     set_user_bindings(user, cx);
+}
+
+/// Issue #201 (M3, DESIGN Decision 3): whether the live user draft
+/// differs from the last save/load point. The preset is deliberately
+/// **not** part of the dirty state: the Settings preset row persists
+/// it immediately through [`keybindings::save_preset`] (the M2
+/// contract, kept as-is), so a preset switch alone never prompts.
+pub fn is_dirty() -> bool {
+    LAST.with(|slot| {
+        let last = slot.borrow();
+        last.draft != last.saved_user
+    })
+}
+
+/// Issue #201 (M3): the explicit-save write — persist the live draft
+/// and the active preset to `<config>/keybindings.toml` via
+/// [`keybindings::save_bindings`] (toml_edit round-trip: comments,
+/// document order, and formatting survive). On success the saved
+/// baseline advances to the draft (dirty → clean). On failure nothing
+/// is written and the baseline stays put: the file is left untouched
+/// (corrupt contents stay recoverable by hand) and the dirty state is
+/// kept for retry.
+pub fn save() -> Result<(), String> {
+    let dir = recent::config_dir()
+        .ok_or_else(|| "config directory unavailable".to_string())?;
+    let (preset, draft) = LAST.with(|slot| {
+        let last = slot.borrow();
+        (last.load.preset, last.draft.clone())
+    });
+    keybindings::save_bindings(&dir, preset, &draft)?;
+    LAST.with(|slot| {
+        let mut last = slot.borrow_mut();
+        last.saved_user = draft;
+    });
+    Ok(())
+}
+
+/// Issue #201 (M3): discard the live draft back to the last
+/// saved/loaded user bindings and rebuild live — the Discard arm of
+/// the close/reload Save-Discard prompt (DESIGN Decision 3: no staged
+/// edit is ever lost silently, but Discard drops it deliberately).
+pub fn discard(cx: &mut App) {
+    let saved = LAST.with(|slot| slot.borrow().saved_user.clone());
+    set_user_bindings(saved, cx);
 }
 
 /// The effective binding table the Settings table renders (issue #200
@@ -551,5 +607,61 @@ mod tests {
                 "the first occurrence must win (REQ-001): {registered:?}"
             );
         });
+    }
+
+    /// Issue #201 (M3, DESIGN Decision 3): the dirty-state transitions.
+    /// A draft edit marks the layer dirty without touching the disk;
+    /// `save` persists the draft + preset and advances the baseline
+    /// (dirty → clean); `discard` reverts the live draft back to the
+    /// baseline (dirty → clean, the staged edit is dropped).
+    #[gpui::test]
+    fn dirty_save_discard_transitions(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("slate-md-kml-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        recent::set_config_dir_override(Some(dir.clone()));
+        cx.update(|app| {
+            // A freshly seeded layer: the empty draft matches the
+            // empty baseline.
+            assert!(!is_dirty(), "a clean layer starts clean");
+
+            // A captured edit is dirty — and writes nothing yet.
+            apply_user_binding("Copy", "ctrl-k", app);
+            assert!(is_dirty(), "a draft edit marks the layer dirty");
+            assert!(
+                !dir.join(keybindings::FILE_NAME).exists(),
+                "no file write before the explicit save"
+            );
+
+            // The explicit save persists draft + preset and clears
+            // the dirty state.
+            save().expect("the save succeeds");
+            assert!(!is_dirty(), "save clears the dirty state");
+            let text = std::fs::read_to_string(dir.join(keybindings::FILE_NAME)).unwrap();
+            assert!(text.contains("ctrl-k") && text.contains("Copy"), "{text}");
+            assert!(text.contains("preset = "), "{text}");
+
+            // A second edit is dirty again; Discard reverts it to the
+            // saved baseline live.
+            apply_user_binding("Paste", "ctrl-j", app);
+            assert!(is_dirty());
+            discard(app);
+            assert!(!is_dirty(), "discard reverts to the baseline");
+            let user = active_user_bindings();
+            assert!(
+                user.iter()
+                    .any(|b| b.keys == "ctrl-k" && b.action.as_ref() == "Copy"),
+                "the saved override stays live: {user:?}"
+            );
+            assert!(
+                !user.iter().any(|b| b.keys == "ctrl-j"),
+                "the discarded edit is gone: {user:?}"
+            );
+            // The disk still carries the saved state (discard never
+            // writes).
+            let text = std::fs::read_to_string(dir.join(keybindings::FILE_NAME)).unwrap();
+            assert!(!text.contains("ctrl-j"), "{text}");
+        });
+        recent::set_config_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,7 +32,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use super::SlateApp;
+use super::{PendingKeybindingAction, SlateApp};
 use super::chrome::ThemeColors;
 use crate::keybinding_editor::{self, CaptureState, EffectiveChord, Source};
 use crate::keybindings::PresetId;
@@ -365,6 +365,7 @@ pub(crate) fn keybinding_table_elements(
             .debug_selector(move || row_selector.clone())
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .px_2()
@@ -407,4 +408,138 @@ pub(crate) fn keybinding_table_elements(
     }
 
     out
+}/// Issue #201 (M3, DESIGN Decision 3): the explicit-save row — the
+/// "unsaved changes" badge and the Save button for the Keybindings
+/// section. The badge renders only while the draft is dirty; the Save
+/// button always renders (a stable probe) but is actionable only when
+/// dirty — clicking it while clean is a no-op. Captured edits and
+/// Restores never write the file themselves; this row (or Ctrl-S /
+/// Cmd-S while Settings is open) is the only write path. Probe IDs:
+/// `keybinding-dirty-badge`, `keybinding-save-button`.
+pub(crate) fn keybinding_save_row_elements(
+    entity: &Entity<SlateApp>,
+    c: &ThemeColors,
+) -> Vec<AnyElement> {
+    let dirty = keymap_layer::is_dirty();
+    let mut out: Vec<AnyElement> = Vec::new();
+
+    if dirty {
+        let badge_selector = "keybinding-dirty-badge".to_string();
+        out.push(
+            div()
+                .id(badge_selector.clone())
+                .debug_selector(move || badge_selector.clone())
+                .flex_none()
+                .px_2()
+                .py(px(2.))
+                .text_xs()
+                .text_color(rgb(c.accent))
+                .child("unsaved changes")
+                .into_any_element(),
+        );
+    }
+
+    let save_entity = entity.clone();
+    let save_selector = "keybinding-save-button".to_string();
+    let save = div()
+        .id(save_selector.clone())
+        .debug_selector(move || save_selector.clone())
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .text_xs()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(if dirty { c.accent } else { c.hairline }))
+        .text_color(rgb(if dirty { c.accent } else { c.muted }))
+        .child("Save")
+        .when(dirty, |save| {
+            save.cursor_pointer().on_click(move |_, _, cx| {
+                save_entity.update(cx, |this, cx| this.save_keybindings(cx))
+            })
+        });
+    out.push(save.into_any_element());
+    out
+}
+
+/// Issue #201 (M3, DESIGN Decision 3): the Save / Discard prompt shown
+/// while a pending close or reload waits on the dirty draft. Save
+/// writes first (a failed write keeps the prompt for retry); Discard
+/// reverts the live draft to the last saved/loaded state. Both arms
+/// then run the pending action. Probe IDs: `keybinding-discard-prompt`
+/// (container), `keybinding-discard-save`, `keybinding-discard-discard`
+/// — the centre-click contract every probe keeps.
+pub(crate) fn keybinding_prompt_elements(
+    app: &SlateApp,
+    entity: &Entity<SlateApp>,
+    c: &ThemeColors,
+) -> Option<AnyElement> {
+    let pending = app.keybinding_prompt?;
+    let what = match pending {
+        PendingKeybindingAction::CloseSettings => "close Settings",
+        PendingKeybindingAction::ReloadKeybindings => "reload from disk",
+    };
+
+    let save_entity = entity.clone();
+    let save_button = div()
+        .id("keybinding-discard-save")
+        .debug_selector(|| "keybinding-discard-save".to_string())
+        .px_2()
+        .py(px(2.))
+        .text_xs()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(c.accent))
+        .text_color(rgb(c.accent))
+        .cursor_pointer()
+        .child("Save")
+        .on_click(move |_, _, cx| {
+            save_entity.update(cx, |this, cx| this.resolve_keybinding_prompt(true, cx))
+        });
+
+    let discard_entity = entity.clone();
+    let discard_button = div()
+        .id("keybinding-discard-discard")
+        .debug_selector(|| "keybinding-discard-discard".to_string())
+        .px_2()
+        .py(px(2.))
+        .text_xs()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(c.hairline))
+        .text_color(rgb(c.muted))
+        .cursor_pointer()
+        .child("Discard")
+        .on_click(move |_, _, cx| {
+            discard_entity.update(cx, |this, cx| this.resolve_keybinding_prompt(false, cx))
+        });
+
+    let prompt_selector = "keybinding-discard-prompt".to_string();
+    Some(
+        div()
+            .id(prompt_selector.clone())
+            .debug_selector(move || prompt_selector.clone())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px_2()
+            .py(px(4.))
+            .my(px(4.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(c.accent))
+            .child(div().text_xs().child(format!(
+                "Unsaved keybinding changes — {what}?"
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .child(save_button.into_any_element())
+                    .child(discard_button.into_any_element())
+                    .into_any_element(),
+            )
+            .into_any_element(),
+    )
 }

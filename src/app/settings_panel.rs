@@ -74,7 +74,10 @@ impl SlateApp {
             return;
         }
         if self.settings_open {
-            self.close_settings(cx);
+            // Issue #201 (M3, DESIGN Decision 3): the `⚙` close path
+            // prompts Save / Discard while the keybinding draft is
+            // dirty instead of dropping the staged edits silently.
+            self.request_close_settings(cx);
         } else {
             self.open_settings(cx);
         }
@@ -101,7 +104,10 @@ impl SlateApp {
     /// frame when a document is open (the `settings_focus_return` flag
     /// consumed in `app.rs`'s `render`) — the click that closes the
     /// overlay may already have moved focus, so the restore decision
-    /// cannot be sampled at open time.
+    /// cannot be sampled at open time. Issue #201: a stale Save /
+    /// Discard prompt dies with the panel (the direct-close path — the
+    /// Theme Customizer's mutual-exclusion close — must not leave one
+    /// behind).
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         if !self.settings_open && self.github_install.is_none() {
             return;
@@ -117,6 +123,78 @@ impl SlateApp {
         self.settings_open = false;
         self.settings_focus_pending = false;
         self.github_install = None;
+        self.keybinding_prompt = None;
+        cx.notify();
+    }
+
+    /// Issue #201 (M3, DESIGN Decision 3): close Settings — with a
+    /// Save / Discard prompt while the keybinding draft is dirty, so
+    /// staged edits are never dropped silently. The prompt renders in
+    /// the Keybindings section (`keybinding-discard-prompt`) and is
+    /// resolved by [`Self::resolve_keybinding_prompt`].
+    pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
+        if keymap_layer::is_dirty() {
+            self.keybinding_prompt = Some(PendingKeybindingAction::CloseSettings);
+            cx.notify();
+            return;
+        }
+        self.close_settings(cx);
+    }
+
+    /// Issue #201 (M3): the Save button / Ctrl-S path — write the live
+    /// draft + active preset to `keybindings.toml` explicitly. A
+    /// successful write advances the saved baseline (the dirty badge
+    /// clears) and shows the saved indicator in the panel footer; a
+    /// failure leaves the file untouched (corrupt contents stay
+    /// recoverable by hand) and the dirty state intact for retry.
+    pub(crate) fn save_keybindings(&mut self, cx: &mut Context<Self>) {
+        match keymap_layer::save() {
+            Ok(()) => {
+                let path = recent::config_dir()
+                    .map(|dir| dir.join(keybindings::FILE_NAME).display().to_string())
+                    .unwrap_or_else(|| keybindings::FILE_NAME.to_string());
+                self.settings_message = Some(format!("keybindings: saved to {path}"));
+                self.keybinding_warnings = keymap_layer::active_warnings();
+            }
+            Err(err) => {
+                self.show_toast(format!("keybindings: save failed: {err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Issue #201 (M3, DESIGN Decision 3): resolve the close/reload
+    /// Save-Discard prompt. `save = true` writes first — a failed save
+    /// keeps the prompt for retry; `save = false` reverts the live
+    /// draft to the last saved/loaded state. Both arms then run the
+    /// pending action (close Settings or re-read the file).
+    pub(crate) fn resolve_keybinding_prompt(&mut self, save: bool, cx: &mut Context<Self>) {
+        let pending = self.keybinding_prompt.take();
+        if save {
+            match keymap_layer::save() {
+                Ok(()) => {
+                    let path = recent::config_dir()
+                        .map(|dir| dir.join(keybindings::FILE_NAME).display().to_string())
+                        .unwrap_or_else(|| keybindings::FILE_NAME.to_string());
+                    self.settings_message = Some(format!("keybindings: saved to {path}"));
+                    self.keybinding_warnings = keymap_layer::active_warnings();
+                }
+                Err(err) => {
+                    // The write failed: the prompt stays for retry.
+                    self.keybinding_prompt = pending;
+                    self.show_toast(format!("keybindings: save failed: {err}"), cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            keymap_layer::discard(cx);
+            self.keybinding_warnings = keymap_layer::active_warnings();
+        }
+        match pending {
+            Some(PendingKeybindingAction::ReloadKeybindings) => self.reload_keybindings(cx),
+            _ => self.close_settings(cx),
+        }
         cx.notify();
     }
 
@@ -181,6 +259,18 @@ impl SlateApp {
     /// selection; the warnings row and toast reflect the new load
     /// (count + first warning, the existing toast copy style).
     pub(crate) fn reload_keybindings(&mut self, cx: &mut Context<Self>) {
+        // Issue #201 (M3, DESIGN Decision 3): a dirty draft prompts
+        // Save / Discard before the re-read would drop the staged
+        // edits; the prompt resolution calls back into this method
+        // once the state is clean.
+        if self.keybinding_prompt.is_some() {
+            return;
+        }
+        if keymap_layer::is_dirty() {
+            self.keybinding_prompt = Some(PendingKeybindingAction::ReloadKeybindings);
+            cx.notify();
+            return;
+        }
         keymap_layer::reload(cx);
         self.keybinding_preset = keymap_layer::active_preset();
         self.keybinding_warnings = keymap_layer::active_warnings();
@@ -480,6 +570,15 @@ impl SlateApp {
             Box::new(move |_, cx| reload_entity.update(cx, |this, cx| this.reload_keybindings(cx))),
         );
 
+        // Issue #201 (M3, DESIGN Decision 3): the explicit-save row —
+        // the "unsaved changes" badge + Save button while the draft is
+        // dirty — and the close/reload Save-Discard prompt, both
+        // rendered by the keybinding table module.
+        let save_row_elements =
+            crate::app::keybinding_table::keybinding_save_row_elements(&entity, &c);
+        let prompt_element =
+            crate::app::keybinding_table::keybinding_prompt_elements(self, &entity, &c);
+
         let keybinding_warning_rows: Vec<AnyElement> = self
             .keybinding_warnings
             .iter()
@@ -551,7 +650,12 @@ impl SlateApp {
                 pane.extend(keybinding_rows);
                 pane.push(open_file_row);
                 pane.push(reload_row);
+                // Issue #201 (M3, DESIGN Decision 3): the explicit
+                // Save / Discard rows stage the dirty draft, and the
+                // prompt renders when a pending action waits.
+                pane.extend(save_row_elements);
                 pane.extend(keybinding_table_elements);
+                pane.extend(prompt_element);
                 pane.push(keybinding_path_row);
                 pane.extend(keybinding_warning_rows);
             }
