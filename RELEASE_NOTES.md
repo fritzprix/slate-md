@@ -20,10 +20,10 @@ Per release, the maintainer:
 # slate-md `v0.6.0` — upcoming release (draft)
 
 > **Draft entry (issue #194, keybindings M4).** The keybinding feature ships
-> in the next release: #195 (M1) and #196 (M2) are merged into `main`, and
-> #197 (M3) is open pending merge. The maintainer finalizes version tokens,
-> asset names, and the highlights below when cutting the tag (per-release
-> workflow: see the comment block below).
+> in the next release: M1–M3 are merged into `main` (PRs #195, #196, #197).
+> The maintainer finalizes version tokens, asset names, and the highlights
+> below when cutting the tag (per-release workflow: see the comment block
+> below).
 
 **Customizable keys: three built-in presets (Default / eclipse / emacs), a small modal vim mode, one portable `keybindings.toml`, and a Settings → Keybindings section — all offline, no new rendering.**
 

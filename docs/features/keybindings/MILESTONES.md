@@ -122,15 +122,11 @@ their recorded reasons.
 
 ## SSOT cross-check (M4 / REQ-008 — issue #194)
 
-Recorded at M4 implementation time and re-verified after the rebase onto
-`main` (gatekeeper finding G1 on PR #198): #195 (M1) and #196 (M2) are
-merged into `main` (head `5cf7a9f`), and #197 (M3) is open pending merge.
-The M1/M2 test names below were verified against the landed `main` tree at
-`5cf7a9f`; the M3 names (`src/app/vim_mode.rs` unit tests + headless vim
-probes, which land on `main` with #197) were verified against
-`origin/devloops/issue-193` at head `09acd7af`, the tree carrying all three
-milestones. Every test name below exists in the named tree; none are
-invented.
+Recorded at M4 implementation time and re-verified against the landed tree
+after #197 merged (gatekeeper finding G1 on PR #198): #195 (M1), #196 (M2),
+and #197 (M3) are all merged into `main`, and this branch is rebased onto
+`main` at `691712c`. Every test name below was re-verified to exist in this
+branch's own tree, which carries all three milestones; none are invented.
 
 **REQ → DESIGN component → milestone → verifying tests:**
 

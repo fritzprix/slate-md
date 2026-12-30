@@ -57,7 +57,7 @@ When working on specific tasks, read only the relevant guide file to preserve co
 | `src/keymap_layer.rs` | Runtime keymap layer: built-in snapshot, `KeyBinding::load` construction, deterministic live rebuild (M2, issue #192) | as above |
 | `src/app/vim_mode.rs` | Small modal vim: intercept state machine (Normal/Insert/Visual), pure motion core, document-bar mode chip (M3, issue #193) | as above |
 
-> #195 (M1) and #196 (M2) are merged into `main`; #197 (M3) is open pending merge. This index anticipates M3 per issue #194 (M4) and the self-healing protocol below.
+> M1–M3 are merged into `main` (PRs #195 / #196 / #197). This index reflects the landed modules per issue #194 (M4) and the self-healing protocol below.
 
 ---
 
