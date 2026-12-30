@@ -196,8 +196,20 @@ notify = "9.0.1"
 # need no C toolchain), keeping the toolchain-free build intact. The
 # normal `gpui` dependency above is unchanged; dev-dependencies only
 # affect test builds.
+
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
+
+# Issue #202: unit tests for the vendored `gpui_platform_linux` XIM error
+# classifier (`is_fatal_xim_error`, re-exported at the crate root). Both
+# deps are target-gated because the crate only compiles on Linux/FreeBSD;
+# Windows/macOS test builds skip them. `gpui_platform_linux` resolves to
+# the vendored `[patch.crates-io]` entry below; `zed-xim` (lib name `xim`)
+# supplies the `ClientError` types and is already in the dependency graph
+# via `gpui_platform`.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+gpui_platform_linux = { version = "=0.3.0", default-features = false, features = ["x11"] }
+xim = { package = "zed-xim", version = "=0.3.0" }
 
 [build-dependencies]
 winresource = "0.1"
@@ -229,3 +241,25 @@ assets = [
     ["assets/slate-md.desktop", "usr/share/applications/slate-md.desktop", "644"],
     ["assets/slate-md-icon.png", "usr/share/icons/hicolor/256x256/apps/slate-md.png", "644"],
 ]
+
+# Issue #202: vendored `gpui_platform_linux` 0.3.0 — a copy of the crates.io
+# release (same version, so the gpui 0.3.0 ↔ gpui-component 1.0.0 pin and
+# `gpui_platform`'s `=0.3.0` requirement are untouched; the crate-level
+# `#![cfg(linux/freebsd)]` keeps Windows/macOS builds as an empty lib)
+# except for the XIM fixes in `src/linux/x11/client.rs`, each hunk marked
+# "Issue #202 (vendored)":
+#   1. `enable_ime` / `update_ime_position` / `reset_ime` no longer send
+#      `CreateIc` / `SetIcValues` / `ResetIc` with `im_id`/`ic_id` == 0
+#      before the XIM handshake completes — fcitx5 answers the premature
+#      `CreateIc { im_id: 0 }` with an error whose code field (0) the
+#      zed-xim parser cannot read (qa/ime-korean-input-analysis.md §3-C1-a).
+#   2. The X11 event pump tears the client down only on fatal transport
+#      errors (`NoXimServer` / `UnsupportedTransport`); protocol-level
+#      errors (`XimError`, `ReadProtocol`, `InvalidReply`) keep it alive
+#      instead of disabling the IME for the rest of the process lifetime.
+# Upstream tracking: zed-industries/gpui. To update: re-copy the crate from
+# the registry over `vendor/gpui-platform-linux/` (keep `Cargo.toml`,
+# `Cargo.toml.orig`, `LICENSE-APACHE`, `src/`), re-apply the marked hunks,
+# and keep this patch entry.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui-platform-linux" }
