@@ -25,7 +25,7 @@ Markdown source (editor buffer, GPUI editor state)
 ```
 
 - **UI layer**: `src/app.rs` + `src/app/` — GPUI views only, no business logic.
-- **Pure core (no GPUI)**: `doc`, `view_mode`, `workspace`, `close_flow`, `scroll_sync`, `rendered`, `markdown` — fully unit-testable.
+- **Pure core (no GPUI)**: `doc`, `view_mode`, `workspace`, `close_flow`, `scroll_sync`, `rendered`, `keybindings`, `markdown` — fully unit-testable.
 - **Render pipelines**: `plantuml/` (native renderer + JVM daemon fallback) and `surfaces.rs` (pure-Rust Mermaid/LaTeX engines); both cache by SHA-256 of (kind, source) and degrade gracefully.
 - **Persistence**: plain `.md`/`.markdown` files on disk. `Document` owns the path + text as last written; dirty state = live editor text ≠ on-disk text. No database.
 
@@ -45,6 +45,7 @@ slate-md/
 │   │   ├── folder_menu.rs       # Folder right-click context menu (Escape dismisses)
 │   │   ├── panes.rs             # Document pane hosts (editor / rendered surfaces)
 │   │   ├── zoom_viewer.rs       # Diagram zoom modal overlay with zoom controls (issue #12)
+│   │   ├── vim_mode.rs          # Small modal vim intercept state machine + mode chip (issue #193)
 │   │   └── tests.rs             # Shell unit tests
 │   ├── doc.rs                   # Document model + dirty-state tracking (pure)
 │   ├── view_mode.rs             # Split / Raw / Rendered modes + switch rules (pure)
@@ -52,6 +53,8 @@ slate-md/
 │   ├── close_flow.rs            # Close/quit decision logic + empty-state copy (pure)
 │   ├── scroll_sync.rs           # Proportional split-pane scroll sync (pure, decision #10)
 │   ├── rendered.rs              # Byte-range splice for Full Rendered inline edits (pure)
+│   ├── keybindings.rs           # Pure keybinding model, presets, portable TOML loader/saver (pure, issue #191)
+│   ├── keymap_layer.rs          # Runtime keymap application + deterministic live rebuild (issue #192)
 │   ├── surfaces.rs              # Mermaid/LaTeX offline render surfaces + SHA-256 cache (issue #5)
 │   ├── markdown.rs              # pulldown-cmark → Block tree with byte ranges (facade)
 │   ├── markdown/                # Parser submodules (split, issue #27)
@@ -86,12 +89,15 @@ slate-md/
 |---|---|---|
 | `src/main.rs` | App entrypoint | `slate_md` actions (`OpenFolder`, `NewFile`, `SaveFile`, `ModeSplit/Raw/Rendered`, `QuitApp`, `CancelMenu`), keybindings (Ctrl/Cmd + O/N/S/1/2/3/Q, Escape), 1280×800 window, light theme default (decision #7), native-close dirty guard |
 | `src/app.rs` | Application shell view | `SlateApp`; two-column 1:4 layout, 46px mode bar, 38px document top bar, `request_open_file` dirty-guard routing |
+| `src/app/vim_mode.rs` | Vim modal state machine (issue #193) | `App::intercept_keystrokes` guards (vim preset + document-editor focus + no overlay), Normal/Insert/Visual + pending operators, pure UTF-8 motion core, mode-chip state |
 | `src/doc.rs` | Open-document model | `Document`, `is_dirty`; dirty gates replacement/quit behind confirmation (decision #12) |
 | `src/view_mode.rs` | View-mode rules | Split Edit / Raw Markdown / Full Rendered + labels & keycap hints (decision #1) |
 | `src/workspace.rs` | Explorer tree scan | `.md`/`.markdown`-only tree; skips dot-dirs and symlinks; sorted |
 | `src/close_flow.rs` | Close/quit decisions | Pure decision logic + quiet empty-state copy (decisions #9, #12) |
 | `src/scroll_sync.rs` | Split scroll sync | Fraction-axis mapping; `fraction` / `offset_for_fraction` are exact inverses |
 | `src/rendered.rs` | Inline edit splicing | `splice` replaces one block's byte range, leaving all other bytes untouched |
+| `src/keybindings.rs` | Pure keybinding core (issue #191) | `Binding`/`PresetId`/`Warning` model, 43-action catalog with a gpui-base inventory guard, Default/eclipse/emacs/vim preset tables, user > preset > built-in resolver (first-wins duplicates), `keybindings.toml` loader + `toml_edit` saver |
+| `src/keymap_layer.rs` | Runtime keymap layer (issue #192) | Built-in keymap snapshot, `KeyBinding::load` dynamic construction, deterministic rebuild (built-ins → app → preset → user), warning merge order |
 | `src/surfaces.rs` | Math/Mermaid surfaces | merman + latex-rust on one worker thread; SHA-256 (kind, source) cache; no resubmit of failures |
 | `src/markdown.rs` | Parser facade | `parse` → `Block` tree; GFM = tables/strikethrough/task lists; alerts/footnotes/etc. skipped defensively |
 | `src/markdown_render.rs` | Renderer facade | Serif body probing, flex-wrap chips, syntect code runs, raw HTML dimmed, `[image: alt]` placeholder |
