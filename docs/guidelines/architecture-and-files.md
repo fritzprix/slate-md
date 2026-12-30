@@ -43,6 +43,7 @@ slate-md/
 │   │   ├── chrome.rs            # Mode bar / document top bar / empty-state chrome
 │   │   ├── explorer.rs          # File-explorer panel (tree rows, open-file tint, dirty dot)
 │   │   ├── folder_menu.rs       # Folder right-click context menu (Escape dismisses)
+│   │   ├── keybinding_table.rs  # Settings binding table UI + capture keystroke interceptor (issue #200)
 │   │   ├── panes.rs             # Document pane hosts (editor / rendered surfaces)
 │   │   ├── zoom_viewer.rs       # Diagram zoom modal overlay with zoom controls (issue #12)
 │   │   ├── vim_mode.rs          # Small modal vim intercept state machine + mode chip (issue #193)
@@ -54,6 +55,9 @@ slate-md/
 │   ├── scroll_sync.rs           # Proportional split-pane scroll sync (pure, decision #10)
 │   ├── rendered.rs              # Byte-range splice for Full Rendered inline edits (pure)
 │   ├── keybindings.rs           # Pure keybinding model, presets, portable TOML loader/saver (pure, issue #191)
+│   ├── keybinding_editor.rs     # Pure effective table + capture machine (conflict block, draft ops, issue #200)
+│   ├── keybinding_editor/
+│   │   └── tests.rs             # Capture/table unit tests (pure logic)
 │   ├── keymap_layer.rs          # Runtime keymap application + deterministic live rebuild (issue #192)
 │   ├── surfaces.rs              # Mermaid/LaTeX offline render surfaces + SHA-256 cache (issue #5)
 │   ├── markdown.rs              # pulldown-cmark → Block tree with byte ranges (facade)

@@ -54,6 +54,7 @@ When working on specific tasks, read only the relevant guide file to preserve co
 | Module | Purpose | Feature docs |
 |---|---|---|
 | `src/keybindings.rs` | Pure keybinding core: binding model, 43-action catalog, Default/eclipse/emacs/vim presets, resolver, portable `keybindings.toml` loader/saver (M1, issue #191) | [SPEC](docs/features/keybindings/SPEC.md) · [DESIGN](docs/features/keybindings/DESIGN.md) · [MILESTONES](docs/features/keybindings/MILESTONES.md) |
+| `src/keybinding_editor.rs` | Pure effective-binding table + inline capture state machine: conflict block (Decision 4), modifier-only filter, draft capture/Restore (M2, issue #200) | [DESIGN §5.2](designs/settings-tabs-keybinding-editor/design.md) |
 | `src/keymap_layer.rs` | Runtime keymap layer: built-in snapshot, `KeyBinding::load` construction, deterministic live rebuild (M2, issue #192) | as above |
 | `src/app/vim_mode.rs` | Small modal vim: intercept state machine (Normal/Insert/Visual), pure motion core, document-bar mode chip (M3, issue #193) | as above |
 | `vendor/gpui-platform-linux/` | Vendored `gpui_platform_linux` 0.3.0: pre-handshake XIM guards + fatal-only teardown (issue #202), wired via `[patch.crates-io]`; not a workspace member | [ANALYSIS](qa/ime-korean-input-analysis.md) |
