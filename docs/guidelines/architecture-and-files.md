@@ -78,6 +78,7 @@ slate-md/
 │       ├── probe.rs             # One-shot Graphviz `dot` probe at engine construction
 │       ├── smetana.rs           # `!pragma layout smetana` injection when dot is absent
 │       └── tests.rs
+├── vendor/gpui-platform-linux/  # Vendored gpui_platform_linux 0.3.0 (issue #202) via [patch.crates-io]; NOT a workspace member
 ├── .github/workflows/ci.yml     # cargo check + cargo test on ubuntu/windows
 ├── Cargo.toml                   # Pinned deps with issue-referenced rationale comments
 └── docs/guidelines/             # This modular guideline set
@@ -102,7 +103,8 @@ slate-md/
 | `src/markdown.rs` | Parser facade | `parse` → `Block` tree; GFM = tables/strikethrough/task lists; alerts/footnotes/etc. skipped defensively |
 | `src/markdown_render.rs` | Renderer facade | Serif body probing, flex-wrap chips, syntect code runs, raw HTML dimmed, `[image: alt]` placeholder |
 | `src/plantuml.rs` | PlantUML pipeline | Native plantuml-core+resvg render with JVM daemon fallback, clean restart on crash, PNG caching, smetana fallback |
-| `Cargo.toml` | Dependency policy | Pinned versions + rationale comments tied to issues #1/#2/#4/#5/#9 |
+| `Cargo.toml` | Dependency policy | Pinned versions + rationale comments tied to issues #1/#2/#4/#5/#9; `[patch.crates-io]` vendored XIM fix (issue #202) |
+| `vendor/gpui-platform-linux/` | Vendored X11 platform crate (issue #202) | Byte-copy of the `gpui_platform_linux` 0.3.0 registry release + pre-handshake XIM guards and fatal-only teardown; re-exports `is_fatal_xim_error` for app-side tests; patched in via `[patch.crates-io]`, kept out of the workspace members so `--locked` release builds are unaffected |
 | `.github/workflows/ci.yml` | CI | `cargo check` + `cargo test` on `ubuntu-latest` + `windows-latest` for push/PR to `main` |
 
 ---
