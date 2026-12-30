@@ -277,3 +277,43 @@ mod tests {
         assert_eq!(icon.dimensions(), (256, 256));
     }
 }
+
+/// Issue #202: the vendored `gpui_platform_linux` XIM fix routes the X11
+/// event pump's error branch through `is_fatal_xim_error` (re-exported at
+/// the crate root). These table tests pin the classification: transport-
+/// level errors tear the client down (upstream behavior); protocol-level
+/// errors keep it alive instead of disabling the IME for the rest of the
+/// process lifetime. Linux/FreeBSD only — the vendored crate compiles
+/// nowhere else (the dev-dependencies are target-gated accordingly).
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+mod vendored_xim_tests {
+    use gpui_platform_linux::is_fatal_xim_error;
+    use xim::{ClientError, ErrorCode, ReadError};
+
+    #[test]
+    fn fatal_xim_errors_tear_down_the_client() {
+        assert!(is_fatal_xim_error(&ClientError::NoXimServer));
+        assert!(is_fatal_xim_error(&ClientError::UnsupportedTransport));
+    }
+
+    #[test]
+    fn protocol_level_xim_errors_keep_the_client_alive() {
+        // The exact failure the pre-fix build hit on this machine: fcitx5's
+        // `Error { code: 0 }` reply to the premature `CreateIc { im_id: 0 }`
+        // fails ErrorCode parsing (the zed-xim enum starts at 1) and
+        // surfaces as ReadProtocol — which used to permanently discard the
+        // XIM client (qa/ime-korean-input-analysis.md §3-C1-a).
+        assert!(!is_fatal_xim_error(&ClientError::ReadProtocol(
+            ReadError::InvalidData("ErrorCode", "0".to_string())
+        )));
+        assert!(!is_fatal_xim_error(&ClientError::ReadProtocol(
+            ReadError::EndOfStream
+        )));
+        assert!(!is_fatal_xim_error(&ClientError::XimError(
+            ErrorCode::BadAlloc,
+            "test".to_string()
+        )));
+        assert!(!is_fatal_xim_error(&ClientError::InvalidReply));
+        assert!(!is_fatal_xim_error(&ClientError::Other("boom".into())));
+    }
+}
