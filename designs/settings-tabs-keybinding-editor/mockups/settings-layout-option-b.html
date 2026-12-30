@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<!-- Mockup: settings layout — Option B. Target: 1280×800 desktop (slate-md GPUI window). -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Settings Layout Option B</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#6b7280; --line:#d1d5db; --bg:#f6f7f9; --accent:#2563eb; }
+  * { box-sizing:border-box; margin:0; }
+  body { font-family:-apple-system,"Segoe UI","Noto Sans KR",sans-serif; background:var(--bg); color:var(--fg); }
+  .banner { background:#111827; color:#fff; padding:10px 16px; font-size:14px; display:flex; justify-content:space-between; gap:16px; }
+  .banner .tradeoff { color:#9ca3af; }
+  .frame { width:1280px; max-width:100%; margin:16px auto; background:#fff; border:1px solid var(--line); border-radius:8px; overflow:hidden; position:relative; }
+  .titlebar { height:38px; background:#eceef1; border-bottom:1px solid var(--line); display:flex; align-items:center; padding:0 12px; font-size:12px; color:var(--muted); }
+  .app { height:640px; display:flex; position:relative; }
+  .editor { flex:1; padding:28px 40px; filter:blur(0.4px); }
+  .editor .h1 { font-size:22px; font-weight:600; margin-bottom:10px; }
+  .editor .ln { height:10px; background:#e5e7eb; border-radius:4px; margin:8px 0; }
+  .scrim { position:absolute; inset:0; background:rgba(17,24,39,.35); }
+  .win { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:920px; height:600px; background:#fff; border:1px solid var(--line); border-radius:10px; box-shadow:0 18px 48px rgba(0,0,0,.25); display:flex; overflow:hidden; }
+  .nav { width:210px; border-right:1px solid var(--line); background:#f8f9fb; padding:14px 10px; }
+  .nav .wt { font-size:14px; font-weight:700; padding:2px 8px 12px; }
+  .nav .item { padding:9px 10px; font-size:12.5px; border-radius:6px; color:#374151; margin:2px 0; }
+  .nav .item.active { background:var(--accent); color:#fff; font-weight:600; }
+  .nav .hint { margin-top:14px; padding:0 10px; font-size:10.5px; color:var(--muted); line-height:1.5; }
+  .content { flex:1; padding:18px 22px; overflow:hidden; }
+  .content h2 { font-size:16px; margin-bottom:2px; }
+  .content .cap { font-size:11.5px; color:var(--muted); margin-bottom:12px; }
+  .toolbar { display:flex; gap:8px; margin-bottom:10px; }
+  .search { flex:1; border:1px solid var(--line); border-radius:6px; padding:7px 10px; font-size:12px; color:var(--muted); background:#fff; }
+  .btn { border:1px solid var(--line); border-radius:6px; padding:7px 12px; font-size:12px; background:#fff; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th { text-align:left; font-size:10.5px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); border-bottom:1px solid var(--line); padding:6px 8px; }
+  td { border-bottom:1px solid #eef0f3; padding:7px 8px; }
+  td.keys { font-family:ui-monospace,Menlo,monospace; font-size:11.5px; }
+  .src { display:inline-block; font-size:10px; border-radius:4px; padding:1px 6px; }
+  .src.builtin { background:#eef2ff; color:#4338ca; }
+  .src.preset { background:#ecfdf5; color:#047857; }
+  .src.user { background:#fef3c7; color:#b45309; }
+  .reset { color:var(--accent); font-size:11px; }
+  .foot { margin-top:10px; font-size:10.5px; color:var(--muted); }
+  .notes { width:1280px; max-width:100%; margin:0 auto 24px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:12px 16px; font-size:13px; }
+  .notes ul { margin:6px 0 0 18px; }
+  .notes li { margin:4px 0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Option B — 오버레이 설정 창 + 좌측 세로 내비 (전체 화면 오버레이)</strong>
+    <span class="tradeoff">Tradeoff: 43개 액션 테이블·편집기에 가장 여유로운 그릇, 구현 변경 폭이 가장 큼(포커스/ESC/프로브)</span>
+  </div>
+  <div class="frame">
+    <div class="titlebar">slate-md — README.md ●</div>
+    <div class="app">
+      <div class="editor">
+        <div class="h1">slate-md</div>
+        <div class="ln" style="width:92%"></div><div class="ln" style="width:88%"></div>
+        <div class="ln" style="width:95%"></div><div class="ln" style="width:70%"></div>
+        <div class="ln" style="width:84%"></div>
+      </div>
+      <div class="scrim"></div>
+      <div class="win">
+        <div class="nav">
+          <div class="wt">Settings</div>
+          <div class="item">General</div>
+          <div class="item">Appearance</div>
+          <div class="item active">Keybindings</div>
+          <div class="item">Files &amp; Import</div>
+          <div class="hint">ESC 로 닫기 · 오버레이 중 에디터 키 입력 차단(기존 C3 가드 확장)</div>
+        </div>
+        <div class="content">
+          <h2>Keybindings</h2>
+          <div class="cap">Preset, overrides, and file warnings. User overrides persist to keybindings.toml.</div>
+          <div class="toolbar">
+            <div class="search">Search actions… (43 actions)</div>
+            <div class="btn">Preset: Default ▾</div>
+            <div class="btn">Open file</div>
+            <div class="btn">Reload</div>
+          </div>
+          <table>
+            <tr><th style="width:34%">Action</th><th style="width:34%">Keys</th><th style="width:18%">Source</th><th></th></tr>
+            <tr><td>Copy</td><td class="keys">cmd-c</td><td><span class="src builtin">built-in</span></td><td></td></tr>
+            <tr><td>Cut</td><td class="keys">cmd-x</td><td><span class="src builtin">built-in</span></td><td></td></tr>
+            <tr><td>Undo</td><td class="keys">cmd-z</td><td><span class="src builtin">built-in</span></td><td></td></tr>
+            <tr><td>DeleteToEndOfLine</td><td class="keys">ctrl-k</td><td><span class="src user">user</span></td><td><span class="reset">Restore</span></td></tr>
+            <tr><td>Search</td><td class="keys">cmd-f</td><td><span class="src builtin">built-in</span></td><td></td></tr>
+            <tr><td>MoveToNextWord</td><td class="keys">alt-right</td><td><span class="src preset">preset (eclipse)</span></td><td></td></tr>
+            <tr><td>SelectAll</td><td class="keys">cmd-a</td><td><span class="src builtin">built-in</span></td><td></td></tr>
+          </table>
+          <div class="foot">⚠ 1 warning: duplicate binding for Copy (cmd-c) skipped — first occurrence wins · ~/.config/slate-md/keybindings.toml</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="notes">
+    <strong>이 옵션이 강조하는 것</strong>
+    <ul>
+      <li>설정 전체가 전용 오버레이 창(920×600) — 키바인딩 테이블(액션|키|출처|복원)이 920px 폭에서 comfortably 보이며 편집기(캡처 입력, 충돌 배지)를 담기 충분.</li>
+      <li>좌측 세로 내비 4탭: General / Appearance / Keybindings / Files &amp; Import — Themes·GitHub 설치가 넓은 "Files &amp; Import" 탭으로 이동 가능.</li>
+      <li>비용: 기존 300px 레일 프로브(settings-*) 상당수가 오버레이 프로브로 재작성, 오버레이 포커스/ESC 시맨틱(기존 CancelMenu 경로), 창 리사이즈 대응.</li>
+    </ul>
+  </div>
+</body>
+</html>
