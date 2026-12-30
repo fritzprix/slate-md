@@ -43,7 +43,7 @@ slate-md/
 │   │   ├── chrome.rs            # Mode bar / document top bar / empty-state chrome
 │   │   ├── explorer.rs          # File-explorer panel (tree rows, open-file tint, dirty dot)
 │   │   ├── folder_menu.rs       # Folder right-click context menu (Escape dismisses)
-│   │   ├── keybinding_table.rs  # Settings binding table UI + capture keystroke interceptor (issue #200)
+│   │   ├── keybinding_table.rs  # Settings binding table UI + capture interceptor (issue #200); dirty badge, Save button, Save/Discard prompt (issue #201)
 │   │   ├── panes.rs             # Document pane hosts (editor / rendered surfaces)
 │   │   ├── zoom_viewer.rs       # Diagram zoom modal overlay with zoom controls (issue #12)
 │   │   ├── vim_mode.rs          # Small modal vim intercept state machine + mode chip (issue #193)
@@ -54,7 +54,7 @@ slate-md/
 │   ├── close_flow.rs            # Close/quit decision logic + empty-state copy (pure)
 │   ├── scroll_sync.rs           # Proportional split-pane scroll sync (pure, decision #10)
 │   ├── rendered.rs              # Byte-range splice for Full Rendered inline edits (pure)
-│   ├── keybindings.rs           # Pure keybinding model, presets, portable TOML loader/saver (pure, issue #191)
+│   ├── keybindings.rs           # Pure keybinding model, presets, portable TOML loader/saver + `save_bindings` explicit-save (pure, issues #191/#201)
 │   ├── keybinding_editor.rs     # Pure effective table + capture machine (conflict block, draft ops, issue #200)
 │   ├── keybinding_editor/
 │   │   └── tests.rs             # Capture/table unit tests (pure logic)
@@ -101,7 +101,7 @@ slate-md/
 | `src/close_flow.rs` | Close/quit decisions | Pure decision logic + quiet empty-state copy (decisions #9, #12) |
 | `src/scroll_sync.rs` | Split scroll sync | Fraction-axis mapping; `fraction` / `offset_for_fraction` are exact inverses |
 | `src/rendered.rs` | Inline edit splicing | `splice` replaces one block's byte range, leaving all other bytes untouched |
-| `src/keybindings.rs` | Pure keybinding core (issue #191) | `Binding`/`PresetId`/`Warning` model, 43-action catalog with a gpui-base inventory guard, Default/eclipse/emacs/vim preset tables, user > preset > built-in resolver (first-wins duplicates), `keybindings.toml` loader + `toml_edit` saver |
+| `src/keybindings.rs` | Pure keybinding core (issue #191) | `Binding`/`PresetId`/`Warning` model, 43-action catalog with a gpui-base inventory guard, Default/eclipse/emacs/vim preset tables, user > preset > built-in resolver (first-wins duplicates), `keybindings.toml` loader + `toml_edit` savers (`save_preset` #191, `save_bindings` explicit-save #201) |
 | `src/keymap_layer.rs` | Runtime keymap layer (issue #192) | Built-in keymap snapshot, `KeyBinding::load` dynamic construction, deterministic rebuild (built-ins → app → preset → user), warning merge order |
 | `src/surfaces.rs` | Math/Mermaid surfaces | merman + latex-rust on one worker thread; SHA-256 (kind, source) cache; no resubmit of failures |
 | `src/markdown.rs` | Parser facade | `parse` → `Block` tree; GFM = tables/strikethrough/task lists; alerts/footnotes/etc. skipped defensively |
