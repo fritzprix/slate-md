@@ -89,6 +89,12 @@ pub fn init(cx: &mut App) {
     SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot.clone());
     LAST.with(|slot| *slot.borrow_mut() = LastState { load, warnings });
     rebuild(cx);
+    // Issue #193 (keybindings M3): register the vim preset's keystroke
+    // interceptor. This is the single startup hook both `main.rs` and
+    // the headless `seed_in` mirror run, and the interceptor's C3
+    // guards make it inert unless the Vim preset is active — so an
+    // unconditional registration is safe for every preset.
+    crate::app::vim_mode::register(cx);
 }
 
 /// Apply `preset` live (the Settings preset-row path): update the stored

@@ -351,17 +351,18 @@ impl SlateApp {
         let invalid = self.settings_invalid.clone();
 
         // ----- Keybindings (issue #192, M2 / DESIGN C4) ---------------
-        // Three M2 preset rows (Default / eclipse / emacs — the Vim row
-        // lands in M3 with its modal implementation, so M2 ships no
-        // inert row). A click applies the preset live through the C2
-        // keymap layer and best-effort persists the selection. The
-        // path/warning rows follow the settings-invalid quiet-state
-        // idiom (muted `text_xs`, hidden warning rows when empty).
+        // The four preset rows (Default / eclipse / emacs / vim — the
+        // Vim row lands with its modal implementation, issue #193 M3).
+        // A click applies the preset live through the C2 keymap layer
+        // and best-effort persists the selection. The path/warning
+        // rows follow the settings-invalid quiet-state idiom (muted
+        // `text_xs`, hidden warning rows when empty).
         let mut keybinding_rows = Vec::new();
         for (preset, label) in [
             (PresetId::Default, "Default"),
             (PresetId::Eclipse, "Eclipse"),
             (PresetId::Emacs, "Emacs"),
+            (PresetId::Vim, "Vim"),
         ] {
             let row_entity = entity.clone();
             let active = self.keybinding_preset == preset;
@@ -466,18 +467,6 @@ impl SlateApp {
             .children(remote_rows)
             .child(settings_divider(&c))
             .child(settings_section(
-                "settings-section-keybindings",
-                "Keybindings",
-                "Editor shortcut presets, overrides, and file warnings.",
-                &c,
-            ))
-            .children(keybinding_rows)
-            .child(keybinding_path_row)
-            .child(open_file_row)
-            .child(reload_row)
-            .children(keybinding_warning_rows)
-            .child(settings_divider(&c))
-            .child(settings_section(
                 "settings-section-themes",
                 "Themes",
                 "Select a theme, or create and edit copies.",
@@ -492,6 +481,24 @@ impl SlateApp {
         if let Some(section) = github_section {
             panel = panel.child(section);
         }
+        // The Keybindings section sits last: the Themes rows above it are
+        // the ones the headless tests click, and their fold position must
+        // not shift when a milestone adds rows to the Keybindings section
+        // (issue #193 — CI proved the fold boundary is platform-metric
+        // dependent, so the click-heavy section keeps a stable spot).
+        panel = panel
+            .child(settings_divider(&c))
+            .child(settings_section(
+                "settings-section-keybindings",
+                "Keybindings",
+                "Editor shortcut presets, overrides, and file warnings.",
+                &c,
+            ))
+            .children(keybinding_rows)
+            .child(keybinding_path_row)
+            .child(open_file_row)
+            .child(reload_row)
+            .children(keybinding_warning_rows);
         if let Some(message) = message {
             panel = panel.child(
                 div()

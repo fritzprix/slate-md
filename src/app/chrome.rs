@@ -1,8 +1,8 @@
-use gpui::{
-    div, px, rgb, AnyElement, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Styled, Window,
-};
 use super::*;
+use gpui::{
+    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
+    px, rgb,
+};
 
 // ----- chrome colors (issue #80; design doc §3.3, §4.1, §6) ----------------
 //
@@ -151,7 +151,11 @@ impl SlateApp {
         // Issue #10: fold an open inline block edit into the buffer
         // before the dirty check so the confirmation sees it.
         self.commit_block_edit(window, cx);
-        match decide_close(CloseIntent::Quit, self.document.is_some(), self.is_dirty(cx)) {
+        match decide_close(
+            CloseIntent::Quit,
+            self.document.is_some(),
+            self.is_dirty(cx),
+        ) {
             CloseDecision::Proceed => cx.quit(),
             CloseDecision::Confirm(_) => {
                 self.pending_close = Some(PendingClose::Quit);
@@ -164,11 +168,7 @@ impl SlateApp {
     /// [`gpui::Window::on_window_should_close`]. Returning `false`
     /// interrupts the close so the dialog can ask about unsaved changes;
     /// the dialog's Save / Don't Save finishes the quit.
-    pub fn on_native_close_request(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn on_native_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Issue #10: fold an open inline block edit into the buffer
         // before the dirty check.
         self.commit_block_edit(window, cx);
@@ -286,8 +286,10 @@ impl SlateApp {
     /// source (issue #31) the gutter refresh reads.
     pub(crate) fn mode_bar(&self, variant: crate::theme::VariantKind) -> AnyElement {
         let c = self.theme_colors;
-        let buttons: Vec<AnyElement> =
-            ViewMode::ALL.iter().map(|mode| self.mode_button(*mode)).collect();
+        let buttons: Vec<AnyElement> = ViewMode::ALL
+            .iter()
+            .map(|mode| self.mode_button(*mode))
+            .collect();
         div()
             .id("mode-bar")
             .h(px(MODE_BAR_H))
@@ -416,11 +418,12 @@ impl SlateApp {
         if has_doc {
             button = button.cursor_pointer().text_color(rgb(c.ink));
             if !menu_open {
-                button = button
-                    .hover(|style| style.bg(rgb(c.hover_wash)))
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| this.toggle_pdf_menu(cx));
-                    });
+                button =
+                    button
+                        .hover(|style| style.bg(rgb(c.hover_wash)))
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.toggle_pdf_menu(cx));
+                        });
             }
         } else {
             button = button.text_color(rgb(c.muted));
@@ -557,7 +560,9 @@ impl SlateApp {
             // white — the built-in chrome accent is `#2563eb` in both
             // variants (design doc §4.1).
             .text_color(rgb(if active { 0xffffff } else { c.ink }))
-            .when(!active, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
+            .when(!active, |this| {
+                this.hover(|style| style.bg(rgb(c.hover_wash)))
+            })
             .child(div().child(mode.label()))
             .child(self.keycap(mode.keycap(), active))
             .on_click(move |_, window, cx| {
@@ -634,6 +639,26 @@ impl SlateApp {
                             .rounded_full()
                             .flex_shrink_0()
                             .bg(rgb(DIRTY_AMBER)),
+                    );
+                }
+                // Issue #193 (keybindings M3, DESIGN D9): the vim mode
+                // chip sits next to the filename/dirty dot and shows
+                // only while the modal vim mode is live (the Vim
+                // preset + document open + editor focused + no
+                // overlay) — `vim_mode::sync` recomputes it every
+                // frame.
+                if let Some(label) = vim_mode::chip_mode() {
+                    bar = bar.child(
+                        div()
+                            .id("vim-mode-chip")
+                            .debug_selector(|| "vim-mode-chip".to_string())
+                            .flex_shrink_0()
+                            .px(px(4.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(c.hairline))
+                            .text_color(rgb(c.muted))
+                            .child(label),
                     );
                 }
                 bar.into_any_element()
@@ -713,12 +738,12 @@ impl SlateApp {
                     // Issue #80 item 4: the primary button's white text
                     // on the accent fill stays white.
                     .text_color(rgb(if primary { 0xffffff } else { c.ink }))
-                    .when(!primary, |this| this.hover(|style| style.bg(rgb(c.hover_wash))))
+                    .when(!primary, |this| {
+                        this.hover(|style| style.bg(rgb(c.hover_wash)))
+                    })
                     .child(label)
                     .on_click(move |_, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.on_dialog_choice(choice, window, cx)
-                        })
+                        entity.update(cx, |this, cx| this.on_dialog_choice(choice, window, cx))
                     })
                     .into_any_element()
             };
