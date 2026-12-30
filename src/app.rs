@@ -91,6 +91,7 @@ mod folder_menu;
 mod github_install;
 #[cfg(test)]
 mod headless_tests;
+pub(crate) mod keybinding_table;
 mod panes;
 mod pdf_flow;
 mod pdf_menu;
@@ -210,6 +211,14 @@ pub struct SlateApp {
     /// open. Deliberately not persisted — like the explorer toggle
     /// (issue #99), the restart state stays minimal.
     settings_open: bool,
+    /// Issue #200 (M2, DESIGN §5.2): the inline keybinding capture
+    /// state — which action's key cell is `Recording…`, the inline
+    /// conflict hint while recording, and the live search filter over
+    /// action names (+ its input entity).
+    keybinding_capture: crate::keybinding_editor::CaptureState,
+    keybinding_capture_hint: Option<String>,
+    keybinding_search: String,
+    keybinding_search_input: Option<Entity<InputState>>,
     /// Issue #100: the user themes scanned when the panel last opened
     /// (the picker's rescan, `theme_menu.rs`); refreshed on every open
     /// so a freshly imported theme shows without a restart.
@@ -547,6 +556,10 @@ impl SlateApp {
             // Issue #100: the Settings panel starts closed; its theme
             // list fills on the first open.
             settings_open: false,
+            keybinding_capture: crate::keybinding_editor::CaptureState::default(),
+            keybinding_capture_hint: None,
+            keybinding_search: String::new(),
+            keybinding_search_input: None,
             settings_themes: Vec::new(),
             settings_invalid: Vec::new(),
             settings_message: None,
@@ -815,6 +828,14 @@ impl SlateApp {
     // ----- actions -------------------------------------------------------
 
     pub(crate) fn on_save(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        // Issue #200 (DESIGN §5.2): while a keybinding cell records,
+        // Ctrl-S must never save the Markdown document by accident.
+        // Review G2: the guard only applies while the Settings overlay
+        // is open — a stale recording state must never silently swallow
+        // document saves once Settings has closed.
+        if self.keybinding_capture.recording().is_some() && self.settings_open {
+            return;
+        }
         // Issue #10: ⌘S during an inline block edit saves the spliced
         // source, so fold the open edit into the buffer first.
         self.commit_block_edit(window, cx);
@@ -922,6 +943,13 @@ impl SlateApp {
             {
                 self.close_customizer_popover(cx);
             }
+            return;
+        }
+        // Issue #200 (M2, DESIGN §5.2): an in-flight keybinding capture
+        // cancels on Escape before the Settings overlay closes — one
+        // Escape cancels the capture, a second closes the overlay.
+        if self.keybinding_capture.recording().is_some() {
+            self.cancel_keybinding_capture(cx);
             return;
         }
         if self.settings_open {
@@ -1507,6 +1535,9 @@ impl Render for SlateApp {
         // on a document swap, and computes the document-top-bar mode
         // chip state (DESIGN D9) that `doc_bar` renders.
         vim_mode::sync(self, window, cx);
+        // Issue #200 (keybindings M2): per-frame capture-interceptor
+        // snapshot — same entity-slot pattern as the vim interceptor.
+        keybinding_table::sync(self, cx);
         // Issue #80: refresh the resolved chrome colors before any
         // builder reads them — every frame, from the one theme source
         // (the gpui-component mode). Repaint contract: a variant switch
@@ -1733,6 +1764,11 @@ impl Render for SlateApp {
             .min_h_0()
             .child(body);
         if self.settings_open && self.theme_customizer.is_none() {
+            // Issue #200 (M2): the keybinding search input needs the
+            // window — create it lazily on the first Settings render.
+            if self.keybinding_search_input.is_none() {
+                self.open_keybinding_search(window, cx);
+            }
             body_wrap = body_wrap.child(self.settings_overlay(window, cx));
         }
         root = root.child(body_wrap.into_any_element());
