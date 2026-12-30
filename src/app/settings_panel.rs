@@ -108,6 +108,11 @@ impl SlateApp {
         }
         if self.settings_open {
             self.settings_focus_return = self.document.is_some();
+            // Review G2: an in-flight keybinding capture must not
+            // outlive the overlay — a stale Recording state would
+            // otherwise silently block Ctrl-S after Settings closes
+            // and repaint its row highlight on the next open.
+            self.cancel_keybinding_capture(cx);
         }
         self.settings_open = false;
         self.settings_focus_pending = false;
@@ -149,6 +154,13 @@ impl SlateApp {
     /// toast), and refreshes the warnings row.
     pub(crate) fn select_keybinding_preset(&mut self, preset: PresetId, cx: &mut Context<Self>) {
         self.keybinding_preset = preset;
+        // Review G2: under Vim the rows are read-only and the capture
+        // interceptor goes idle, so an in-flight recording would freeze
+        // (stale row highlight + the Ctrl-S recording guard). Cancel it
+        // when switching to Vim.
+        if preset == PresetId::Vim {
+            self.cancel_keybinding_capture(cx);
+        }
         keymap_layer::set_preset(preset, cx);
         self.keybinding_warnings = keymap_layer::active_warnings();
         if let Some(dir) = recent::config_dir() {
@@ -486,6 +498,15 @@ impl SlateApp {
             })
             .collect();
 
+        // Issue #200 (M2, DESIGN §5.2): the effective binding table —
+        // search filter, Vim read-only banner, per-row capture and
+        // Restore — sits in the Keybindings tab between the header
+        // (preset selector + Open file + Reload) and the footer (config
+        // path + warnings). The search input entity is created lazily
+        // in `app.rs`'s render (it needs the window).
+        let keybinding_table_elements =
+            crate::app::keybinding_table::keybinding_table_elements(self, &entity, &c);
+
         // ----- Tab panes (issue #199) ----------------------------------
         // Only the active tab's rows are laid out; every probe ID keeps
         // its rail-era name so the headless suite's row-level assertions
@@ -528,9 +549,10 @@ impl SlateApp {
                     &c,
                 ));
                 pane.extend(keybinding_rows);
-                pane.push(keybinding_path_row);
                 pane.push(open_file_row);
                 pane.push(reload_row);
+                pane.extend(keybinding_table_elements);
+                pane.push(keybinding_path_row);
                 pane.extend(keybinding_warning_rows);
             }
             SettingsTab::FilesImport => {

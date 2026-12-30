@@ -54,6 +54,11 @@ struct LastState {
     /// File-level warnings plus the resolver's duplicate warnings for
     /// the current preset — what the Settings warnings row renders.
     warnings: Vec<Warning>,
+    /// Issue #200 (M2, Decision 3): the in-memory user-override draft
+    /// the Settings keybinding table edits live. Seeded from the load
+    /// and reset by [`reload`]; disk persistence is #201, so this slot
+    /// is the only place unsaved rebinding edits live.
+    draft: Vec<Binding>,
 }
 
 thread_local! {
@@ -87,7 +92,14 @@ pub fn init(cx: &mut App) {
     let builtins = snapshot_to_pure(&snapshot);
     let warnings = merged_warnings(&load.warnings, &builtins, load.preset, &load.user_bindings);
     SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot.clone());
-    LAST.with(|slot| *slot.borrow_mut() = LastState { load, warnings });
+    let draft = load.user_bindings.clone();
+    LAST.with(|slot| {
+        *slot.borrow_mut() = LastState {
+            load,
+            warnings,
+            draft,
+        }
+    });
     rebuild(cx);
     // Issue #193 (keybindings M3): register the vim preset's keystroke
     // interceptor. This is the single startup hook both `main.rs` and
@@ -95,6 +107,7 @@ pub fn init(cx: &mut App) {
     // guards make it inert unless the Vim preset is active — so an
     // unconditional registration is safe for every preset.
     crate::app::vim_mode::register(cx);
+    crate::app::keybinding_table::register(cx);
 }
 
 /// Apply `preset` live (the Settings preset-row path): update the stored
@@ -110,9 +123,9 @@ pub fn set_preset(preset: PresetId, cx: &mut App) {
             &last.load.warnings,
             &builtins,
             preset,
-            &last.load.user_bindings,
+            &last.draft,
         );
-        last.load.user_bindings.clone()
+        last.draft.clone()
     });
     rebuild_with(cx, preset, &user);
 }
@@ -126,7 +139,13 @@ pub fn reload(cx: &mut App) {
     let builtins = snapshot_to_pure(&SNAPSHOT.with(|slot| slot.borrow().clone()));
     let warnings = merged_warnings(&load.warnings, &builtins, load.preset, &load.user_bindings);
     let (preset, user) = (load.preset, load.user_bindings.clone());
-    LAST.with(|slot| *slot.borrow_mut() = LastState { load, warnings });
+    LAST.with(|slot| {
+        *slot.borrow_mut() = LastState {
+            load,
+            warnings,
+            draft: user.clone(),
+        }
+    });
     rebuild_with(cx, preset, &user);
 }
 
@@ -142,11 +161,87 @@ pub fn active_warnings() -> Vec<Warning> {
     LAST.with(|slot| slot.borrow().warnings.clone())
 }
 
+/// Issue #200 (M2, Decision 3): the in-memory user-override draft the
+/// Settings keybinding table edits live — never the file contents
+/// (persistence is #201).
+pub fn active_user_bindings() -> Vec<Binding> {
+    LAST.with(|slot| slot.borrow().draft.clone())
+}
+
+/// Replace the in-memory user draft and rebuild live (the capture /
+/// Restore path): warnings are recomputed against the new draft so the
+/// Settings footer count stays truthful.
+pub fn set_user_bindings(user: Vec<Binding>, cx: &mut App) {
+    let preset = active_preset();
+    LAST.with(|slot| {
+        let mut last = slot.borrow_mut();
+        last.draft = user.clone();
+        let builtins = snapshot_to_pure(&SNAPSHOT.with(|s| s.borrow().clone()));
+        last.warnings = merged_warnings(&last.load.warnings, &builtins, preset, &user);
+    });
+    rebuild_with(cx, preset, &user);
+}
+
+/// One captured chord → the draft (+ live rebuild). The Settings
+/// capture path's single write entry point.
+pub fn apply_user_binding(action: &str, keys: &str, cx: &mut App) {
+    let mut user = active_user_bindings();
+    crate::keybinding_editor::apply_capture(&mut user, action, keys);
+    set_user_bindings(user, cx);
+}
+
+/// Per-action Restore → drop the action's user overrides (+ live
+/// rebuild); the resolver falls back to preset / built-in.
+pub fn restore_user_bindings(action: &str, cx: &mut App) {
+    let mut user = active_user_bindings();
+    crate::keybinding_editor::restore_action(&mut user, action);
+    set_user_bindings(user, cx);
+}
+
+/// The effective binding table the Settings table renders (issue #200
+/// scope: one row per catalog action with effective chords + sources).
+pub fn effective_rows() -> Vec<crate::keybinding_editor::EffectiveRow> {
+    let builtins = snapshot_to_pure(&SNAPSHOT.with(|slot| slot.borrow().clone()));
+    crate::keybinding_editor::effective_table(
+        &builtins,
+        active_preset(),
+        &active_user_bindings(),
+    )
+}
+
+/// The app-level global chords (registered outside every key context)
+/// the editor map can never override — the capture conflict check's
+/// reserved list (`ctrl-s` / `cmd-s` / `escape` …), as
+/// `(keys, action label)` pairs.
+pub fn reserved_app_chords() -> Vec<(String, String)> {
+    SNAPSHOT
+        .with(|slot| {
+            slot.borrow()
+                .iter()
+                .filter_map(|binding| {
+                    if binding.predicate().is_some() {
+                        return None;
+                    }
+                    let keys = binding
+                        .keystrokes()
+                        .iter()
+                        .map(|keystroke| keystroke_to_string(keystroke.inner()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    Some((keys, strip_namespace(binding.action().name()).to_string()))
+                })
+                .collect()
+        })
+}
+
 /// `clear_key_bindings()` + re-register *snapshot → preset → user*.
 fn rebuild(cx: &mut App) {
     let (preset, user) = LAST.with(|slot| {
         let last = slot.borrow();
-        (last.load.preset, last.load.user_bindings.clone())
+        (last.load.preset, last.draft.clone())
     });
     rebuild_with(cx, preset, &user);
 }
@@ -249,8 +344,10 @@ fn snapshot_to_pure(snapshot: &[KeyBinding]) -> Vec<Binding> {
 /// Re-serialize a [`Keystroke`] into gpui parse syntax (`"ctrl-k"`,
 /// `"cmd-left"`): the modifier run in the canonical order gpui's parser
 /// accepts (`ctrl`/`alt`/`shift`/`fn`/`cmd`), then the key. `Keystroke`
-/// has no `Display` in 0.3.0, hence the explicit form.
-fn keystroke_to_string(keystroke: &Keystroke) -> String {
+/// has no `Display` in 0.3.0, hence the explicit form. `pub(crate)`:
+/// the issue #200 capture UI serializes intercepted keystrokes with
+/// the same canonical form.
+pub(crate) fn keystroke_to_string(keystroke: &Keystroke) -> String {
     let mut out = String::new();
     if keystroke.modifiers.control {
         out.push_str("ctrl-");
