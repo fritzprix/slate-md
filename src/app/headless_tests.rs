@@ -11827,3 +11827,107 @@ fn vim_escape_closes_open_search_panel(cx: &mut TestAppContext) {
     );
     cleanup_temp_md(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #213 review G1 — the search close must not run alongside a
+// higher-priority overlay: one Escape dismisses only the topmost layer.
+// ---------------------------------------------------------------------------
+
+/// Issue #213 review G1: Settings open over an open search panel (clean
+/// draft) — the Escape closes Settings, and the search panel survives
+/// for the next one. The pre-fix tail of `on_cancel_menu` ran the search
+/// close unconditionally after the Settings/menu sweep (none of them
+/// early-return), closing the panel and stealing focus to the editor
+/// while the higher-priority overlay was still being dismissed.
+#[gpui::test]
+fn escape_with_settings_open_keeps_search_panel(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = write_temp_md("search-escape-settings.md", "alpha beta alpha\n");
+    open_file(&app, &mut cx, &path);
+    focus_editor(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+
+    open_editor_search(&app, &mut cx);
+    open_settings(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+    assert!(editor_search_open(&app, &mut cx), "precondition: panel open");
+    assert!(settings_open(&app, cx), "precondition: Settings open");
+    assert!(
+        !cx.update(|_, _| crate::keymap_layer::is_dirty()),
+        "precondition: clean draft — Escape closes Settings directly"
+    );
+
+    // The action `escape` resolves to in production (the keymap path
+    // itself is covered by `escape_closes_editor_search_session`).
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, &mut cx);
+
+    assert!(!settings_open(&app, cx), "Escape closes Settings");
+    assert!(
+        editor_search_open(&app, &mut cx),
+        "G1: the search panel survives the Settings dismissal"
+    );
+    cleanup_temp_md(&path);
+}
+
+/// Issue #213 review G1 (dirty-draft arm): when the close is guarded,
+/// `request_close_settings` keeps Settings open behind the Save /
+/// Discard prompt — Settings still consumed the Escape, so the search
+/// panel must survive too. Discarding then closes Settings; the panel
+/// is still open for the next (unburdened) Escape.
+#[gpui::test]
+fn escape_dirty_settings_prompt_keeps_search_panel(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = write_temp_md("search-escape-dirty.md", "alpha beta alpha\n");
+    open_file(&app, &mut cx, &path);
+    focus_editor(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+
+    open_editor_search(&app, &mut cx);
+    // Dirty the keybinding draft without the capture UI — the same
+    // draft write the capture path performs.
+    cx.update(|_, app_cx| crate::keymap_layer::apply_user_binding("Copy", "ctrl-k", app_cx));
+    open_settings(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+    assert!(editor_search_open(&app, &mut cx), "precondition: panel open");
+    assert!(settings_open(&app, cx), "precondition: Settings open");
+    assert!(
+        cx.update(|_, _| crate::keymap_layer::is_dirty()),
+        "precondition: dirty draft — the close prompts"
+    );
+
+    cx.dispatch_action(CancelMenu);
+    cx.run_until_parked();
+    draw_frame(&app, &mut cx);
+
+    assert!(settings_open(&app, cx), "the dirty close is guarded");
+    cx.update(|_, app_cx| {
+        assert!(
+            app.read(app_cx).keybinding_prompt.is_some(),
+            "the Save / Discard prompt is up"
+        );
+    });
+    assert!(
+        editor_search_open(&app, &mut cx),
+        "G1: the search panel survives the guarded close"
+    );
+
+    // Discard resolves the guard and closes Settings; the panel is
+    // still open — a clean Escape (no higher overlay) then closes it.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell.resolve_keybinding_prompt(false, shell_cx)
+        })
+    });
+    cx.run_until_parked();
+    draw_frame(&app, &mut cx);
+    assert!(!settings_open(&app, cx), "Discard then closes Settings");
+    assert!(
+        editor_search_open(&app, &mut cx),
+        "the panel survives the whole Settings episode"
+    );
+    cleanup_temp_md(&path);
+}
