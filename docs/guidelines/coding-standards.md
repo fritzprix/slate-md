@@ -10,6 +10,7 @@
 - **Formatting**: rustfmt defaults — no `rustfmt.toml` in repo. Run `cargo fmt` before committing.
 - **Linting**: no clippy config in repo; CI runs `cargo check` + `cargo test` only. `cargo clippy` is a recommended local pre-push gate.
 - **Module layout**: one concern per module. When a top-level module grows, split it into `foo.rs` + `foo/` submodules with a colocated `foo/tests.rs` (pattern established by issues #26–#29).
+- **File size limit (gatekeeper rubric)**: no single source file may reach **1000 LOC or more** (`>= 1000` lines). Any PR that adds a source file with `>= 1000` LOC, grows a file to `>= 1000` LOC, or leaves a touched source file at `>= 1000` LOC is a gatekeeper finding — split it into submodules per `docs/guidelines/workflows.md`.
 - **Testing**: unit tests colocated as a `tests.rs` sibling wired with `#[cfg(test)]` (no `tests/` integration dir yet). Pure-logic modules must be covered; GPUI view code is validated through the pure helpers it wires.
 - **Comment style**: English.
   - Top-level modules keep a `//!` doc comment recording **which issue(s)/decision(s)** shaped them — update it when behavior changes.

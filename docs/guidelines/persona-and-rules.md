@@ -19,7 +19,7 @@
 
 High-priority explicit directives provided by the user for this workspace:
 
-1. *(No explicit chat directives recorded yet — when the user gives one, append it here verbatim and sync the summary in `agents.md`.)*
+1. **Gatekeeper rubric — no file ≥ 1000 LOC**: prohibit any single source file from reaching 1000 LOC or more; flag violations as a gatekeeper finding requiring module splitting.
 
 ### De-facto conventions observed in the repo (treat as binding)
 
@@ -49,6 +49,7 @@ Things the agent MUST NOT do under any circumstances:
 8. **No panics in UI paths**: GPUI panics when laying out text in a missing font family — probe families via `TextSystem::resolve_font` first (see `markdown_render.rs` typography notes).
 9. **No render churn**: do not resubmit a failed render surface within a session (deterministic-cache philosophy, issues #4/#5).
 10. **Do not fabricate design-doc content**: the design doc, decision log, and mockups are external references cited from code; if they are unavailable, say so instead of inventing §/decision text.
+11. **No source file ≥ 1000 LOC**: never introduce or leave a touched source file at 1000 lines or more (enforced in the gatekeeper review rubric — split into submodules).
 
 ---
 
