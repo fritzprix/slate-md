@@ -504,7 +504,29 @@ impl X11Connection {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+        // Issue #202 (vendored): resolve the XIM server name from XMODIFIERS
+        // first (supporting colon-separated lists and honoring `@im=none`),
+        // and fall back to the X11 root window's `XIM_SERVERS` property when
+        // `XMODIFIERS` is unset — e.g. when launched from a terminal/IDE that
+        // did not inherit desktop-session IM environment variables.
+        let xmodifiers = std::env::var("XMODIFIERS").ok();
+        let xim_server = match parse_xmodifiers(xmodifiers.as_deref()) {
+            XimEnvSelection::Server(name) => Some(name.to_string()),
+            XimEnvSelection::Disabled => None,
+            XimEnvSelection::Unset => discover_xim_server_from_root(&xcb_connection, x_root_index),
+        };
+        let ximc = match xim_server.as_deref() {
+            Some(im_name) => {
+                match X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, Some(im_name)) {
+                    Ok(client) => Some(client),
+                    Err(err) => {
+                        log::warn!("X11: failed to initialize XIM client for `{im_name}`: {err}");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let xim_handler = if ximc.is_some() {
             Some(XimHandler::new())
         } else {
@@ -861,7 +883,7 @@ impl X11Client {
             return;
         }
 
-        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
             return;
         };
         let mut ic_attributes = ximc
@@ -893,10 +915,37 @@ impl X11Client {
                     });
             }
         }
-        ximc.create_ic(xim_handler.im_id, ic_attributes.build())
-            .ok();
+        let ic_attributes = ic_attributes.build();
+        // Issue #202 (vendored): reuse the existing IC when focus returns to
+        // the same X11 window (calling `set_ic_values` + `set_focus`) instead
+        // of leaking a new IC and resetting per-IC IM state (fcitx5 with
+        // ShareInputState=No) on every FocusIn. Only recreate when the IC was
+        // initially created with `window == 0` or focus moved to another window.
+        if xim_handler.ic_id != 0 && xim_handler.ic_window == xim_handler.window {
+            ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
+                .ok();
+            ximc.set_focus(xim_handler.im_id, xim_handler.ic_id).ok();
+        } else {
+            if xim_handler.ic_id != 0 {
+                ximc.destroy_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+            }
+            xim_handler.ic_window = xim_handler.window;
+            ximc.create_ic(xim_handler.im_id, ic_attributes).ok();
+        }
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
+    }
+
+    pub fn disable_ime(&self) {
+        let mut state = self.0.borrow_mut();
+        if let Some(mut ximc) = state.ximc.take() {
+            if let Some(xim_handler) = state.xim_handler.as_ref() {
+                if xim_handler.connected && xim_handler.ic_id != 0 {
+                    ximc.unset_focus(xim_handler.im_id, xim_handler.ic_id).ok();
+                }
+            }
+            state.ximc = Some(ximc);
+        }
     }
 
     pub fn reset_ime(&self) {
@@ -1129,6 +1178,7 @@ impl X11Client {
                 state.restore_cursor_after_hide();
                 drop(state);
                 self.reset_ime();
+                self.disable_ime();
                 window.handle_ime_delete();
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
@@ -3282,4 +3332,119 @@ pub fn is_fatal_xim_error(err: &xim::ClientError) -> bool {
         err,
         xim::ClientError::NoXimServer | xim::ClientError::UnsupportedTransport
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum XimEnvSelection<'a> {
+    Server(&'a str),
+    Disabled,
+    Unset,
+}
+
+fn parse_xmodifiers(value: Option<&str>) -> XimEnvSelection<'_> {
+    let Some(raw) = value else {
+        return XimEnvSelection::Unset;
+    };
+    let mut saw_none = false;
+    for part in raw.split(':') {
+        let Some(name) = part.trim().strip_prefix("@im=") else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("none") {
+            saw_none = true;
+        } else {
+            return XimEnvSelection::Server(name);
+        }
+    }
+    if saw_none {
+        XimEnvSelection::Disabled
+    } else {
+        XimEnvSelection::Unset
+    }
+}
+
+fn discover_xim_server_from_root(conn: &XCBConnection, screen_num: usize) -> Option<String> {
+    let screen = conn.setup().roots.get(screen_num)?;
+    let xim_servers_atom = conn
+        .intern_atom(false, b"XIM_SERVERS")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    let reply = conn
+        .get_property(
+            false,
+            screen.root,
+            xim_servers_atom,
+            AtomEnum::ATOM,
+            0,
+            u32::MAX,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.type_ != u32::from(AtomEnum::ATOM) || reply.format != 32 {
+        return None;
+    }
+    for server_atom in reply.value32()? {
+        let owner = conn
+            .get_selection_owner(server_atom)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|r| r.owner)
+            .unwrap_or(0);
+        if owner == 0 {
+            continue;
+        }
+        let Ok(name_reply) = conn.get_atom_name(server_atom).and_then(|c| Ok(c.reply())) else {
+            continue;
+        };
+        let Ok(name_reply) = name_reply else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&name_reply.name) else {
+            continue;
+        };
+        if let Some(server) = name.strip_prefix("@server=") {
+            let server = server.trim();
+            if !server.is_empty() && !server.eq_ignore_ascii_case("none") {
+                log::info!("X11: XMODIFIERS unset; discovered XIM server `{server}` from XIM_SERVERS");
+                return Some(server.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod xim_env_tests {
+    use super::{XimEnvSelection, parse_xmodifiers};
+
+    #[test]
+    fn parse_xmodifiers_handles_standard_and_edge_cases() {
+        assert_eq!(parse_xmodifiers(None), XimEnvSelection::Unset);
+        assert_eq!(parse_xmodifiers(Some("")), XimEnvSelection::Unset);
+        assert_eq!(parse_xmodifiers(Some("@im=")), XimEnvSelection::Unset);
+        assert_eq!(parse_xmodifiers(Some("fcitx")), XimEnvSelection::Unset);
+        assert_eq!(
+            parse_xmodifiers(Some("@im=fcitx")),
+            XimEnvSelection::Server("fcitx")
+        );
+        assert_eq!(
+            parse_xmodifiers(Some("@im=none:@im=ibus")),
+            XimEnvSelection::Server("ibus")
+        );
+        assert_eq!(
+            parse_xmodifiers(Some("@im=none")),
+            XimEnvSelection::Disabled
+        );
+        assert_eq!(
+            parse_xmodifiers(Some("@im=NONE")),
+            XimEnvSelection::Disabled
+        );
+    }
 }
