@@ -1,0 +1,1 @@
+[2026-12-30T23:49:43Z WARN  gpui::text_system] failed to load font Font { family: "gpui-kit-font-that-is-not-installed", features: FontFeatures, fallbacks: None, weight: FontWeight(400.0), style: Normal }: requested font family contains no font matching the other parameters: no font found

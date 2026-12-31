@@ -59,6 +59,13 @@ two-face = { version = "0.4.5", default-features = false, features = [
 # syntect pin above.
 sha2 = "0.10"
 
+# Issue #203: the `log` facade subscriber so `RUST_LOG` diagnostics
+# from gpui / gpui_platform_linux / zed-xim / gpui-component reach
+# stderr. Pure Rust (is-terminal + humantime), toolchain-free rule
+# holds; `main` initializes it with a `warn` default so normal launches
+# stay quiet.
+env_logger = "0.11"
+
 # Issue #5: pure-Rust LaTeX math renderer (parse → TeX-faithful layout
 # → PNG via tiny-skia) with the STIX Two Math font embedded, so math
 # renders offline with no system TeX and no C toolchain. The `png`

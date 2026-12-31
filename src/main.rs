@@ -82,6 +82,14 @@ actions!(
 );
 
 fn main() {
+    // Issue #203: install the `log` subscriber before anything logs —
+    // gpui, gpui_platform_linux, zed-xim, and gpui-component all write
+    // through the `log` facade, and without a subscriber their IME /
+    // font / XIM diagnostics are dropped even under `RUST_LOG`. The
+    // default filter is `warn`, so a normal launch stays quiet; any
+    // `RUST_LOG` value (e.g. `RUST_LOG=info` or
+    // `RUST_LOG=zed_xim=debug,gpui_platform_linux=debug`) overrides it.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     // Issue #117: CLI parsing runs before GPUI starts — `--help`,
     // `--version` and invalid paths exit here without opening a window;
     // only a validated `Run` action reaches `application()`.
