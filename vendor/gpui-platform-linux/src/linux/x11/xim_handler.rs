@@ -14,6 +14,7 @@ pub struct XimHandler {
     pub ic_id: u16,
     pub connected: bool,
     pub window: xproto::Window,
+    pub ic_window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
 }
 
@@ -24,6 +25,7 @@ impl XimHandler {
             ic_id: Default::default(),
             connected: false,
             window: Default::default(),
+            ic_window: Default::default(),
             last_callback_event: None,
         }
     }
@@ -46,6 +48,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         input_method_id: u16,
         _attributes: AHashMap<AttributeName, Vec<u8>>,
     ) -> Result<(), ClientError> {
+        self.ic_window = self.window;
         let ic_attributes = client
             .build_ic_attributes()
             .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
@@ -57,12 +60,18 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
 
     fn handle_create_ic(
         &mut self,
-        _client: &mut C,
-        _input_method_id: u16,
+        client: &mut C,
+        input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
         self.connected = true;
         self.ic_id = input_context_id;
+        // Focus the newly created IC if a client window is already focused so
+        // IM servers (e.g. fcitx5) attach their active input state and tray
+        // indicator to this window immediately.
+        if self.window != 0 {
+            client.set_focus(input_method_id, input_context_id)?;
+        }
         Ok(())
     }
 

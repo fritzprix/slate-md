@@ -274,6 +274,12 @@ assets = [
 #      errors (`NoXimServer` / `UnsupportedTransport`); protocol-level
 #      errors (`XimError`, `ReadProtocol`, `InvalidReply`) keep it alive
 #      instead of disabling the IME for the rest of the process lifetime.
+#   3. XIM server resolution parses colon-separated `XMODIFIERS` (honoring
+#      `@im=none`) and falls back to the X11 root window's `XIM_SERVERS`
+#      property when `XMODIFIERS` is unset (e.g. terminal/IDE launches).
+#   4. `handle_create_ic` and `enable_ime` call `set_focus` (reusing the
+#      existing IC for the same window instead of leaking/resetting per-IC
+#      state on every `FocusIn`), and `FocusOut` calls `unset_focus`.
 # Upstream tracking: zed-industries/gpui. To update: re-copy the crate from
 # the registry over `vendor/gpui-platform-linux/` (keep `Cargo.toml`,
 # `Cargo.toml.orig`, `LICENSE-APACHE`, `src/`), re-apply the marked hunks,
