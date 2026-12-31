@@ -244,6 +244,11 @@ pub struct SlateApp {
     /// closes: the editor focus is restored so the vim chip guard (and
     /// ordinary editing) resume exactly as before the overlay.
     settings_focus_return: bool,
+    /// Issue #205: the XIM/XMODIFIERS environment diagnostic —
+    /// refreshed on every `open_settings`, rendered as a quiet warning
+    /// row in the General tab. `None` on every non-X11 shape and on a
+    /// properly configured X11 session.
+    ime_env_warning: Option<String>,
     /// Issue #192 (M2, C4): the active keybindings preset — seeded from
     /// the startup `keybindings.toml` load (`keymap_layer::init` runs
     /// before the window opens, in `main.rs` and the test seed alike);
@@ -566,6 +571,10 @@ impl SlateApp {
             settings_tab: settings_panel::SettingsTab::General,
             settings_focus_pending: false,
             settings_focus_return: false,
+            // Issue #205: the XIM environment diagnostic — refreshed
+            // by `open_settings` (seeded empty; nothing renders until
+            // an X11 session without a valid XMODIFIERS opens it).
+            ime_env_warning: None,
             // Issue #192 (M2, C2): mirror the keymap layer's startup
             // state — `keymap_layer::init` ran before the window opened
             // (main.rs; the headless seed mirrors it), so these fields

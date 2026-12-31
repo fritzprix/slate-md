@@ -92,6 +92,10 @@ impl SlateApp {
         self.settings_open = true;
         self.settings_focus_pending = true;
         self.refresh_settings_lists();
+        // Issue #205: refresh the XIM/XMODIFIERS environment
+        // diagnostic on every open — cheap, and the launch environment
+        // can change between opens (terminals, SSH sessions).
+        self.ime_env_warning = crate::ime_env::xim_env_warning(&|name| std::env::var(name).ok());
         cx.notify();
     }
 
@@ -530,6 +534,25 @@ impl SlateApp {
                     &c,
                 ));
                 pane.extend(remote_rows);
+                // Issue #205: the XIM/XMODIFIERS environment
+                // diagnostic — a quiet-state row (muted `text_xs`,
+                // absent on Wayland/macOS/Windows and on a properly
+                // configured X11 session), the same idiom as the
+                // Keybindings tab's warning rows.
+                if let Some(warning) = self.ime_env_warning.as_ref() {
+                    let selector = "settings-ime-warning".to_string();
+                    pane.push(
+                        div()
+                            .id(selector.clone())
+                            .debug_selector(move || selector.clone())
+                            .px_2()
+                            .py(px(1.))
+                            .text_xs()
+                            .text_color(rgb(c.muted))
+                            .child(warning.clone())
+                            .into_any_element(),
+                    );
+                }
             }
             SettingsTab::Appearance => {
                 pane.push(settings_section(

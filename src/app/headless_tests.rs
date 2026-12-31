@@ -3074,6 +3074,45 @@ fn settings_overlay_scrim_click_closes(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("settings-overlay").is_none());
 }
 
+/// Issue #205: the XIM environment diagnostic surfaces as a muted row
+/// (`settings-ime-warning`) in the General tab — the surfacing path;
+/// the environment detection itself is covered by the pure unit tests
+/// in `src/ime_env.rs`. The field is set directly (not through the
+/// process env) so the test never depends on the CI machine's session
+/// type.
+#[gpui::test]
+fn settings_renders_the_ime_env_warning_row(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+
+    open_settings(&app, cx);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    // The quiet state renders no row.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, _| shell.ime_env_warning = None);
+    });
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("settings-ime-warning").is_none(),
+        "a None diagnostic renders no row"
+    );
+
+    // A present warning renders its row in the General tab.
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, _| {
+            shell.ime_env_warning = Some("XMODIFIERS probe warning".to_string());
+        });
+    });
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("settings-ime-warning").is_some(),
+        "the diagnostic row renders in the General tab"
+    );
+}
+
 /// Issue #100 item 5: a Reading width row in the panel changes the
 /// rendered column at once — and persists through the issue #97
 /// setter (`ui-state.toml`).

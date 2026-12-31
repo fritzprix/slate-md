@@ -30,6 +30,7 @@ mod editor_theme;
 mod explorer_search;
 mod fs_ops;
 mod image_surface;
+mod ime_env;
 mod keybinding_editor;
 mod keybindings;
 mod keymap_layer;
