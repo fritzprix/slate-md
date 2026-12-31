@@ -19,6 +19,7 @@ use std::{fmt, time::Duration};
 use crate::theme::Theme;
 use crate::theme_manage::THEME_FILE_SUFFIX;
 
+#[cfg(test)]
 mod tests;
 mod transport;
 

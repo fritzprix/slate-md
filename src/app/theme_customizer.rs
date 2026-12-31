@@ -62,4 +62,6 @@ pub(crate) use helpers::{open_path_with_default_app, sha256_hex};
 #[cfg(test)]
 pub(crate) use helpers::{clear_recorded_opens, recorded_opens};
 
-pub(crate) use state::{ActivePicker, ColorBlock, CustomizerSection, CustomizerState};
+pub(crate) use state::CustomizerState;
+#[cfg(test)]
+pub(crate) use state::{ActivePicker, ColorBlock, CustomizerSection};

@@ -4,7 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # `chore/release-warning-cleanup` = temporary stacked base for #252
+    # (worker-loop SKILL.md "CI must exist for the stacked base"); remove
+    # once the stack lands.
+    branches: [main, chore/release-warning-cleanup]
 
 env:
   CARGO_TERM_COLOR: always
