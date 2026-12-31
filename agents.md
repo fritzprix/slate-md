@@ -56,7 +56,8 @@ When working on specific tasks, read only the relevant guide file to preserve co
 | `src/keybindings.rs` | Pure keybinding core: binding model, 43-action catalog, Default/eclipse/emacs/vim presets, resolver, portable `keybindings.toml` loader/saver + `save_bindings` explicit-save round-trip (M1 #191 / M3 #201) | [SPEC](docs/features/keybindings/SPEC.md) · [DESIGN](docs/features/keybindings/DESIGN.md) · [MILESTONES](docs/features/keybindings/MILESTONES.md) |
 | `src/keybinding_editor.rs` | Pure effective-binding table + inline capture state machine: conflict block (Decision 4), modifier-only filter, draft capture/Restore (M2, issue #200) | [DESIGN §5.2](designs/settings-tabs-keybinding-editor/design.md) |
 | `src/keymap_layer.rs` | Runtime keymap layer: built-in snapshot, `KeyBinding::load` construction, deterministic live rebuild (M2, issue #192) | as above |
-| `src/app/vim_mode.rs` | Small modal vim: intercept state machine (Normal/Insert/Visual), pure motion core, document-bar mode chip (M3, issue #193) | as above |
+| `src/app/vim_mode.rs` | Small modal vim: intercept state machine (Normal/Insert/Visual), pure motion core, document-bar mode chip (M3, issue #193); jamo keystrokes bypass the interceptor during active IME composition (issue #204) | as above |
+| `src/ime_env.rs` | Pure Linux X11 XIM environment diagnostic: injected-env `xim_env_warning` validating `XMODIFIERS=@im=<server>` (X11-session heuristic), feeding the quiet `settings-ime-warning` row in the Settings General tab (issue #205) | [ANALYSIS](qa/ime-korean-input-analysis.md) |
 | `vendor/gpui-platform-linux/` | Vendored `gpui_platform_linux` 0.3.0: pre-handshake XIM guards + fatal-only teardown (issue #202), wired via `[patch.crates-io]`; not a workspace member | [ANALYSIS](qa/ime-korean-input-analysis.md) |
 
 > M1–M3 are merged into `main` (PRs #195 / #196 / #197). This index reflects the landed modules per issue #194 (M4) and the self-healing protocol below.
