@@ -269,6 +269,25 @@ fn handle_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         return;
     }
 
+    // Issue #204: while an IME composition is active, the jamo
+    // keystrokes must reach the editor untouched — the Hangul jamo
+    // layout shares nearly every letter with the Vim motion/command
+    // table, so consuming them corrupts both the composition and the
+    // vim state. Two signals, either suffices:
+    // - `Keystroke::is_ime_in_progress` — the macOS heuristic (no
+    //   `key_char`); it stays false on Linux, where XKB populates
+    //   `key_char` even mid-composition, so it cannot be the only
+    //   check;
+    // - the focused editor's own marked-text state (`is_composing`,
+    //   backed by `ime_marked_range`) — the reliable Linux signal.
+    // The vim state is left untouched (no transition, no reset): the
+    // composition happens inside an ongoing mode session.
+    let ime_active = event.keystroke.is_ime_in_progress()
+        || app.read(cx).editor_state.read(cx).is_composing();
+    if ime_active {
+        return;
+    }
+
     // Modified combos (ctrl-c, cmd-v, alt-…, F-keys) are not vim keys —
     // let them reach the keymap. Shift alone selects the uppercase
     // command (`G`, `A`, `I`).
