@@ -660,6 +660,71 @@ pub fn save_preset(dir: &Path, preset: PresetId) -> Result<(), String> {
         .map_err(|err| format!("could not write {}: {err}", path.display()))
 }
 
+/// Issue #201 (M3, DESIGN Decision 3): the explicit-save write — patch
+/// the `preset` field **and** replace the user `[[binding]]` entries
+/// with `user` (in draft order) via `toml_edit`, preserving the
+/// document's comments, key order, and formatting exactly like
+/// [`save_preset`]. An existing `binding` key keeps its document
+/// position (the replacement value swaps in place); when the file has
+/// no `binding` key the entries are appended after the other fields.
+/// An empty `user` removes the `binding` key entirely — the committed
+/// per-action Restore (the file then carries no stale override).
+///
+/// A missing file gets the commented template first
+/// ([`ensure_template_file`]); a corrupt file is reported and never
+/// overwritten (its contents stay recoverable by hand).
+pub fn save_bindings(dir: &Path, preset: PresetId, user: &[Binding]) -> Result<(), String> {
+    let path = dir.join(FILE_NAME);
+    let mut document = match fs::read_to_string(&path) {
+        Ok(raw) => parse_document(&raw)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ensure_template_file(dir)?;
+            let raw = fs::read_to_string(&path)
+                .map_err(|err| format!("could not read {}: {err}", path.display()))?;
+            parse_document(&raw)?
+        }
+        Err(err) => {
+            return Err(format!("could not read {}: {err}", path.display()));
+        }
+    };
+    document["preset"] = toml_edit::Item::Value(toml_edit::Value::from(preset.as_str()));
+    if user.is_empty() {
+        // A committed Restore: drop the `binding` key completely so
+        // the saved file carries no stale override entries.
+        document.remove("binding");
+    } else {
+        let mut entries = toml_edit::ArrayOfTables::new();
+        for binding in user {
+            let keys: &str = &binding.keys;
+            let action: &str = &binding.action;
+            let mut entry = toml_edit::Table::new();
+            entry["keys"] = toml_edit::Item::Value(toml_edit::Value::from(keys));
+            entry["action"] = toml_edit::Item::Value(toml_edit::Value::from(action));
+            entries.push(entry);
+        }
+        // IndexTable insert-or-modify: an existing `binding` key keeps
+        // its position and the replacement value swaps in place. Carry
+        // the old section's leading decor (the comments and blank lines
+        // above `[[binding]]`) onto the first replacement entry so the
+        // user's comments survive the explicit save.
+        if let Some(old_first) = document
+            .get("binding")
+            .and_then(|item| item.as_array_of_tables())
+            .and_then(|array| array.iter().next())
+        {
+            if let Some(new_first) = entries.iter_mut().next() {
+                if let Some(prefix) = old_first.decor().prefix() {
+                    new_first.decor_mut().set_prefix(prefix.clone());
+                }
+            }
+        }
+        document["binding"] = toml_edit::Item::ArrayOfTables(entries);
+    }
+    fs::create_dir_all(dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    fs::write(&path, document.to_string())
+        .map_err(|err| format!("could not write {}: {err}", path.display()))
+}
+
 fn parse_document(raw: &str) -> Result<DocumentMut, String> {
     raw.parse::<DocumentMut>()
         .map_err(|err| format!("{FILE_NAME} could not be parsed: {err}"))
@@ -1475,6 +1540,102 @@ mod tests {
             text.contains("[[binding"),
             "the corrupt file is not overwritten"
         );
+    }
+
+    #[test]
+    fn save_bindings_round_trips_overrides_and_preset() {
+        let dir = std::env::temp_dir().join(format!("slate-md-kb-save-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let user = vec![
+            binding("ctrl-k", "Copy"),
+            binding("ctrl-alt-right", "MoveToNextWord"),
+        ];
+        save_bindings(&dir, PresetId::Emacs, &user).unwrap();
+        let result = load(&dir);
+        assert_eq!(result.preset, PresetId::Emacs);
+        assert_eq!(result.user_bindings, user, "draft order survives the save");
+        assert!(result.warnings.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_bindings_preserves_comments_and_document_order() {
+        let dir =
+            std::env::temp_dir().join(format!("slate-md-kb-save-comments-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_file(
+            &dir,
+            "# top comment\n\n# comment above the preset\npreset = \"default\"\n\n# comment above the entries\n[[binding]]\nkeys = \"ctrl-k\"\naction = \"Copy\"\n\n# trailing comment\n",
+        );
+        save_bindings(&dir, PresetId::Eclipse, &[binding("ctrl-j", "Paste")]).unwrap();
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(text.contains("# top comment"), "top comment: {text}");
+        assert!(
+            text.contains("# comment above the preset"),
+            "preset comment: {text}"
+        );
+        assert!(
+            text.contains("# comment above the entries"),
+            "binding-section comment keeps its position: {text}"
+        );
+        assert!(text.contains("# trailing comment"), "trailing: {text}");
+        assert!(!text.contains("ctrl-k"), "the replaced entry is gone: {text}");
+        // The `binding` key stays between `preset` and the trailing
+        // comment — document order preserved.
+        let preset_at = text.find("preset = ").expect("preset field");
+        let binding_at = text.find("[[binding]]").expect("binding entries");
+        let trailing_at = text.find("# trailing comment").expect("trailing");
+        assert!(preset_at < binding_at && binding_at < trailing_at, "{text}");
+        let result = load(&dir);
+        assert_eq!(result.preset, PresetId::Eclipse);
+        assert_eq!(result.user_bindings, vec![binding("ctrl-j", "Paste")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_bindings_empty_draft_removes_the_entries() {
+        let dir = std::env::temp_dir().join(format!("slate-md-kb-save-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_file(
+            &dir,
+            "preset = \"default\"\n[[binding]]\nkeys = \"ctrl-k\"\naction = \"Copy\"\n",
+        );
+        // The committed per-action Restore: an empty draft drops the
+        // `binding` key entirely (no stale override on disk).
+        save_bindings(&dir, PresetId::Default, &[]).unwrap();
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(!text.contains("[[binding]]"), "no stale entries: {text}");
+        let result = load(&dir);
+        assert_eq!(result.preset, PresetId::Default);
+        assert!(result.user_bindings.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_bindings_on_missing_file_creates_the_template_then_patches() {
+        let dir = std::env::temp_dir().join(format!("slate-md-kb-save-first-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        save_bindings(&dir, PresetId::Vim, &[binding("ctrl-k", "Copy")]).unwrap();
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(text.contains("# slate-md keybindings"), "template docs: {text}");
+        assert!(text.contains("ctrl-k") && text.contains("Copy"));
+        let result = load(&dir);
+        assert_eq!(result.preset, PresetId::Vim);
+        assert_eq!(result.user_bindings, vec![binding("ctrl-k", "Copy")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_bindings_on_corrupt_file_reports_and_keeps_contents() {
+        let dir = std::env::temp_dir().join(format!("slate-md-kb-save-corrupt-{}", std::process::id()));
+        write_file(&dir, "preset = \n[[binding\n");
+        assert!(save_bindings(&dir, PresetId::Emacs, &[binding("ctrl-k", "Copy")]).is_err());
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(
+            text.contains("[[binding"),
+            "the corrupt file is not overwritten: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
