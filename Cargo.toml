@@ -24,6 +24,16 @@ gpui-component = { version = "1.0.0", features = ["syntect"] }
 # untouched.
 gpui-base = "1.0.0"
 
+# Issue #214: the default icon bundle gpui-component's `IconName` SVGs
+# load from. gpui-component already resolves this exact crate (Cargo
+# lock); depending on it directly lets `main.rs` register it via
+# `application().with_assets(Assets)` — with no `AssetSource` registered
+# GPUI draws blank space for every unresolved icon path. Pure Rust
+# (rust-embed), no C toolchain; the default features (gpui-pre +
+# bundled) match the sides gpui-component already enables, so the
+# issue #1 pin is untouched.
+gpui-kit-assets = "1.0.0"
+
 # gpui_platform selects the native backend for the current target.
 # Feature set per the gpui.rs installation docs; Windows uses Win32 +
 # DirectWrite, macOS needs font-kit, Linux needs wayland and/or x11.

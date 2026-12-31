@@ -60,6 +60,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{App, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size};
 use gpui_component::{Theme, ThemeMode};
+use gpui_kit_assets::Assets;
 use gpui_platform::application;
 
 use app::SlateApp;
@@ -117,7 +118,16 @@ fn main() {
             target
         }
     };
-    application().run(move |cx: &mut App| {
+    // Issue #214: register the bundled gpui-component icon assets
+    // before the app runs — every `IconName` SVG (the search panel's
+    // close / prev-next chevrons / Aa / W / replace toggles, and every
+    // other component icon) loads through `cx.asset_source()`, and
+    // with no `AssetSource` registered GPUI draws blank space for the
+    // unresolved paths. The default `Assets` bundle embeds the 101
+    // component icons, covering everything gpui-component draws.
+    application()
+        .with_assets(Assets)
+        .run(move |cx: &mut App| {
         // Initialize the gpui-component design system (themes, input
         // engine, menus, ...). Required before any component is rendered.
         gpui_component::init(cx);
@@ -285,6 +295,41 @@ mod tests {
     fn window_icon_decodes_to_256x256() {
         let icon = load_window_icon().expect("assets/slate-md-icon.png must decode");
         assert_eq!(icon.dimensions(), (256, 256));
+    }
+
+    /// Issue #214: the asset source `main()` registers through
+    /// `application().with_assets(Assets)` resolves every icon path
+    /// the editor search panel draws — gpui-component's `input::search`
+    /// panel uses exactly `Close`, `ChevronLeft`, `ChevronRight`,
+    /// `CaseSensitive`, `WholeWord`, and `Replace` — to non-empty SVG
+    /// bytes. Without the registration each load returns `Ok(None)`
+    /// and GPUI silently draws blank space.
+    #[test]
+    fn registered_assets_resolve_search_panel_icons() {
+        use gpui::AssetSource;
+        use gpui_component::{IconName, IconNamed};
+        // The exact value `main()` hands to `with_assets`.
+        let source = Assets;
+        for (name, expected) in [
+            (IconName::Close, "icons/close.svg"),
+            (IconName::ChevronLeft, "icons/chevron-left.svg"),
+            (IconName::ChevronRight, "icons/chevron-right.svg"),
+            (IconName::CaseSensitive, "icons/case-sensitive.svg"),
+            (IconName::WholeWord, "icons/whole-word.svg"),
+            (IconName::Replace, "icons/replace.svg"),
+        ] {
+            let path = name.path();
+            assert_eq!(path, expected);
+            let data = source
+                .load(&path)
+                .unwrap_or_else(|err| panic!("{} must load: {err}", path))
+                .unwrap_or_else(|| panic!("{} must resolve", path));
+            assert!(
+                data.starts_with(b"<svg"),
+                "{path} must hold an SVG document ({} bytes)",
+                data.len()
+            );
+        }
     }
 }
 
