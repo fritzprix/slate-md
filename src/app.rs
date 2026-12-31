@@ -858,12 +858,13 @@ impl SlateApp {
         if self.keybinding_capture.recording().is_some() && self.settings_open {
             return;
         }
-        // Issue #201 (M3, DESIGN Decision 3): while Settings is open,
-        // Ctrl-S / Cmd-S is the keybindings save — not the document's
-        // SaveFile. (The Keybindings section is the Settings panel's
-        // shortcut surface on this base; the issue #199 tab overlay
-        // narrows this to the active tab when it lands.)
-        if self.settings_open {
+        // Issue #201 (M3, DESIGN Decision 3): while the Settings
+        // overlay is open on the Keybindings tab, Ctrl-S / Cmd-S is
+        // the keybindings save — not the document's SaveFile. Review
+        // G1 (PR #209): the #199 tab overlay narrows this to the
+        // active tab — on any other tab SaveFile keeps its document
+        // meaning.
+        if self.settings_open && self.settings_tab == settings_panel::SettingsTab::Keybindings {
             self.save_keybindings(cx);
             return;
         }

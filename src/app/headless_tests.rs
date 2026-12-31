@@ -11326,6 +11326,125 @@ fn save_file_action_saves_keybindings_while_settings_open(cx: &mut TestAppContex
     cx.run_until_parked();
 }
 
+/// Review G1 (PR #209): `SaveFile` is the keybindings save only while
+/// the Keybindings tab is active — on any other Settings tab it keeps
+/// its document meaning (issue #201 acceptance scopes the shortcut to
+/// the active tab).
+#[gpui::test]
+fn save_file_action_on_other_tabs_keeps_the_document_save(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+    let file = write_temp_md("g1-tab-routing.md", "# g1\n");
+    open_file(&app, cx, &file);
+    make_dirty(&app, cx);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    // Stage a keybinding override on the Keybindings tab, then move
+    // back to General — the draft stays dirty.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+    scroll_probe_into_panel(&app, cx, "settings-content", "keybinding-capture-Copy");
+    click_probe(cx, "keybinding-capture-Copy");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    select_settings_tab(&app, cx, "settings-tab-general");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    // Ctrl-S on the General tab: the document save — the keybindings
+    // draft stays dirty and no keybindings file appears.
+    cx.dispatch_action(SaveFile);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        !cx.update(|_, app_cx| app.read(app_cx).is_dirty(app_cx)),
+        "G1: the document saved on a non-Keybindings tab"
+    );
+    assert!(
+        cx.update(|_, _| crate::keymap_layer::is_dirty()),
+        "the keybindings draft was left untouched"
+    );
+    assert!(
+        !keybindings_toml_path().exists(),
+        "no keybindings write outside the Keybindings tab"
+    );
+
+    // The Keybindings tab keeps the keybindings save.
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    cx.dispatch_action(SaveFile);
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    let contents = fs::read_to_string(keybindings_toml_path()).expect("the keybindings save");
+    assert!(contents.contains("ctrl-k") && contents.contains("Copy"), "{contents}");
+    cleanup_temp_md(&file);
+}
+
+/// Review G2/G3 (PR #209): a scrim click while the keybinding draft
+/// is dirty routes through `request_close_settings` — the Save /
+/// Discard prompt guards the close, and the prompt is visible from
+/// any tab (the dirty close switches to the Keybindings tab).
+#[gpui::test]
+fn scrim_click_while_dirty_prompts_and_switches_tab(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    draw_frame(&app, cx);
+    click_probe(cx, "settings-button");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    select_settings_tab(&app, cx, "settings-tab-keybindings");
+
+    scroll_probe_into_panel(&app, cx, "settings-content", "keybinding-capture-Copy");
+    click_probe(cx, "keybinding-capture-Copy");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    // Move away from the Keybindings tab: a dirty close from here
+    // used to drop the staged edits (scrim) or hide the prompt (G3).
+    select_settings_tab(&app, cx, "settings-tab-general");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    // A scrim click outside the centered overlay.
+    let overlay = cx
+        .debug_bounds("settings-overlay")
+        .expect("overlay probe");
+    let point = Point::new(
+        px(px_f32(overlay.origin.x) / 2.0),
+        px(px_f32(overlay.origin.y) + px_f32(overlay.size.height) / 2.0),
+    );
+    cx.simulate_click(point, Modifiers::none());
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(settings_open(&app, cx), "G2: the dirty scrim close is guarded");
+    assert_eq!(
+        cx.update(|_, app_cx| format!("{:?}", app.read(app_cx).settings_tab)),
+        "Keybindings",
+        "G3: the close prompt switches to the Keybindings tab"
+    );
+    scroll_probe_into_panel(&app, cx, "settings-content", "keybinding-discard-prompt");
+    assert!(
+        cx.debug_bounds("keybinding-discard-prompt").is_some(),
+        "the Save / Discard prompt renders after the tab switch"
+    );
+
+    // Discard resolves the guard and closes.
+    scroll_probe_into_panel(&app, cx, "settings-content", "keybinding-discard-discard");
+    click_probe(cx, "keybinding-discard-discard");
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(!settings_open(&app, cx), "Discard then closes Settings");
+}
+
 /// Issue #201 acceptance: closing Settings (Escape) while the draft is
 /// dirty shows the Save / Discard prompt instead of closing; Discard
 /// reverts the live draft to the last saved/loaded state and then

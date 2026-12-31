@@ -134,6 +134,11 @@ impl SlateApp {
     /// resolved by [`Self::resolve_keybinding_prompt`].
     pub(crate) fn request_close_settings(&mut self, cx: &mut Context<Self>) {
         if keymap_layer::is_dirty() {
+            // Review G3 (PR #209): the prompt renders inside the
+            // Keybindings tab's pane — switch to that tab when the
+            // prompt opens so the Save / Discard choice is visible
+            // whichever tab the user was on (Escape / ⚙ / scrim).
+            self.settings_tab = SettingsTab::Keybindings;
             self.keybinding_prompt = Some(PendingKeybindingAction::CloseSettings);
             cx.notify();
             return;
@@ -810,7 +815,11 @@ impl SlateApp {
             .justify_center()
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                scrim_entity.update(cx, |this, cx| this.close_settings(cx));
+                // Review G2 (PR #209): the scrim guards the dirty
+                // draft exactly like Escape / ⚙ — a click outside the
+                // overlay must route through `request_close_settings`,
+                // never drop staged keybinding edits silently.
+                scrim_entity.update(cx, |this, cx| this.request_close_settings(cx));
             })
             .child(overlay);
 
