@@ -193,7 +193,7 @@ pub(crate) fn sync(app: &SlateApp, window: &Window, cx: &Context<SlateApp>) {
     // preset + document open + no overlay + editor focused.
     let chip = if keymap_layer::active_preset() == PresetId::Vim
         && app.document.is_some()
-        && !overlay_open(app)
+        && !overlay_open(app, cx)
         && app
             .editor_state
             .read(cx)
@@ -222,12 +222,18 @@ pub(crate) fn mode() -> VimMode {
 
 /// The C3 overlay set: while any of these is up the vim mode is inert
 /// and keystrokes (including `Escape` → `CancelMenu`) keep their
-/// plain behavior. The rename/search/block-edit inputs need no entry
-/// here — they take focus away from the document editor, which the
-/// focus guard already excludes (D10). Note: DESIGN C3 names the theme
-/// menu `theme_menu_open`; the real field is `theme_menu: Option<…>`
+/// plain behavior. The rename/block-edit inputs need no entry here —
+/// they take focus away from the document editor, which the focus
+/// guard already excludes (D10). The editor search panel (issue #213)
+/// is the exception: clicking a search match returns focus to the
+/// document editor while the panel stays open, so the focus guard no
+/// longer excludes it — an open search session joins the overlay set
+/// and its `Escape` reaches `CancelMenu`, whose handler closes the
+/// panel (`on_cancel_menu`), instead of the vim state machine
+/// consuming it. Note: DESIGN C3 names the theme menu
+/// `theme_menu_open`; the real field is `theme_menu: Option<…>`
 /// (app.rs).
-fn overlay_open(app: &SlateApp) -> bool {
+fn overlay_open(app: &SlateApp, cx: &App) -> bool {
     app.zoom_viewer.is_some()
         || app.settings_open
         || app.pending_close.is_some()
@@ -235,6 +241,7 @@ fn overlay_open(app: &SlateApp) -> bool {
         || app.theme_menu.is_some()
         || app.file_menu_open
         || app.pdf_menu_open
+        || app.editor_state.read(cx).search_session().open
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +264,7 @@ fn handle_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let guard_holds = {
         let shell = app.read(cx);
         shell.document.is_some()
-            && !overlay_open(shell)
+            && !overlay_open(shell, cx)
             && shell
                 .editor_state
                 .read(cx)
