@@ -937,7 +937,9 @@ impl SlateApp {
     /// File menu (issue #113) and commits an open inline block edit
     /// (issue #10: "Blur / Escape / Ctrl-Cmd+Enter splices source back"
     /// — the hint line's "cancel" names leaving edit mode; the splice
-    /// is the result).
+    /// is the result). Issue #213 extends the bottom of the stack: an
+    /// open editor search panel closes last, focus returning to the
+    /// editor.
     fn on_cancel_menu(&mut self, _: &CancelMenu, window: &mut Window, cx: &mut Context<Self>) {
         if self.cancel_inline_input(cx) {
             return;
@@ -1006,6 +1008,27 @@ impl SlateApp {
         self.close_file_menu(cx);
         // Issue #134: the PDF export popover closes with the rest.
         self.close_pdf_menu(cx);
+        // Issue #213: the editor search panel (Ctrl+F / Cmd+F) sits at
+        // the bottom of the overlay stack — every higher-priority
+        // overlay above has had its turn. When an editor search
+        // session is open — whether focus is in the panel's search
+        // input or has returned to the document editor (clicking a
+        // match moves focus out of the panel) — Escape closes the
+        // session and focuses the editor, the contract of the panel's
+        // own hide path (`SearchPanel::hide_with_focus` in
+        // gpui-component). The panel's built-in `Escape` listener
+        // never receives the key: `main.rs` registers `CancelMenu`
+        // for `escape` after `gpui_component::init` registered the
+        // base `Escape` binding, and same-depth keymap ties resolve to
+        // the later registration — so this handler must end the search
+        // itself.
+        let search_open = self.editor_state.read(cx).search_session().open;
+        if search_open {
+            self.editor_state.update(cx, |state, state_cx| {
+                state.close_search(state_cx);
+                state.focus(window, state_cx);
+            });
+        }
     }
 
     /// Mode bar buttons and ⌘1/⌘2/⌘3 keycaps switch the pane instantly

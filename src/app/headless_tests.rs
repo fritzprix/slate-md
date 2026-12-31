@@ -11711,3 +11711,119 @@ fn vim_lets_ime_composition_keys_through(cx: &mut TestAppContext) {
     end_ime_composition(&app, &mut cx);
     cleanup_temp_md(&path);
 }
+// ---------------------------------------------------------------------------
+// Issue #213 — Escape closes the editor search panel (CancelMenu).
+// ---------------------------------------------------------------------------
+
+/// Opens the document editor's search session — the same call the
+/// `Search` action (Ctrl+F / Cmd+F in the editor's "Input" context)
+/// reaches; the built-in `SearchPanel` shows over the document on the
+/// next frame's overlay sync.
+fn open_editor_search(app: &Entity<SlateApp>, cx: &mut VisualTestContext) {
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |shell, shell_cx| {
+            shell
+                .editor_state
+                .update(shell_cx, |state, state_cx| state.open_search(false, state_cx))
+        });
+    });
+}
+
+/// The editor search session's panel-open flag — the condition the
+/// overlay host renders the `SearchPanel` over.
+fn editor_search_open(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        shell
+            .editor_state
+            .read(app_cx)
+            .search_session()
+            .open
+    })
+}
+
+/// Whether the document editor's focus handle holds focus.
+fn editor_focused(app: &Entity<SlateApp>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, app_cx| {
+        let shell = app.read(app_cx);
+        shell
+            .editor_state
+            .read(app_cx)
+            .focus_handle(app_cx)
+            .is_focused(window)
+    })
+}
+
+/// Issue #213: Escape (`CancelMenu`) closes the open editor search
+/// panel and returns focus to the editor. The panel's own `Escape`
+/// listener never gets the key — `main.rs` registers `CancelMenu` for
+/// `escape` after `gpui_component::init` registered the base `Escape`
+/// binding, and same-depth keymap ties resolve to the later
+/// registration — so `on_cancel_menu` must end the session itself
+/// (the panel's hide-path contract: close the session, focus the
+/// editor). The regression covers the reported dead path: the session
+/// is open with the document editor focused (clicking a match moved
+/// focus out of the panel's input).
+#[gpui::test]
+fn escape_closes_editor_search_session(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = write_temp_md("search-escape.md", "alpha beta alpha\n");
+    open_file(&app, &mut cx, &path);
+    focus_editor(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+
+    open_editor_search(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+    assert!(editor_search_open(&app, &mut cx), "the session opens first");
+
+    // Escape rides the real key-event path — the keymap resolves it to
+    // `CancelMenu`, exactly as in production.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw_frame(&app, &mut cx);
+
+    assert!(
+        !editor_search_open(&app, &mut cx),
+        "Escape closes the editor search session"
+    );
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        let session = shell.editor_state.read(app_cx).search_session();
+        assert!(
+            !session.is_active(),
+            "the session deactivates — the match highlights clear"
+        );
+    });
+    assert!(editor_focused(&app, &mut cx), "focus returns to the editor");
+    cleanup_temp_md(&path);
+}
+
+/// Issue #213 / C3: while the editor search panel is open the vim mode
+/// is inert even with the document editor focused — the open session
+/// joins the `overlay_open` set, so Escape reaches `CancelMenu` (which
+/// closes the panel) instead of the vim state machine consuming it as
+/// a mode change.
+#[gpui::test]
+fn vim_escape_closes_open_search_panel(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, mut cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let path = vim_setup(&app, &mut cx, "alpha beta alpha\n", "vim-search-escape.md");
+    draw_frame(&app, &mut cx);
+
+    open_editor_search(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+    // The G1 state: the panel is open and focus has returned to the
+    // document editor (clicking a match moves it out of the panel).
+    focus_editor(&app, &mut cx);
+    draw_frame(&app, &mut cx);
+    assert!(editor_search_open(&app, &mut cx), "precondition: panel open");
+    assert!(editor_focused(&app, &mut cx), "precondition: editor focused");
+
+    vim_key(&mut cx, "escape");
+    assert!(
+        !editor_search_open(&app, &mut cx),
+        "Escape closes the search panel while vim is inert (C3)"
+    );
+    cleanup_temp_md(&path);
+}
