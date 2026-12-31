@@ -132,7 +132,16 @@ fn plantuml_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext
 fn math_completion_wakes_preview_without_manual_poll(cx: &mut TestAppContext) {
     let _isolation = seed(cx);
     let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
-    let source = "x^2";
+    // Issue #234 (CI hardening): the payload must still be in flight
+    // across the submitting frame when the math engine is warm — an
+    // earlier test in the same process pays latex-rust's one-time init,
+    // after which `x^2` rendered in ~1 ms and could settle inside the
+    // frame's second paint pass, before this assert. A long polynomial
+    // (same `^`/digit syntax family, so parse and render behavior are
+    // proven) keeps the job far beyond the paint window on every
+    // runner; the settle loop below is unchanged.
+    let source =
+        "x^{10} + 2x^{9} - 3x^{8} + 4x^{7} - 5x^{6} + 6x^{5} - 7x^{4} + 8x^{3} - 9x^{2} + 10x - 11";
     let file = write_temp_md("wake151-math.md", &format!("$${source}$$\n"));
     open_file(&app, cx, &file);
 
