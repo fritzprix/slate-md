@@ -3,7 +3,9 @@
 //! original section header).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 

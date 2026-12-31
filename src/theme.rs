@@ -40,15 +40,17 @@ mod types;
 mod validate;
 
 pub use resolve::{
-    active_theme, active_theme_id, active_typography, active_user_theme, builtin_dark, builtin_for,
-    builtin_light, set_active_user_theme,
+    active_theme, active_theme_id, active_typography, active_user_theme, builtin_for,
+    set_active_user_theme,
 };
+#[cfg(test)]
+pub use resolve::{builtin_dark, builtin_light};
 pub(crate) use types::SYNTAX_NAMES;
 pub use types::{
     BODY_SIZE_PX_RANGE, Chrome, DEFAULT_BODY_SIZE_PX, DEFAULT_LINE_HEIGHT, Editor,
     LINE_HEIGHT_RANGE, Meta, Preview, Resolved, ResolvedTypography, SCHEMA_V2, SCHEMA_VERSION,
     Source, Syntax, Theme, Typography, ValidationWarning, Variant, VariantKind,
 };
-pub use validate::{
-    SLATE_VERSION, compatibility_warnings, font_warnings, parse_hex_color, validate,
-};
+#[cfg(test)]
+pub use validate::{SLATE_VERSION, compatibility_warnings};
+pub use validate::{font_warnings, parse_hex_color, validate};

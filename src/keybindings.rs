@@ -54,9 +54,9 @@ mod presets;
 #[cfg(test)]
 mod tests;
 
-pub use io::{
-    TEMPLATE, ensure_template_file, load, load_with_validator, save_bindings, save_preset,
-};
+#[cfg(test)]
+pub use io::{TEMPLATE, load};
+pub use io::{ensure_template_file, load_with_validator, save_bindings, save_preset};
 pub use presets::preset_bindings;
 
 /// File name of the portable keybindings file inside the config
