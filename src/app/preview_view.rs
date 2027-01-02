@@ -32,9 +32,11 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window,
-    div, px, rgb,
+    App, Context, Entity, IntoElement, ListAlignment, ListScrollEvent, ListState, ParentElement,
+    Render, Styled, Window, div, point, px, rgb,
 };
+use gpui_component::Sizable as _;
+use gpui_component::spinner::Spinner;
 
 use super::*;
 
@@ -44,6 +46,13 @@ use super::*;
 /// enough to stay cheap while idle; the wake disarms itself as soon as
 /// both engines report no pending work.
 pub(crate) const RENDER_WAKE_POLL: Duration = Duration::from_millis(50);
+
+/// Issue #258: the virtualized list's overdraw band — how far past the
+/// viewport the preview keeps items laid out, in pixels. Generous
+/// enough that a fast fling never exposes an unmeasured gap, small
+/// enough that a 300 KB document still lays out a few dozen blocks per
+/// frame instead of thousands.
+pub(crate) const LIST_OVERDRAW: f32 = 240.0;
 
 /// The Split Edit preview view (issue #71). See the module header for
 /// the ownership layout; every field is owned here so the shell's
@@ -57,15 +66,12 @@ pub(crate) struct PreviewView {
     /// surfaces render); the preview reads its text and scroll metrics
     /// through it.
     editor: Entity<EditorState>,
-    /// Scroll state of the preview half (issue #8): the root tracks
-    /// this handle so the sync can read user scrolls from it and drive
-    /// it from the editor. Clones share the underlying state, which is
-    /// how the shell's sync functions reach it across the entity
-    /// boundary.
-    pub(crate) preview_scroll: ScrollHandle,
     /// Issue #64: heading anchor store for the Split Edit preview —
-    /// wraps `preview_scroll`, the handle the root tracks below.
-    pub(crate) split_store: markdown_render::AnchorStore,
+    /// wraps the pane's legacy `ScrollHandle` (kept for the
+    /// `ScrollAnchor` fallback path). Issue #258: `Arc`-shared with
+    /// the per-frame list render closure; heading scrolls go through
+    /// the bound list state instead.
+    pub(crate) split_store: Arc<markdown_render::AnchorStore>,
     /// Issue #4: the local PlantUML pipeline — daemon, SHA-256 cache,
     /// and the per-frame snapshot the preview consumes.
     pub(crate) plantuml: plantuml::PlantumlEngine,
@@ -102,6 +108,41 @@ pub(crate) struct PreviewView {
     /// Cached here so preview render / nested updates never re-read
     /// `SlateApp` (GPUI forbids that while the shell is updating).
     pub(crate) base_dir: Option<std::path::PathBuf>,
+    /// Issue #258: identity of the open document (its path; `None` for
+    /// the closed/empty state). The shell mirrors it here at every
+    /// document swap so [`Self::preview_blocks`] can tell a swap from a
+    /// same-document edit without reading the shell — forbidden from
+    /// inside the shell's own update.
+    pub(crate) doc_path: Option<std::path::PathBuf>,
+    /// Issue #258: the split preview's virtualized list state — the
+    /// pane renders through a [`gpui::List`], so only the viewport's
+    /// blocks (plus [`LIST_OVERDRAW`]) are laid out per frame.
+    pub(crate) preview_list: ListState,
+    /// Issue #258: the Full Rendered pane's virtualized list state —
+    /// owned here (both panes share the parse cache) but rendered by
+    /// the shell.
+    pub(crate) rendered_list: ListState,
+    /// Issue #258: the document identity the list states were last
+    /// reset for; a mismatch with [`Self::doc_path`] means the buffer
+    /// swapped and both lists restart from the top.
+    list_doc_id: Option<std::path::PathBuf>,
+    /// Issue #258: the block count the list states currently hold —
+    /// drives the remeasure-vs-reset decision in
+    /// [`Self::sync_list_to_blocks`].
+    list_len: usize,
+    /// Issue #258: parse generation — bumped by every superseding fresh
+    /// parse (sync or async). A large-parse landing carrying a stale
+    /// generation is dropped instead of overwriting a newer cache.
+    parse_generation: u64,
+    /// Issue #258: the buffer text of the in-flight large parse; an
+    /// identical buffer never spawns a second task.
+    inflight_text: Option<String>,
+    /// Issue #258: a large parse is in flight — the panes show the
+    /// stale tree (or empty on a swap) plus the quiet loading chip.
+    pub(crate) parse_pending: bool,
+    /// Issue #258: the pending large-parse landing task; assigning a
+    /// new one drops (and cancels) the previous.
+    parse_task: Option<Task<()>>,
 }
 
 impl PreviewView {
@@ -114,11 +155,30 @@ impl PreviewView {
         // Issue #64: the store shares `preview_scroll`'s state
         // (ScrollHandle clones share the underlying Rc state, the
         // same mechanism `track_scroll` uses).
-        let split_store = markdown_render::AnchorStore::new(preview_scroll.clone());
+        // Issue #258: the store is shared with the per-frame render
+        // closures (a `List` item renderer must be `'static`), hence
+        // the `Arc`.
+        let split_store = Arc::new(markdown_render::AnchorStore::new(preview_scroll.clone()));
+        // Issue #258: the virtualized preview lists — top-aligned with
+        // the generous [`LIST_OVERDRAW`] band. The split list carries
+        // the preview→editor sync half: the list's scroll handler fires
+        // after the scroll applied, so the sync reads the real offset
+        // instead of predicting one from a delta.
+        let preview_list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
+        let sync_weak = app.clone();
+        preview_list.set_scroll_handler(move |event: &ListScrollEvent, _window, app_cx| {
+            if !event.is_scrolled {
+                return;
+            }
+            let Some(app) = sync_weak.upgrade() else {
+                return;
+            };
+            let _ = app.update(app_cx, |this, cx| this.sync_editor_from_preview(cx));
+        });
+        let rendered_list = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW));
         Self {
             app,
             editor,
-            preview_scroll,
             split_store,
             plantuml: plantuml::PlantumlEngine::new(),
             surfaces: surfaces::SurfaceEngine::new(),
@@ -128,6 +188,15 @@ impl PreviewView {
             debounce_task: None,
             render_wake: None,
             base_dir: None,
+            doc_path: None,
+            preview_list,
+            rendered_list,
+            list_doc_id: None,
+            list_len: 0,
+            parse_generation: 0,
+            inflight_text: None,
+            parse_pending: false,
+            parse_task: None,
         }
     }
 
@@ -269,9 +338,34 @@ impl PreviewView {
     /// cache-key write) materializes the text. `parse_now` forces the
     /// fresh parse even inside a debounce window.
     pub(crate) fn preview_blocks(&mut self, cx: &mut Context<Self>) -> Vec<Block> {
+        // Issue #258: a document swap (path identity changed) restarts
+        // both virtualized lists from the top; the fresh parse — sync or
+        // async landing — repopulates them with the real tree.
+        let doc_swapped = self.doc_path != self.list_doc_id;
+        if doc_swapped {
+            self.list_doc_id = self.doc_path.clone();
+            self.preview_list.reset_with_uniform_height(0, px(0.));
+            self.rendered_list.reset_with_uniform_height(0, px(0.));
+            self.list_len = 0;
+            // Drop the previous document's tree: the swap must never
+            // show (or keep showing) another document's blocks, and a
+            // same-text swap (a rename) simply re-parses.
+            self.parse_cache = None;
+        }
         let cached = self.parse_cache.take();
         let guard = self.editor.read(cx);
         let rope = guard.text();
+        // Issue #258: the exact buffer is already in flight on a
+        // background thread — keep rendering the stale tree (same
+        // document) or empty (swap) plus the loading chip, without
+        // re-parsing or spawning a second task per frame.
+        if self.parse_pending && self.inflight_text.as_ref().is_some_and(|t| rope == t.as_str()) {
+            if let Some((text, blocks)) = cached {
+                self.parse_cache = Some((text, blocks.clone()));
+                return blocks;
+            }
+            return Vec::new();
+        }
         match cached {
             Some((cached_text, blocks)) if rope == cached_text.as_str() => {
                 // Unchanged buffer: the cached tree *is* the fresh
@@ -303,13 +397,149 @@ impl PreviewView {
                 // a `String` — the parser and the cache key both need
                 // it, and it happens once per settle, not per frame.
                 let text = rope.to_string();
-                let blocks = markdown::parse(&text);
                 self.parse_now = false;
+                // Issue #258: large buffers parse off the main thread —
+                // the panes keep the stale tree (or empty on a swap)
+                // and show the quiet loading chip until the result
+                // lands. The generation bump inside supersedes any
+                // in-flight parse, so a late landing can never
+                // overwrite a newer buffer (close/switch included).
+                if text.len() >= markdown_render::LARGE_PARSE_THRESHOLD {
+                    let stale = if doc_swapped { None } else { cached };
+                    return self.start_async_parse(text, stale, cx);
+                }
+                self.parse_generation += 1;
+                self.inflight_text = None;
+                self.parse_pending = false;
+                let blocks = markdown::parse(&text);
+                let line_px = markdown_render::body_line_height_px(
+                    &crate::theme::active_typography(active_variant(cx)),
+                );
+                self.sync_list_to_blocks(&text, &blocks, line_px);
                 self.parse_cache = Some((text, blocks.clone()));
                 blocks
             }
         }
     }
+
+    /// Issue #258: hand a large buffer to a background thread. The parse
+    /// — plus a syntax-highlight prewarm of every fenced code block, so
+    /// the frames after landing never re-run syntect on the main thread
+    /// — runs on the background executor; the landing task drops the
+    /// result when a newer parse superseded it in the meantime (issue
+    /// #258's generation guard: a late landing from a closed or
+    /// switched-away document can never overwrite the live cache).
+    /// Returns the blocks to render this frame: the stale same-document
+    /// tree, or empty when there is none (a swap).
+    fn start_async_parse(
+        &mut self,
+        text: String,
+        stale: Option<(String, Vec<Block>)>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Block> {
+        // Dedupe: the exact buffer is already being parsed.
+        if self.parse_pending && self.inflight_text.as_deref() == Some(text.as_str()) {
+            return stale.map(|(_, blocks)| blocks).unwrap_or_default();
+        }
+        self.parse_generation += 1;
+        let generation = self.parse_generation;
+        self.inflight_text = Some(text.clone());
+        self.parse_pending = true;
+        // The highlight prewarm keys the issue #58 cache by (fence
+        // token, ink, dark, content hash) — capture the frame's theme
+        // pair so the prewarmed entries are the ones the renderer will
+        // ask for.
+        let palette = markdown_render::Palette::for_variant(active_variant(cx));
+        let ink = palette.code_ink;
+        let dark = palette.dark;
+        let line_px = markdown_render::body_line_height_px(
+            &crate::theme::active_typography(active_variant(cx)),
+        );
+        let bg = cx.background_executor().spawn(async move {
+            let blocks = markdown::parse(&text);
+            for block in &blocks {
+                if let Block::CodeBlock { info, text, .. } = block {
+                    markdown_render::highlighted_runs(text, info.as_deref(), ink, dark);
+                }
+            }
+            (text, blocks)
+        });
+        self.parse_task = Some(cx.spawn(async move |weak, cx| {
+            let (text, blocks) = bg.await;
+            cx.update(|app_cx| {
+                let _ = weak.update(app_cx, |this, cx| {
+                    // A newer parse superseded this one (switch, close,
+                    // further edits): drop the stale result.
+                    if this.parse_generation != generation {
+                        return;
+                    }
+                    this.parse_pending = false;
+                    this.inflight_text = None;
+                    this.sync_list_to_blocks(&text, &blocks, line_px);
+                    this.parse_cache = Some((text, blocks.clone()));
+                    cx.notify();
+                    // The Full Rendered pane renders outside this
+                    // subtree: wake the shell too.
+                    if let Some(app) = this.app.upgrade() {
+                        let _ = app.update(cx, |_, app_cx| app_cx.notify());
+                    }
+                });
+            });
+        }));
+        stale.map(|(_, blocks)| blocks).unwrap_or_default()
+    }
+
+    /// Issue #258: reconcile the virtualized list states with a freshly
+    /// parsed tree. An unchanged block count remeasures in place — the
+    /// proportional scroll anchor survives, so typing mid-document never
+    /// jumps; a changed count (paragraph added or removed, or the first
+    /// population after a swap) resets with the mean size hint and
+    /// restores the pixel scroll offset captured before the reset.
+    fn sync_list_to_blocks(&mut self, text: &str, blocks: &[Block], line_px: f32) {
+        let len = blocks.len();
+        if len == self.list_len {
+            self.preview_list.remeasure();
+            self.rendered_list.remeasure();
+            return;
+        }
+        // Where the user is, in the scrollbar's negative-y convention —
+        // captured before the reset rebuilds the item tree.
+        let keep_y = self.preview_list.scroll_px_offset_for_scrollbar().y;
+        let mean = markdown_render::estimate_mean_height(text, blocks, line_px);
+        self.preview_list
+            .reset_with_uniform_height(len, px(mean));
+        self.rendered_list
+            .reset_with_uniform_height(len, px(mean));
+        // Restore the offset on both lists (a no-op before the first
+        // layout, where the offset is zero anyway).
+        self.preview_list
+            .set_offset_from_scrollbar(point(px(0.), keep_y));
+        self.rendered_list
+            .set_offset_from_scrollbar(point(px(0.), keep_y));
+        self.list_len = len;
+    }
+}
+
+/// Issue #258: the quiet loading chip shown while a large document's
+/// background parse is in flight — a dimmed spinner plus label at the
+/// top of the preview pane. Both panes render it from their roots; the
+/// headless tests probe it through its debug selector.
+pub(crate) fn loading_chip(palette: &markdown_render::Palette) -> impl IntoElement {
+    div()
+        .id("preview-loading")
+        .debug_selector(|| "preview-loading".to_string())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .pt(px(6.))
+        .child(Spinner::new().xsmall().color(rgb(palette.ink_dim).into()))
+        .child(
+            div()
+                .text_color(rgb(palette.ink_dim))
+                .text_size(px(13.))
+                .child("Rendering…"),
+        )
 }
 
 impl Render for PreviewView {
@@ -370,10 +600,14 @@ impl Render for PreviewView {
         // unrelated edit repaints it.
         self.ensure_render_wake(cx);
         // Issue #64: per-frame link dispatch and heading anchors for
-        // the split preview; the store wraps `preview_scroll`, the
-        // handle this view's root tracks below.
+        // the split preview.
         let on_link = self.link_dispatcher();
         self.split_store.reset_frame();
+        // Issue #258: the heading id → block index map is rebuilt from
+        // the full tree every frame — the virtualized list only renders
+        // the viewport, but a `#fragment` must reach any heading.
+        self.split_store.rebuild_heading_map(&blocks);
+        *self.split_store.list.borrow_mut() = Some(self.preview_list.clone());
         // Issue #97: the reading width preset comes from the shell —
         // this cached view only rebuilds on its own notifies, and the
         // shell's setter notifies it when the preset changes. A dead
@@ -383,27 +617,51 @@ impl Render for PreviewView {
             .upgrade()
             .map(|app| app.read(cx).reading_width)
             .unwrap_or_default();
-        let column = markdown_render::column(
-            &blocks,
-            &palette,
+        // Issue #258: the virtualized column — only the viewport's
+        // blocks (plus the [`LIST_OVERDRAW`] band) are laid out per
+        // frame. The item renderer owns cloned per-frame state: the
+        // parsed tree (moved — no extra clone), the theme pair, the
+        // engine snapshots (`Arc`; the pure renderers borrow through
+        // them), the dispatcher and the anchor store.
+        let blocks_arc = Arc::new(blocks);
+        let palette_c = palette;
+        let typo_c = typo.clone();
+        let diagrams_arc = Arc::new(diagrams);
+        let surf_arc = Arc::new(surf);
+        let store = self.split_store.clone();
+        let list = markdown_render::column_list(
+            self.preview_list.clone(),
+            &palette_c,
             &typo,
             width,
-            &diagrams,
-            &surf,
-            &on_link,
-            &self.split_store,
             cx,
+            move |ix, _window, app_cx| {
+                let Some(block) = blocks_arc.get(ix) else {
+                    return div().into_any_element();
+                };
+                markdown_render::render_block(
+                    block,
+                    &palette_c,
+                    &typo_c,
+                    width,
+                    &diagrams_arc,
+                    &surf_arc,
+                    &on_link,
+                    &store,
+                    app_cx,
+                )
+            },
         );
         // Issue #64/#71: consume a fragment queued for a freshly
         // opened local-file link — but only once that exact document
         // is the current one (while the dirty-close dialog holds the
         // old document open, the queue must not fire against it).
-        // The column above registered this document's heading anchors
-        // just now, and the cached shell view cannot register them on
-        // our behalf, so the consumption lives here: a match scrolls
-        // (ScrollAnchor defers the scroll to after this frame paints,
-        // when anchor origins are valid); a missing heading is a no-op
-        // and the queue entry is cleared either way.
+        // The heading map above covers this document's headings (even
+        // the ones the list is not rendering), and the cached shell
+        // view cannot register them on our behalf, so the consumption
+        // lives here: a match scrolls the list (the pending scroll
+        // applies on the list's next layout); a missing heading is a
+        // no-op and the queue entry is cleared either way.
         if let Some(app) = self.app.upgrade() {
             let target = app.update(cx, |this, _| {
                 let hit = this.pending_fragment.as_ref().is_some_and(|(path, _)| {
@@ -419,38 +677,37 @@ impl Render for PreviewView {
                 self.split_store.scroll_to(&id, window, cx);
             }
         }
-        let scroll_weak = self.app.clone();
+        // Issue #258: the quiet loading chip while a large parse is in
+        // flight; the list keeps the stale (or empty) tree underneath.
+        let pending = self.parse_pending;
         div()
             .id("preview-pane")
             .flex_1()
+            // Issue #258: this pane is the prepaint root of the cached
+            // view — it is laid out under the cached node's definite
+            // bounds, so an explicit `w_full` (not auto width) is what
+            // makes the column take the pane's full width; `flex_1`
+            // keeps the pane's basis at zero for the uncached (inspector
+            // picking) path, where the pane itself is the row's flex
+            // item and the basis wins over the width.
+            .w_full()
             .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.preview_scroll)
             .bg(rgb(palette.bg))
-            .on_scroll(
-                move |event: &ScrollEvent, window: &mut Window, app_cx: &mut App| {
-                    // Convert the delta exactly like the pane's internal
-                    // scroll listener does (lines × window line height), so
-                    // the predicted offset matches the one the pane applies.
-                    let delta_y = f64::from(event.delta.pixel_delta(window.line_height()).y);
-                    let Some(app) = scroll_weak.upgrade() else {
-                        return;
-                    };
-                    app.update(app_cx, |this, cx| {
-                        this.sync_editor_from_preview(delta_y, cx)
-                    });
-                },
-            )
+            .flex()
+            .flex_col()
+            .children(pending.then(|| loading_chip(&palette)))
             .child(
                 div()
                     .id("preview-surface")
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .items_center()
                     .pt(px(PREVIEW_PADDING_Y))
                     .pb(px(PREVIEW_PADDING_Y))
                     .px_4()
-                    .child(column),
+                    .child(list),
             )
     }
 }

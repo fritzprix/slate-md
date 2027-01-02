@@ -521,6 +521,10 @@ impl SlateApp {
             }
         }
         let image_base_dir = path.parent().map(Path::to_path_buf);
+        // Issue #258: the document identity the preview view's
+        // virtualized lists reset on — captured before `path` moves
+        // into the `Document`.
+        let doc_path = Some(path.clone());
         self.document = Some(Document::open(path, text.clone()));
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(text, window, state_cx);
@@ -534,6 +538,7 @@ impl SlateApp {
             pv.last_edit_at = None;
             pv.parse_now = true;
             pv.base_dir = image_base_dir;
+            pv.doc_path = doc_path;
             cx.notify();
         });
         // Issue #253 (M1): a successfully opened document becomes the
@@ -569,6 +574,9 @@ impl SlateApp {
             pv.last_edit_at = None;
             pv.parse_now = true;
             pv.base_dir = None;
+            // Issue #258: the empty state swaps the document identity —
+            // the virtualized lists reset on it.
+            pv.doc_path = None;
             cx.notify();
         });
         // Issue #253 (M1): `CloseFile` clears `open_file` while the
