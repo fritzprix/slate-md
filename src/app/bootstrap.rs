@@ -289,9 +289,7 @@ impl SlateApp {
                     // workspace — [`filter_expanded`] drops deleted,
                     // non-directory, and out-of-tree paths; an empty
                     // (or all-stale) persisted set boots with the tree
-                    // fully collapsed. No re-save here (DESIGN §Data
-                    // Flow): the eager hooks re-persist on the next
-                    // interaction, and a boot writes nothing.
+                    // fully collapsed.
                     if let Some(session) = &session {
                         app.expanded = filter_expanded(&root, &session.expanded);
                     }
@@ -302,6 +300,17 @@ impl SlateApp {
                     {
                         app.open_file(file, window, cx);
                     }
+                    // Issue #254 (M2, gatekeeper G1 on PR #256):
+                    // `set_workspace_root` persists eagerly (the M1
+                    // folder-open hook), so mid-restore it writes
+                    // `expanded = [root]` — with `open_file: None` no
+                    // later boot hook repairs the file, and an early
+                    // exit would lose the restored subdirectories.
+                    // One final save after the full in-memory restore
+                    // re-persists the coherent state (and self-heals
+                    // stale entries off disk); the eager hooks keep
+                    // re-persisting on every later interaction.
+                    app.save_session();
                 }
             }
         }

@@ -363,6 +363,16 @@ fn stale_expanded_entries_dropped_on_boot(cx: &mut TestAppContext) {
         );
     });
 
+    // Gatekeeper G1 (PR #256): with `open_file: None` the boot's final
+    // save must leave the filtered set on disk — the stale entries are
+    // self-healed away and the valid one survives an early exit.
+    let persisted = SessionState::load(&config).expect("boot re-persisted");
+    assert_eq!(
+        persisted.expanded,
+        vec![fs::canonicalize(&sub).unwrap()],
+        "session.toml holds only the filtered entry after boot"
+    );
+
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&outside).ok();
 }
