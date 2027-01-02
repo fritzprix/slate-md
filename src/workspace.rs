@@ -13,6 +13,27 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Shared progress counters updated by a background tree scan.
+/// Pure atomics: no GPUI dependency, safe to poll from any thread.
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    /// Regular non-hidden files discovered so far.
+    pub files: AtomicUsize,
+    /// Non-hidden subdirectories discovered so far (excluding the root).
+    pub dirs: AtomicUsize,
+}
+
+impl ScanProgress {
+    /// Snapshot of `(files, dirs)` discovered so far.
+    pub fn snapshot(&self) -> (usize, usize) {
+        (
+            self.files.load(Ordering::Relaxed),
+            self.dirs.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// File extensions treated as Markdown in the explorer (case-insensitive).
 pub const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
@@ -61,23 +82,55 @@ impl DirNode {
 /// A missing or unreadable root yields a tree carrying the root's name and
 /// no children (the explorer renders it as an empty folder).
 pub fn scan_tree(root: &Path) -> DirNode {
+    let cancel = AtomicBool::new(false);
+    let progress = ScanProgress::default();
+    scan_tree_cancellable(root, &cancel, &progress)
+        .expect("uncancelled scan_tree always completes")
+}
+
+/// Recursively scan `root` into a [`DirNode`] tree, checking `cancel`
+/// cooperatively and updating `progress` as entries are discovered.
+///
+/// Returns `None` if `cancel` becomes `true` before the scan completes.
+pub fn scan_tree_cancellable(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: &ScanProgress,
+) -> Option<DirNode> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut node = DirNode {
         path: root.to_path_buf(),
         name: DirNode::display_name(root),
         subdirs: Vec::new(),
         files: Vec::new(),
     };
-    fill_dir(root, &mut node);
-    node
+    if fill_dir(root, &mut node, cancel, progress) {
+        Some(node)
+    } else {
+        None
+    }
 }
 
-fn fill_dir(dir: &Path, node: &mut DirNode) {
+fn fill_dir(
+    dir: &Path,
+    node: &mut DirNode,
+    cancel: &AtomicBool,
+    progress: &ScanProgress,
+) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return true;
     };
     let mut subdirs: Vec<DirNode> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -94,13 +147,16 @@ fn fill_dir(dir: &Path, node: &mut DirNode) {
             if name.starts_with('.') {
                 continue;
             }
+            progress.dirs.fetch_add(1, Ordering::Relaxed);
             let mut child = DirNode {
                 path: path.clone(),
                 name,
                 subdirs: Vec::new(),
                 files: Vec::new(),
             };
-            fill_dir(&path, &mut child);
+            if !fill_dir(&path, &mut child, cancel, progress) {
+                return false;
+            }
             subdirs.push(child);
         } else if file_type.is_file() {
             // Issue #114: every regular file is listed, not just
@@ -112,6 +168,7 @@ fn fill_dir(dir: &Path, node: &mut DirNode) {
             if name.starts_with('.') {
                 continue;
             }
+            progress.files.fetch_add(1, Ordering::Relaxed);
             files.push(path);
         }
     }
@@ -121,6 +178,7 @@ fn fill_dir(dir: &Path, node: &mut DirNode) {
     files.sort();
     node.subdirs = subdirs;
     node.files = files;
+    true
 }
 
 #[cfg(test)]
@@ -299,6 +357,28 @@ mod tests {
         let tree = scan_tree(&root);
         assert!(tree.files.is_empty());
         assert!(tree.subdirs.is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancellable_scan_reports_progress_and_honors_cancel() {
+        let root = temp_tree("cancellable");
+        fs::create_dir_all(root.join("a").join("b")).unwrap();
+        touch(&root.join("one.md"));
+        touch(&root.join("a").join("two.md"));
+        touch(&root.join("a").join("b").join("three.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let progress = ScanProgress::default();
+        let tree = scan_tree_cancellable(&root, &cancel, &progress).expect("completes");
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(progress.snapshot(), (3, 2));
+
+        let cancelled = AtomicBool::new(true);
+        let progress_cancelled = ScanProgress::default();
+        assert!(scan_tree_cancellable(&root, &cancelled, &progress_cancelled).is_none());
+        assert_eq!(progress_cancelled.snapshot(), (0, 0));
+
         fs::remove_dir_all(&root).ok();
     }
 }

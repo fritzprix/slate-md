@@ -61,6 +61,7 @@ fn simulate_internal_drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: P
         modifiers: Modifiers::default(),
         click_count: 1,
     });
+    cx.run_until_parked();
 }
 
 /// Issue #116 (acceptance 1): dragging a file row onto a folder row
@@ -79,6 +80,7 @@ fn dragging_a_file_row_onto_a_folder_row_moves_it(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let from = probe_center(
@@ -140,6 +142,7 @@ fn dragging_a_folder_row_moves_the_whole_subtree(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let from = probe_center(
@@ -209,6 +212,7 @@ fn dropping_an_item_on_its_own_parent_is_a_silent_noop(cx: &mut TestAppContext) 
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let header = probe_center(cx, "explorer-header");
@@ -255,6 +259,7 @@ fn a_name_clash_blocks_the_move_with_a_toast(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let from = probe_center(
@@ -304,6 +309,7 @@ fn moving_a_folder_into_its_descendant_is_blocked(cx: &mut TestAppContext) {
             this.expanded.insert(dir.join("docs"));
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let from = probe_center(
@@ -358,6 +364,7 @@ fn an_open_document_follows_a_moved_file_and_stays_dirty(cx: &mut TestAppContext
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
     open_file(&app, cx, &dir.join("a.md"));
     make_dirty(&app, cx);

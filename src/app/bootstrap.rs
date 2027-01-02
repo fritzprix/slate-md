@@ -170,6 +170,8 @@ impl SlateApp {
             keybinding_warnings: keymap_layer::active_warnings(),
             workspace_root: None,
             tree: None,
+            tree_scan: None,
+            tree_scan_generation: 0,
             expanded: HashSet::new(),
             selected_folder: None,
             document: None,

@@ -31,6 +31,7 @@ fn delete_file_shows_undo_toast_and_restores_within_the_window(cx: &mut TestAppC
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Delete on the file row: immediate, and no modal for a file.
@@ -38,6 +39,7 @@ fn delete_file_shows_undo_toast_and_restores_within_the_window(cx: &mut TestAppC
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(!note.exists(), "the file moved to the OS trash");
@@ -66,6 +68,7 @@ fn delete_file_shows_undo_toast_and_restores_within_the_window(cx: &mut TestAppC
 
     // Undo within the 5s window restores the file from the buffer.
     click_center(cx, "toast-undo");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert_eq!(
         fs::read_to_string(&note).unwrap(),
@@ -103,12 +106,14 @@ fn delete_undo_expires_after_the_window_and_clears_the_buffer(cx: &mut TestAppCo
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("file-row-{}", md.display()));
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(
         cx.update(|_, app_cx| app.read(app_cx).delete_undo.is_some()),
@@ -156,6 +161,7 @@ fn deleting_the_open_document_closes_it_and_undo_reopens_with_content(cx: &mut T
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
     open_file(&app, cx, &md);
     // An unsaved edit: the live buffer diverges from the saved text.
@@ -173,6 +179,7 @@ fn deleting_the_open_document_closes_it_and_undo_reopens_with_content(cx: &mut T
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(!md.exists(), "the file moved to the trash");
@@ -188,6 +195,7 @@ fn deleting_the_open_document_closes_it_and_undo_reopens_with_content(cx: &mut T
 
     // Undo reopens the document with its preserved content.
     click_center(cx, "toast-undo");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert_eq!(
         fs::read_to_string(&md).unwrap(),
@@ -246,6 +254,7 @@ fn folder_delete_confirm_modal_counts_files_and_trashes_on_confirm(cx: &mut Test
             this.expanded.insert(docs.clone());
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
     // The open document lives inside the folder about to be deleted.
     open_file(&app, cx, &inner);
@@ -256,6 +265,7 @@ fn folder_delete_confirm_modal_counts_files_and_trashes_on_confirm(cx: &mut Test
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(
@@ -288,6 +298,7 @@ fn folder_delete_confirm_modal_counts_files_and_trashes_on_confirm(cx: &mut Test
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     click_center(cx, "folder-delete-cancel");
     draw_frame(&app, cx);
@@ -303,8 +314,10 @@ fn folder_delete_confirm_modal_counts_files_and_trashes_on_confirm(cx: &mut Test
     right_click_probe(cx, row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     click_center(cx, "folder-delete-confirm");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(!docs.exists(), "the folder moved to the OS trash");
@@ -352,6 +365,7 @@ fn undo_with_another_dirty_document_open_routes_through_the_dialog(cx: &mut Test
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Delete the file that is open, then open (and dirty) another.
@@ -361,6 +375,7 @@ fn undo_with_another_dirty_document_open_routes_through_the_dialog(cx: &mut Test
     right_click_probe(cx, a_row);
     draw_frame(&app, cx);
     click_center(cx, "context-menu-delete");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     open_file(&app, cx, &b_md);
     make_dirty(&app, cx);
@@ -368,6 +383,7 @@ fn undo_with_another_dirty_document_open_routes_through_the_dialog(cx: &mut Test
 
     // Undo now: the reopen must not silently replace the dirty b.md.
     click_center(cx, "toast-undo");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(a_md.exists(), "the restored file is back on disk");
     assert_eq!(pending_close_kind(&app, cx), Some("switch-to"));
@@ -409,6 +425,7 @@ fn new_folder_entry_creates_and_selects_the_folder(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Right-click the folder and take the New Folder entry.
@@ -431,6 +448,7 @@ fn new_folder_entry_creates_and_selects_the_folder(cx: &mut TestAppContext) {
     // Type the name and commit with Enter — the real key path.
     set_pending_input(&app, cx, "reports");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
@@ -486,6 +504,7 @@ fn new_folder_empty_and_duplicate_names_resolve(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // A root file row's New Folder entry scopes to the root itself.
@@ -504,6 +523,7 @@ fn new_folder_empty_and_duplicate_names_resolve(cx: &mut TestAppContext) {
     // existing sibling.
     set_pending_input(&app, cx, "   ");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
     assert!(
@@ -519,6 +539,7 @@ fn new_folder_empty_and_duplicate_names_resolve(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
     set_pending_input(&app, cx, "untitled folder");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
     assert!(
@@ -553,6 +574,7 @@ fn new_folder_separator_name_falls_back_to_default(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let a_row = leak_selector(format!("file-row-{}", dir.join("a.md").display()));
@@ -565,6 +587,7 @@ fn new_folder_separator_name_falls_back_to_default(cx: &mut TestAppContext) {
     // inside the target folder — not at the temp root.
     set_pending_input(&app, cx, &escape_me.display().to_string());
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
     assert!(
@@ -584,6 +607,7 @@ fn new_folder_separator_name_falls_back_to_default(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
     set_pending_input(&app, cx, "..");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
     assert!(
@@ -608,6 +632,7 @@ fn escape_cancels_the_new_folder_input(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let docs_row = leak_selector(format!("folder-row-{}", docs.display()));
@@ -653,6 +678,7 @@ fn new_folder_prompt_is_superseded_by_new_file(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Open the new-folder prompt under the folder…
@@ -681,6 +707,7 @@ fn new_folder_prompt_is_superseded_by_new_file(cx: &mut TestAppContext) {
     // The commit rides the fresh kind: a file, never a folder.
     set_pending_input(&app, cx, "note.md");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
     assert!(

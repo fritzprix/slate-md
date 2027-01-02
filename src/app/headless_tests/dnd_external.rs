@@ -48,6 +48,7 @@ fn simulate_external_drop(
         paths: ExternalPaths(paths.into_iter().collect()),
     });
     cx.simulate_event(FileDropEvent::Submit { position });
+    cx.run_until_parked();
 }
 
 /// The workspace fixture shared by the drop tests: `dir` holds one
@@ -100,6 +101,7 @@ fn dropping_external_file_on_folder_row_copies_into_it(cx: &mut TestAppContext) 
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let docs_center = probe_center(
@@ -158,6 +160,7 @@ fn dropping_on_explorer_header_copies_into_workspace_root(cx: &mut TestAppContex
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let header_center = probe_center(cx, "explorer-header");
@@ -193,6 +196,7 @@ fn dropping_on_file_row_is_rejected_without_touching_disk(cx: &mut TestAppContex
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row_center = probe_center(
@@ -236,6 +240,7 @@ fn drag_hover_expands_collapsed_folder_after_dwell(cx: &mut TestAppContext) {
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let center = probe_center(
@@ -300,6 +305,7 @@ fn moving_the_drag_away_cancels_the_pending_expansion(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let alpha = dir.join("alpha");
@@ -354,6 +360,7 @@ fn drag_exit_clears_highlight_and_pending_expansion(cx: &mut TestAppContext) {
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let center = probe_center(
@@ -403,6 +410,7 @@ fn held_button_move_without_an_active_drag_does_not_highlight(cx: &mut TestAppCo
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let center = probe_center(
@@ -458,6 +466,7 @@ fn drag_over_rejected_explorer_areas_clears_highlight_and_wake(cx: &mut TestAppC
             this.set_workspace_root(fx.dir.clone(), cx)
         });
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let drag = |position: Point<Pixels>| FileDropEvent::Entered {

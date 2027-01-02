@@ -422,7 +422,7 @@ impl SlateApp {
                 match fs_ops::rename_in_parent(&path, &new_name) {
                     Ok(new_path) => {
                         self.pending_inline_input = None;
-                        self.finish_rename(&path, &new_path);
+                        self.finish_rename(&path, &new_path, cx);
                         let image_base_dir = self
                             .document
                             .as_ref()
@@ -451,7 +451,7 @@ impl SlateApp {
     /// in the caller's form: [`fs_ops::rename_in_parent`] builds the
     /// new path from the given parent, so no platform form drifts in
     /// (the #122 Windows rule).
-    fn finish_rename(&mut self, old: &Path, new: &Path) {
+    fn finish_rename(&mut self, old: &Path, new: &Path, cx: &mut Context<Self>) {
         if let Some(doc) = self.document.as_mut() {
             if doc.path == old {
                 doc.path = new.to_path_buf();
@@ -493,9 +493,7 @@ impl SlateApp {
         if let Some(path) = remapped_selection {
             self.selected_folder = Some(path);
         }
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
     }
 
     /// Issue #124: the New Folder entry — the target folder expands
@@ -561,9 +559,7 @@ impl SlateApp {
         // `finish_new_file` selecting the new file's parent).
         self.expanded.insert(folder.clone());
         self.selected_folder = Some(path);
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         cx.notify();
     }
 
@@ -647,9 +643,7 @@ impl SlateApp {
         if selection_gone {
             self.selected_folder = None;
         }
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         cx.notify();
     }
 
@@ -692,9 +686,7 @@ impl SlateApp {
         if was_open {
             self.close_document(window, cx);
         }
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         let name = display_name_of(path);
         self.show_undo_toast(
             format!("\"{name}\" deleted"),
@@ -735,9 +727,7 @@ impl SlateApp {
                 self.request_open_file(path, window, cx);
             }
         }
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         cx.notify();
     }
 
@@ -802,9 +792,7 @@ impl SlateApp {
                 self.selected_folder = Some(parent.to_path_buf());
             }
         }
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         self.request_open_file(path, window, cx);
     }
 
