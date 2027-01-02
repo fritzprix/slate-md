@@ -146,12 +146,14 @@ fn config_base() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|home| home.join(".config")))
 }
 
+/// Issue #253 (M1, CI): the home-directory helper is only called by the
+/// macOS and Linux [`config_base`] variants — the Windows variant
+/// resolves `%APPDATA%` directly — so it is gated to the platforms that
+/// use it. Ungated, the Windows job's `cargo check` under `-D warnings`
+/// (`scripts/verify.sh`, wired into CI by this PR) fails on dead code.
+#[cfg(not(target_os = "windows"))]
 fn home_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let var = "USERPROFILE";
-    #[cfg(not(target_os = "windows"))]
-    let var = "HOME";
-    std::env::var_os(var).map(PathBuf::from)
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 #[cfg(test)]
