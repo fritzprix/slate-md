@@ -176,6 +176,9 @@ impl SlateApp {
         self.explorer_search = None;
         self.search_scan_generation += 1;
         self.search_scan_task = None;
+        // Issue #253 (M1): the workspace set/switch is the session's
+        // anchor — persist eagerly (ADR-02).
+        self.save_session();
         cx.notify();
     }
 

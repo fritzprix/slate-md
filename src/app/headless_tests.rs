@@ -42,6 +42,7 @@ mod keybinding_save;
 mod keybindings_section;
 mod pdf_export;
 mod rendered_layout;
+mod session_restore;
 mod settings;
 mod theme_picker;
 mod theme_presets;

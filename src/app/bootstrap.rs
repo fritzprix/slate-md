@@ -4,6 +4,7 @@
 use super::*;
 use crate::cli::CliTarget;
 use crate::editor_highlight;
+use crate::session::{SessionState, validate_open_file, validate_workspace_root};
 use crate::theme_github::UreqTransport;
 
 impl SlateApp {
@@ -228,18 +229,56 @@ impl SlateApp {
     /// the same way the UI would: the canonical root becomes the
     /// workspace root (recorded in [`recent::RecentFolders`] through
     /// [`Self::set_workspace_root`]) and the Markdown file, when
-    /// present, opens in the document pane. `None` is exactly
-    /// [`Self::new`].
+    /// present, opens in the document pane — and the target is
+    /// persisted as the latest session (issue #253, SPEC REQ-003).
+    /// `None` is [`Self::new`] plus the session restore (issue #253,
+    /// SPEC REQ-002): the validated `workspace_root` and `open_file`
+    /// from `<config_dir>/session.toml`, with silent degradation —
+    /// a missing, unreadable, or corrupt file (or an unresolvable
+    /// config dir) boots into the empty state, never a toast (ADR-04).
     pub fn new_with_target(
         window: &mut Window,
         cx: &mut Context<Self>,
         target: Option<CliTarget>,
     ) -> Self {
         let mut app = Self::new(window, cx);
-        if let Some(target) = target {
-            app.set_workspace_root(target.root, cx);
-            if let Some(file) = target.file {
-                app.open_file(file, window, cx);
+        match target {
+            Some(target) => {
+                app.set_workspace_root(target.root, cx);
+                if let Some(file) = target.file {
+                    app.open_file(file, window, cx);
+                }
+                // Issue #253 (M1): the CLI target wins over
+                // `session.toml` and becomes the latest session, so a
+                // subsequent no-arg launch resumes from it (REQ-003).
+                app.save_session();
+            }
+            None => {
+                // Issue #253 (M1, DESIGN §Data Flow): a no-arg launch
+                // restores the persisted workspace + file. Every gate
+                // degrades silently (ADR-04): an unresolvable config
+                // dir or a missing/corrupt `session.toml` leaves the
+                // empty state; an invalid `workspace_root` skips the
+                // file too; a missing/unreadable `open_file` restores
+                // the workspace with an empty document pane.
+                if let Some(dir) = recent::config_dir() {
+                    if let Some(session) = SessionState::load(&dir) {
+                        if let Some(root) = session
+                            .workspace_root
+                            .as_deref()
+                            .and_then(validate_workspace_root)
+                        {
+                            app.set_workspace_root(root, cx);
+                            if let Some(file) = session
+                                .open_file
+                                .as_deref()
+                                .and_then(validate_open_file)
+                            {
+                                app.open_file(file, window, cx);
+                            }
+                        }
+                    }
+                }
             }
         }
         app

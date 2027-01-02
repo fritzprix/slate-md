@@ -44,6 +44,7 @@ mod recent;
 mod render_cache;
 mod rendered;
 mod scroll_sync;
+mod session;
 mod surfaces;
 mod theme;
 mod theme_github;

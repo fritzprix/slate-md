@@ -5,8 +5,16 @@
 //! the label shown in the mode bar and its keycap hint — decision #1
 //! (option C): keycaps live inside the mode buttons, `⌘1`/`⌘2`/`⌘3`.
 
+use serde::{Deserialize, Serialize};
+
 /// The three document pane modes of the app shell.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// Issue #253 (M1): `Serialize`/`Deserialize` land here so the session
+/// wire format (`session.toml`, DESIGN §Data Flow) can persist the
+/// active mode as snake_case (`"split_edit"` / `"raw_markdown"` /
+/// `"full_rendered"`); M2 / #254 restores it on boot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ViewMode {
     /// 1:1 horizontal split: raw text editor on the left, live preview on
     /// the right.
@@ -15,6 +23,15 @@ pub enum ViewMode {
     RawMarkdown,
     /// Full-width rendered preview pane.
     FullRendered,
+}
+
+impl Default for ViewMode {
+    /// Issue #253 (M1): the session-restore default — a fresh boot or
+    /// a corrupt `session.toml` starts in Split Edit, matching the
+    /// app's initial mode (DESIGN §Data Flow).
+    fn default() -> Self {
+        ViewMode::SplitEdit
+    }
 }
 
 impl ViewMode {
