@@ -138,6 +138,7 @@ fn explorer_lists_non_markdown_files_and_hides_dotfiles(cx: &mut TestAppContext)
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = |name: &str| leak_selector(format!("file-row-{}", dir.join(name).display()));
@@ -196,6 +197,7 @@ fn clicking_non_markdown_row_shows_toast_and_keeps_document(cx: &mut TestAppCont
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     click_center(cx, leak_selector(format!("file-row-{}", note.display())));
@@ -235,4 +237,135 @@ fn clicking_non_markdown_row_shows_toast_and_keeps_document(cx: &mut TestAppCont
     );
 
     fs::remove_dir_all(&dir).ok();
+}
+
+/// Opening a folder starts an asynchronous background scan and paints
+/// the explorer loading UI immediately (never blocking the UI thread);
+/// once the background scan settles, the loading UI disappears and the
+/// scanned tree rows appear.
+#[gpui::test]
+fn opening_folder_shows_loading_ui_until_background_scan_settles(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws-loading-ui");
+    fs::create_dir_all(dir.join("notes")).unwrap();
+    fs::write(dir.join("readme.md"), "# hi\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    // Before the background scan runs, the explorer paints the loading
+    // state and keeps the tree empty.
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-loading").is_some(),
+        "loading UI renders while background scan is in flight"
+    );
+    assert!(
+        cx.debug_bounds("explorer-loading-progress").is_some(),
+        "progress subtitle renders while scanning"
+    );
+    assert!(
+        cx.debug_bounds("explorer-loading-cancel").is_some(),
+        "cancel action renders while scanning"
+    );
+    let row = leak_selector(format!("file-row-{}", dir.join("readme.md").display()));
+    assert!(
+        cx.debug_bounds(row).is_none(),
+        "tree rows do not render before scan finishes"
+    );
+
+    // Once the background scan settles, the loading UI is replaced by
+    // the scanned tree rows.
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-loading").is_none(),
+        "loading UI clears once scan completes"
+    );
+    assert!(
+        cx.debug_bounds(row).is_some(),
+        "scanned file row renders after scan settles"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Clicking Cancel while an initial folder scan is in flight stops the
+/// scan and returns the explorer to the quiet empty state; even after
+/// background tasks drain, the cancelled scan never installs a tree.
+#[gpui::test]
+fn cancelling_folder_loading_returns_to_empty_state(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir = unique_temp_dir("ws-loading-cancel");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.md"), "# a\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
+    });
+    draw_frame(&app, cx);
+    assert!(
+        cx.debug_bounds("explorer-loading-cancel").is_some(),
+        "cancel link paints while scan is in flight"
+    );
+
+    // Invoke cancel directly before `run_until_parked` (simulating a
+    // click while a large scan is still running on the background
+    // thread — `simulate_click` drains background tasks between
+    // mouse-down and mouse-up, which finishes a 1-file scan first).
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| this.cancel_tree_scan(cx));
+    });
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(shell.workspace_root.is_none(), "workspace root cleared");
+        assert!(shell.tree.is_none(), "cancelled scan never installed tree");
+        assert!(shell.tree_scan.is_none(), "scan handle dropped");
+    });
+    assert!(
+        cx.debug_bounds("explorer-loading").is_none(),
+        "loading UI dismissed"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Switching to a second folder while the first folder's scan is still
+/// in flight supersedes the first scan so only the second folder's
+/// tree lands.
+#[gpui::test]
+fn switching_folder_mid_scan_supersedes_previous_scan(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new(window, cx));
+    let dir_a = unique_temp_dir("ws-loading-a");
+    let dir_b = unique_temp_dir("ws-loading-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("old.md"), "# old\n").unwrap();
+    fs::write(dir_b.join("new.md"), "# new\n").unwrap();
+
+    cx.update(|_, app_cx| {
+        app.update(app_cx, |this, cx| {
+            this.set_workspace_root(dir_a.clone(), cx);
+            this.set_workspace_root(dir_b.clone(), cx);
+        });
+    });
+    cx.run_until_parked();
+    draw_frame(&app, cx);
+
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.workspace_root.as_deref(), Some(dir_b.as_path()));
+        let tree = shell.tree.as_ref().expect("second tree loaded");
+        assert_eq!(tree.path, dir_b);
+        assert_eq!(tree.files, vec![dir_b.join("new.md")]);
+    });
+
+    fs::remove_dir_all(&dir_a).ok();
+    fs::remove_dir_all(&dir_b).ok();
 }

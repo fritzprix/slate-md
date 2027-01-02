@@ -31,12 +31,14 @@ fn seed_search_workspace(dir: &Path) {
     fs::write(dir.join("docs/inner-spec.md"), "delta\nspec inside\n").unwrap();
 }
 
-/// Sets the workspace root through the shell's real entry point.
+/// Sets the workspace root through the shell's real entry point and
+/// waits for the background tree scan to settle.
 fn set_root(app: &Entity<SlateApp>, cx: &mut VisualTestContext, dir: &Path) {
     cx.update(|_, app_cx| {
         let target = dir.to_path_buf();
         app.update(app_cx, |this, cx| this.set_workspace_root(target, cx));
     });
+    cx.run_until_parked();
 }
 
 /// Opens the search through the real context-menu path: right-click

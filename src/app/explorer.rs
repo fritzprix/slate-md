@@ -6,7 +6,9 @@ use gpui::{
     ParentElement, Styled, Window, div, px, rgb,
 };
 use gpui_base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
+use gpui_component::Sizable as _;
 use gpui_component::input::Input;
+use gpui_component::spinner::Spinner;
 use gpui_component::theme::ActiveTheme as _;
 
 /// Open-file row tint, light theme (design doc §6).
@@ -149,39 +151,6 @@ impl SlateApp {
         self.set_workspace_root(dir, cx);
     }
 
-    pub(crate) fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        self.tree = Some(workspace::scan_tree(&dir));
-        self.workspace_root = Some(dir.clone());
-        // Issue #63: move the opened folder to the top of the recent
-        // list and persist best-effort — a failed save never blocks
-        // opening the folder.
-        self.recent.record(&dir);
-        if let Some(config) = recent::config_dir() {
-            let _ = self.recent.save(&config);
-        }
-        // The root starts expanded; the selection resets to "root" so the
-        // header [+ New File] button targets it until another folder is
-        // clicked (issue #7).
-        self.expanded = HashSet::from([dir]);
-        self.selected_folder = None;
-        self.context_menu = None;
-        // Issue #66: a pending inline input (new-file, new-folder
-        // (issue #124), or rename) targets the old workspace's paths —
-        // it cannot survive the switch.
-        self.pending_inline_input = None;
-        // Issue #126: the search mode's scope and filter target the
-        // old workspace's paths too — the filter row, the pruned tree,
-        // and the matches section all disappear with the state, and a
-        // late scan wake is cancelled by the generation bump.
-        self.explorer_search = None;
-        self.search_scan_generation += 1;
-        self.search_scan_task = None;
-        // Issue #253 (M1): the workspace set/switch is the session's
-        // anchor — persist eagerly (ADR-02).
-        self.save_session();
-        cx.notify();
-    }
-
     /// Left column (20%): the file explorer panel (issue #7, §5.2) —
     /// the quiet empty state (decision #9, option B) or the persistent
     /// header above the expandable Markdown tree.
@@ -217,8 +186,13 @@ impl SlateApp {
                 } else {
                     OPEN_ROW_TINT
                 };
+                let body = if self.is_tree_loading() {
+                    self.explorer_loading()
+                } else {
+                    self.tree_scroll(tint, dirty)
+                };
                 pane.child(self.explorer_header())
-                    .child(self.tree_scroll(tint, dirty))
+                    .child(body)
                     .into_any_element()
             }
         }
@@ -311,6 +285,8 @@ impl SlateApp {
             .selected_folder
             .clone()
             .or_else(|| self.workspace_root.clone());
+        let loading = self.is_tree_loading();
+        let rescanning = self.is_tree_rescanning();
         div()
             .id("explorer-header")
             .debug_selector(|| "explorer-header".to_string())
@@ -328,29 +304,45 @@ impl SlateApp {
             })
             .child(
                 div()
-                    .id("explorer-root-name")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(root_name),
-            )
-            .child(
-                div()
-                    .id("explorer-new-file")
-                    .text_color(rgb(c.accent))
-                    .cursor_pointer()
-                    .child("+ New File")
-                    .on_click(move |_, window, cx| {
-                        if let Some(dir) = target.clone() {
-                            entity.update(cx, |this, cx| this.prompt_new_file_in(dir, window, cx));
-                        }
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("explorer-root-name")
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(root_name),
+                    )
+                    .when(rescanning, |this| {
+                        this.child(Spinner::new().xsmall().color(rgb(c.muted).into()))
                     }),
             )
+            .when(!loading, |this| {
+                this.child(
+                    div()
+                        .id("explorer-new-file")
+                        .text_color(rgb(c.accent))
+                        .cursor_pointer()
+                        .child("+ New File")
+                        .on_click(move |_, window, cx| {
+                            if let Some(dir) = target.clone() {
+                                entity.update(cx, |this, cx| {
+                                    this.prompt_new_file_in(dir, window, cx)
+                                });
+                            }
+                        }),
+                )
+            })
             // Issue #123: right-click on the header opens the unified
             // context menu scoped to the workspace root (Rename/Delete
             // disabled there).
             .on_aux_click(move |_click, window, cx| {
                 let at = window.mouse_position();
                 entity_menu.update(cx, |this, cx| {
-                    this.open_context_menu(ContextMenuTarget::Empty, at, cx)
+                    if !this.is_tree_loading() {
+                        this.open_context_menu(ContextMenuTarget::Empty, at, cx);
+                    }
                 });
             })
             .on_mouse_move(move |event, _window, cx| {
@@ -879,12 +871,14 @@ impl SlateApp {
 }
 
 mod drag_drop;
+mod tree_scan;
 
 // Keep the `explorer::…` names the app glob re-export (`pub(crate) use
 // explorer::*;` in `app.rs`) and the facade itself use working after the
 // move-only split (issue #229).
 pub(crate) use drag_drop::InternalDragPreview;
 use drag_drop::drag_payload_label;
+pub(crate) use tree_scan::TreeScanState;
 
 /// One "Recent" row (issue #63): the folder name with its full path as
 /// secondary text. Clicking opens the folder when it still exists on

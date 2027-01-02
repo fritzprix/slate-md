@@ -121,6 +121,7 @@ fn folder_row_right_click_opens_the_five_entry_menu(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("folder-row-{}", dir.join("docs").display()));
@@ -172,6 +173,7 @@ fn file_row_right_click_scopes_new_file_to_the_parent(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("file-row-{}", dir.join("a.md").display()));
@@ -226,6 +228,7 @@ fn empty_space_and_header_disable_rename_and_delete(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // A point inside the tree container, below every row.
@@ -326,6 +329,7 @@ fn new_folder_delete_and_search_close_the_menu_without_side_effects(cx: &mut Tes
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
     open_file(&app, cx, &a_md);
     draw_frame(&app, cx);
@@ -400,6 +404,7 @@ fn rename_commit_renames_disk_tree_and_open_document(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
     let a_md = dir.join("a.md");
     open_file(&app, cx, &a_md);
@@ -434,6 +439,7 @@ fn rename_commit_renames_disk_tree_and_open_document(cx: &mut TestAppContext) {
     // Type the new name and commit with Enter — the real key path.
     set_pending_input(&app, cx, "b.md");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
@@ -498,6 +504,7 @@ fn rename_collision_keeps_the_input_open_and_toasts(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("file-row-{}", a_md.display()));
@@ -508,6 +515,7 @@ fn rename_collision_keeps_the_input_open_and_toasts(cx: &mut TestAppContext) {
 
     set_pending_input(&app, cx, "b.md");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert_eq!(
@@ -547,6 +555,7 @@ fn rename_invalid_and_unchanged_names_are_handled(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("file-row-{}", a_md.display()));
@@ -558,6 +567,7 @@ fn rename_invalid_and_unchanged_names_are_handled(cx: &mut TestAppContext) {
     // Invalid: a separator makes the name a path — rejected, input open.
     set_pending_input(&app, cx, "sub/x.md");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert_eq!(
         pending_inline(&app, cx),
@@ -573,6 +583,7 @@ fn rename_invalid_and_unchanged_names_are_handled(cx: &mut TestAppContext) {
     // Unchanged: the same name cancels silently.
     set_pending_input(&app, cx, "a.md");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(
         pending_inline(&app, cx).is_none(),
@@ -588,6 +599,7 @@ fn rename_invalid_and_unchanged_names_are_handled(cx: &mut TestAppContext) {
     draw_frame(&app, cx);
     set_pending_input(&app, cx, "   ");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
     assert!(pending_inline(&app, cx).is_none(), "the empty name cancels");
     cx.update(|_, app_cx| {
@@ -612,6 +624,7 @@ fn escape_cancels_the_rename_input_and_the_menu(cx: &mut TestAppContext) {
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let row = leak_selector(format!("file-row-{}", a_md.display()));
@@ -664,6 +677,7 @@ fn folder_rename_repoints_expansion_selection_and_open_document(cx: &mut TestApp
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Expand and select the folder through its real row click.
@@ -685,6 +699,7 @@ fn folder_rename_repoints_expansion_selection_and_open_document(cx: &mut TestApp
     draw_frame(&app, cx);
     set_pending_input(&app, cx, "renamed");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     assert!(pending_inline(&app, cx).is_none(), "the input closed");
@@ -748,6 +763,7 @@ fn selected_folder_repoints_when_an_ancestor_is_renamed(cx: &mut TestAppContext)
     cx.update(|_, app_cx| {
         app.update(app_cx, |this, cx| this.set_workspace_root(dir.clone(), cx));
     });
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     // Opening a file inside the nested folder selects its parent
@@ -776,6 +792,7 @@ fn selected_folder_repoints_when_an_ancestor_is_renamed(cx: &mut TestAppContext)
     draw_frame(&app, cx);
     set_pending_input(&app, cx, "sub2");
     cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
     draw_frame(&app, cx);
 
     let renamed_deep = dir.join("sub2").join("deep");

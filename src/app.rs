@@ -281,7 +281,15 @@ pub struct SlateApp {
     /// The scanned tree for [`Self::workspace_root`] (issue #7): folders
     /// expand/collapse. Issue #114: every non-hidden file is listed —
     /// the explorer greys the non-Markdown rows instead of hiding them.
+    /// `None` while an initial folder scan is in flight.
     tree: Option<DirNode>,
+    /// Active background workspace tree scan (initial load or in-place
+    /// rescan), if any. Dropping it cancels the GPUI task; its shared
+    /// atomic flag cooperatively stops the worker thread.
+    tree_scan: Option<TreeScanState>,
+    /// Monotonically increasing generation counter for workspace tree
+    /// scans so a superseded or cancelled scan never overwrites the tree.
+    tree_scan_generation: u64,
     /// Directories the user has expanded (the root starts expanded).
     expanded: HashSet<PathBuf>,
     /// Folder targeted by the header [+ New File] button; `None` = root.

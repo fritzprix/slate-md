@@ -81,9 +81,7 @@ impl SlateApp {
         self.drop_hover = None;
         self.drop_hover_task = None;
         let summary = fs_ops::copy_into_target(&target, &sources);
-        if let Some(root) = self.workspace_root.clone() {
-            self.tree = Some(workspace::scan_tree(&root));
-        }
+        self.rescan_workspace(cx);
         self.show_toast(fs_ops::summary_toast(&summary), cx);
     }
 
@@ -134,9 +132,7 @@ impl SlateApp {
                 }
                 // Rescan in place — the expansion state and the selected
                 // folder survive (the `copy_external_paths` pattern).
-                if let Some(root) = self.workspace_root.clone() {
-                    self.tree = Some(workspace::scan_tree(&root));
-                }
+                self.rescan_workspace(cx);
                 self.show_toast(fs_ops::move_toast(&source, &target), cx);
             }
         }
