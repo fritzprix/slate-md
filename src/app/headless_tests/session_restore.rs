@@ -2,17 +2,24 @@
 //! restores the persisted workspace/file with silent degradation
 //! (SPEC REQ-002), the CLI target overrides and persists (REQ-003),
 //! and `CloseFile` clears `open_file` while keeping `workspace_root`
-//! (REQ-004). The pure wire-format and validation gates are
-//! unit-tested in `src/session.rs`; these tests drive the real
-//! `SlateApp::new_with_target` boot path under config isolation.
+//! (REQ-004). Issue #254 (M2): the layout fields restore too —
+//! `mode`, `explorer_collapsed`, and the `expanded` set through
+//! [`filter_expanded`](crate::session::filter_expanded) (REQ-004/
+//! REQ-005) — with eager persistence on mode switch, sidebar toggle,
+//! and folder expand/collapse, and the CLI branch never inheriting
+//! stale expansion entries. The pure wire-format and validation
+//! gates are unit-tested in `src/session.rs`; these tests drive the
+//! real `SlateApp::new_with_target` boot path under config isolation.
 
 use super::helpers::{draw_frame, editor_text, seed, unique_temp_dir};
 use crate::app::SlateApp;
 use crate::cli::CliTarget;
 use crate::recent;
 use crate::session::{SESSION_FILE, SessionState};
-use crate::CloseFile;
+use crate::view_mode::ViewMode;
+use crate::{CloseFile, ModeSplit, ToggleExplorer};
 use gpui::TestAppContext;
+use std::collections::HashSet;
 use std::fs;
 
 /// Seed `<config_dir>/session.toml` with the two M1-restored fields
@@ -232,5 +239,186 @@ fn close_file_clears_open_file_and_keeps_workspace(cx: &mut TestAppContext) {
     );
     assert_eq!(persisted.open_file, None, "open_file cleared");
 
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #254 (M2, REQ-004): a no-arg boot restores the layout
+/// fields — `mode`, `explorer_collapsed`, and the `expanded` set —
+/// and each eager hook re-persists: a mode switch, a sidebar toggle,
+/// and a folder collapse all land in `session.toml`.
+#[gpui::test]
+fn layout_restores_on_boot_and_persists_on_toggle(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let config = recent::config_dir().expect("isolated config dir");
+    let dir = unique_temp_dir("session-layout");
+    fs::create_dir_all(&dir).unwrap();
+    let sub = dir.join("journal");
+    fs::create_dir_all(&sub).unwrap();
+    let md = dir.join("doc.md");
+    fs::write(&md, "# layout\n").unwrap();
+    let root = fs::canonicalize(&dir).unwrap();
+    let sub_canonical = fs::canonicalize(&sub).unwrap();
+    let md_canonical = fs::canonicalize(&md).unwrap();
+    SessionState {
+        workspace_root: Some(root.clone()),
+        open_file: Some(md_canonical.clone()),
+        expanded: vec![root.clone(), sub_canonical.clone()],
+        mode: ViewMode::FullRendered,
+        explorer_collapsed: true,
+    }
+    .save(&config)
+    .expect("session save into the isolated config dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new_with_target(window, cx, None));
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.mode, ViewMode::FullRendered, "mode restores");
+        assert!(shell.explorer_collapsed, "sidebar collapse restores");
+        assert_eq!(
+            shell.expanded,
+            HashSet::from([root.clone(), sub_canonical.clone()]),
+            "expansion set restores"
+        );
+    });
+
+    // Mode switch persists eagerly (REQ-004).
+    cx.dispatch_action(ModeSplit);
+    cx.run_until_parked();
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.mode, ViewMode::SplitEdit, "mode switched");
+    });
+    let persisted = SessionState::load(&config).expect("mode switch persisted");
+    assert_eq!(persisted.mode, ViewMode::SplitEdit);
+
+    // Sidebar toggle persists eagerly (REQ-004).
+    cx.dispatch_action(ToggleExplorer);
+    cx.run_until_parked();
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(!shell.explorer_collapsed, "sidebar expanded again");
+    });
+    let persisted = SessionState::load(&config).expect("sidebar toggle persisted");
+    assert!(!persisted.explorer_collapsed);
+
+    // Folder collapse persists eagerly (REQ-004).
+    cx.update(|_, app_cx| {
+        let sub = sub_canonical.clone();
+        app.update(app_cx, |shell, shell_cx| shell.toggle_folder(sub, shell_cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert!(
+            !shell.expanded.contains(&sub_canonical),
+            "collapsed folder leaves the expansion set"
+        );
+    });
+    let persisted = SessionState::load(&config).expect("folder collapse persisted");
+    assert_eq!(
+        persisted.expanded,
+        vec![root],
+        "only the root stays expanded on disk"
+    );
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #254 (M2, REQ-005): stale `expanded` entries never survive
+/// a boot — deleted paths, non-directories, and out-of-tree
+/// directories are dropped by `filter_expanded`, leaving only the
+/// valid in-tree directory (canonicalized).
+#[gpui::test]
+fn stale_expanded_entries_dropped_on_boot(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let config = recent::config_dir().expect("isolated config dir");
+    let dir = unique_temp_dir("session-stale");
+    fs::create_dir_all(&dir).unwrap();
+    let sub = dir.join("journal");
+    fs::create_dir_all(&sub).unwrap();
+    let file = dir.join("notes.txt");
+    fs::write(&file, "x").unwrap();
+    let outside = unique_temp_dir("session-stale-outside");
+    let root = fs::canonicalize(&dir).unwrap();
+    SessionState {
+        workspace_root: Some(root.clone()),
+        open_file: None,
+        // One valid directory + deleted + non-directory + out-of-tree.
+        expanded: vec![sub.clone(), dir.join("deleted"), file.clone(), outside.clone()],
+        ..SessionState::default()
+    }
+    .save(&config)
+    .expect("session save into the isolated config dir");
+
+    let (app, cx) = cx.add_window_view(|window, cx| SlateApp::new_with_target(window, cx, None));
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.workspace_root.as_deref(), Some(root.as_path()));
+        assert_eq!(
+            shell.expanded,
+            HashSet::from([fs::canonicalize(&sub).unwrap()]),
+            "only the valid in-tree directory survives"
+        );
+    });
+
+    fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&outside).ok();
+}
+
+/// Issue #254 (M2, DESIGN §Data Flow): a CLI launch into workspace B
+/// ignores the stale `expanded` set of session A — the tree boots
+/// with only the CLI workspace root expanded, and the persisted file
+/// reflects workspace B.
+#[gpui::test]
+fn cli_boot_does_not_apply_stale_expanded(cx: &mut TestAppContext) {
+    let _isolation = seed(cx);
+    let config = recent::config_dir().expect("isolated config dir");
+    // Session A: workspace root + an expanded subdir...
+    let old_root = unique_temp_dir("session-stale-a");
+    fs::create_dir_all(&old_root).unwrap();
+    let old_sub = old_root.join("journal");
+    fs::create_dir_all(&old_sub).unwrap();
+    let old_root = fs::canonicalize(&old_root).unwrap();
+    SessionState {
+        workspace_root: Some(old_root.clone()),
+        open_file: None,
+        expanded: vec![old_root.clone(), fs::canonicalize(&old_sub).unwrap()],
+        ..SessionState::default()
+    }
+    .save(&config)
+    .expect("session save into the isolated config dir");
+    // ...and the CLI opens a different workspace B.
+    let dir = unique_temp_dir("session-cli-b");
+    fs::create_dir_all(&dir).unwrap();
+    let root_b = fs::canonicalize(&dir).unwrap();
+    let target = CliTarget {
+        root: root_b.clone(),
+        file: None,
+    };
+
+    let (app, cx) =
+        cx.add_window_view(move |window, cx| SlateApp::new_with_target(window, cx, Some(target)));
+    draw_frame(&app, cx);
+    cx.update(|_, app_cx| {
+        let shell = app.read(app_cx);
+        assert_eq!(shell.workspace_root.as_deref(), Some(root_b.as_path()));
+        assert_eq!(
+            shell.expanded,
+            HashSet::from([root_b.clone()]),
+            "only the CLI workspace root is expanded — no stale entries"
+        );
+    });
+
+    let persisted = SessionState::load(&config).expect("CLI boot persisted");
+    assert_eq!(persisted.workspace_root.as_deref(), Some(root_b.as_path()));
+    assert_eq!(
+        persisted.expanded,
+        vec![root_b],
+        "persisted expansion is the CLI root only"
+    );
+
+    fs::remove_dir_all(&old_root).ok();
     fs::remove_dir_all(&dir).ok();
 }

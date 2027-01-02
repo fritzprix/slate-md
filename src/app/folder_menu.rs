@@ -199,6 +199,9 @@ impl SlateApp {
         if !self.expanded.insert(dir.clone()) {
             self.expanded.remove(&dir);
         }
+        // Issue #254 (M2, REQ-004): the expansion set is session
+        // state — persist eagerly on expand/collapse (ADR-02).
+        self.save_session();
         cx.notify();
     }
 

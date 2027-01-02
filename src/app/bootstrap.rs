@@ -4,7 +4,7 @@
 use super::*;
 use crate::cli::CliTarget;
 use crate::editor_highlight;
-use crate::session::{SessionState, validate_open_file, validate_workspace_root};
+use crate::session::{SessionState, filter_expanded, validate_open_file, validate_workspace_root};
 use crate::theme_github::UreqTransport;
 
 impl SlateApp {
@@ -236,12 +236,29 @@ impl SlateApp {
     /// from `<config_dir>/session.toml`, with silent degradation —
     /// a missing, unreadable, or corrupt file (or an unresolvable
     /// config dir) boots into the empty state, never a toast (ADR-04).
+    /// Issue #254 (M2): `mode` and `explorer_collapsed` also restore
+    /// here, and the no-arg branch restores the `expanded` set
+    /// through [`filter_expanded`].
     pub fn new_with_target(
         window: &mut Window,
         cx: &mut Context<Self>,
         target: Option<CliTarget>,
     ) -> Self {
         let mut app = Self::new(window, cx);
+        // Issue #254 (M2, DESIGN §Data Flow): `session.toml` is
+        // loaded exactly once. `mode` and `explorer_collapsed` are
+        // pure UI preferences applied to BOTH branches — a CLI launch
+        // must not lose the user's layout — while `expanded` only
+        // applies on the no-arg branch, filtered to the restored
+        // workspace (the CLI branch never inherits stale entries).
+        // A missing, unreadable, or corrupt file (or an unresolvable
+        // config dir) leaves every field at its constructed default
+        // (ADR-04).
+        let session = recent::config_dir().as_deref().and_then(SessionState::load);
+        if let Some(session) = &session {
+            app.mode = session.mode;
+            app.explorer_collapsed = session.explorer_collapsed;
+        }
         match target {
             Some(target) => {
                 app.set_workspace_root(target.root, cx);
@@ -261,22 +278,29 @@ impl SlateApp {
                 // empty state; an invalid `workspace_root` skips the
                 // file too; a missing/unreadable `open_file` restores
                 // the workspace with an empty document pane.
-                if let Some(dir) = recent::config_dir() {
-                    if let Some(session) = SessionState::load(&dir) {
-                        if let Some(root) = session
-                            .workspace_root
-                            .as_deref()
-                            .and_then(validate_workspace_root)
-                        {
-                            app.set_workspace_root(root, cx);
-                            if let Some(file) = session
-                                .open_file
-                                .as_deref()
-                                .and_then(validate_open_file)
-                            {
-                                app.open_file(file, window, cx);
-                            }
-                        }
+                if let Some(root) = session
+                    .as_ref()
+                    .and_then(|session| session.workspace_root.as_deref())
+                    .and_then(validate_workspace_root)
+                {
+                    app.set_workspace_root(root.clone(), cx);
+                    // Issue #254 (M2): the expansion set is REPLACED
+                    // by the persisted entries filtered to this
+                    // workspace — [`filter_expanded`] drops deleted,
+                    // non-directory, and out-of-tree paths; an empty
+                    // (or all-stale) persisted set boots with the tree
+                    // fully collapsed. No re-save here (DESIGN §Data
+                    // Flow): the eager hooks re-persist on the next
+                    // interaction, and a boot writes nothing.
+                    if let Some(session) = &session {
+                        app.expanded = filter_expanded(&root, &session.expanded);
+                    }
+                    if let Some(file) = session
+                        .as_ref()
+                        .and_then(|session| session.open_file.as_deref())
+                        .and_then(validate_open_file)
+                    {
+                        app.open_file(file, window, cx);
                     }
                 }
             }

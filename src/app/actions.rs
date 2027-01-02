@@ -239,6 +239,9 @@ impl SlateApp {
         // (the close dialog was dismissed, or the target has no
         // heading) must not fire on the next document.
         self.pending_fragment = None;
+        // Issue #254 (M2, REQ-004): the view mode is session state —
+        // persist eagerly on every switch (ADR-02).
+        self.save_session();
         cx.notify();
     }
 

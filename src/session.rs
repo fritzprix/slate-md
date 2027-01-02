@@ -18,6 +18,7 @@
 //! errors to the UI).
 
 use std::{
+    collections::HashSet,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -144,6 +145,27 @@ pub fn validate_open_file(path: &Path) -> Option<PathBuf> {
     }
     fs::File::open(path).ok()?;
     fs::canonicalize(path).ok()
+}
+
+/// Filter a restored `expanded` set (issue #254, M2; DESIGN §Rust API /
+/// §Production Readiness): retain only entries that still exist as
+/// directories inside `root`, canonicalized so stale, relative,
+/// symlinked, or out-of-tree paths cannot slip into the restored
+/// explorer state. `root` must already be canonical — the caller
+/// obtained it from [`validate_workspace_root`]. Deleted paths fail
+/// `canonicalize` and drop; non-directory and out-of-tree paths fail
+/// the gate checks and drop — always silently (ADR-04).
+pub fn filter_expanded(root: &Path, expanded: &[PathBuf]) -> HashSet<PathBuf> {
+    expanded
+        .iter()
+        .filter_map(|path| {
+            let canonical = fs::canonicalize(path).ok()?;
+            if !canonical.is_dir() || !canonical.starts_with(root) {
+                return None;
+            }
+            Some(canonical)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -338,5 +360,55 @@ mod tests {
         let result = validate_open_file(&md);
         fs::set_permissions(&md, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn filter_expanded_keeps_valid_subdirs_canonicalized() {
+        let dir = tmp_dir("filter-keep");
+        let sub1 = dir.join("sub1");
+        let sub2 = dir.join("sub2");
+        fs::create_dir_all(&sub1).unwrap();
+        fs::create_dir_all(&sub2).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        // Non-canonical input forms must still resolve under the root,
+        // and the root itself is a valid expansion entry.
+        let expanded = vec![
+            sub1.join("."),
+            dir.join("sub2").join("..").join("sub2"),
+            root.clone(),
+        ];
+        let kept = filter_expanded(&root, &expanded);
+        let expected: HashSet<PathBuf> = [
+            fs::canonicalize(&sub1).unwrap(),
+            fs::canonicalize(&sub2).unwrap(),
+            root,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(kept, expected);
+    }
+
+    #[test]
+    fn filter_expanded_drops_stale_nondir_and_out_of_tree() {
+        let dir = tmp_dir("filter-drop");
+        let sub = dir.join("journal");
+        fs::create_dir_all(&sub).unwrap();
+        let file = dir.join("notes.txt");
+        fs::write(&file, "x").unwrap();
+        let outside = tmp_dir("filter-outside");
+        let root = fs::canonicalize(&dir).unwrap();
+        // One valid directory + deleted + non-directory + out-of-tree.
+        let expanded = vec![
+            sub.clone(),
+            dir.join("deleted"),
+            file.clone(),
+            outside.clone(),
+        ];
+        let kept = filter_expanded(&root, &expanded);
+        assert_eq!(
+            kept,
+            HashSet::from([fs::canonicalize(&sub).unwrap()]),
+            "only the valid in-tree directory survives"
+        );
     }
 }

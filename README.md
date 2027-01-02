@@ -67,6 +67,7 @@ Grab the latest pre-built binary for your OS from **[GitHub Releases](https://gi
   - **Diagram zoom viewer** — click any rendered Mermaid or PlantUML diagram to inspect it in a theme-matched modal overlay with 25%–400% zoom controls (`Escape`, `✕`, or backdrop click to close).
 - **Offline PDF export** — export from the mode bar (`PDF ▾`) or File menu using a pure-Rust engine with selectable text, CJK/symbol fallback, inline images, and light-friendly diagram styling.
 - **Workspace file explorer** — collapsible sidebar (`Ctrl/Cmd+B`) with drag-and-drop move/copy, trash-aware delete with undo, inline new file/folder creation, inline content search, recent folders, and unsaved-changes confirmation.
+- **Session restore** — automatically restores the last open folder, active file, expanded directories, view mode, and sidebar state on relaunch. See [Session Restore docs](docs/features/session-restore/README.md).
 - **Themes, Settings & Customizer** — built-in Light & Dark variants, four bundled developer presets (**Nord**, **Catppuccin**, **Gruvbox**, **Solarized** with SIL OFL 1.1 typography), quick hover-preview switching, reading-width presets (`Narrow` / `Regular` / `Wide`), a live right-side **Theme Customizer** (guided font picker, color picker, WCAG contrast warnings, hot reload), and GitHub theme installation. See the [Theme Authoring Guide](docs/features/theme-customization/GUIDE.md).
 
 ## Keyboard Shortcuts
