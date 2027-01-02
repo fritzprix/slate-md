@@ -37,11 +37,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Issue #6: the shell's test command is `cargo test` (no test_cmd is
-      # configured in .devloops.yml; this mirrors the CI established with
-      # the issue #1 scaffold).
-      - name: cargo check
-        run: cargo check
-
-      - name: cargo test
-        run: cargo test
+      # Issue #253 (M1): run the repo's single verification gate
+      # (`scripts/verify.sh`, issue #251) instead of the bare commands —
+      # warnings-fatal `cargo check` (non-test profile) + `cargo test`,
+      # the same contract the loops run locally via the `.devloops.yml`
+      # `test_cmd`. Closes the issue #250/#251 detection gap: test-only
+      # dead code and unused test re-exports no longer slip through.
+      - name: verify (cargo check -D warnings + cargo test)
+        run: bash scripts/verify.sh

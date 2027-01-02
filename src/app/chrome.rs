@@ -46,7 +46,13 @@ impl SlateApp {
             self.document.is_some(),
             self.is_dirty(cx),
         ) {
-            CloseDecision::Proceed => cx.quit(),
+            CloseDecision::Proceed => {
+                // Issue #253 (M1): final flush on a normal quit
+                // (ADR-02) — the dirty path flushes via
+                // `complete_close` instead.
+                self.save_session();
+                cx.quit();
+            }
             CloseDecision::Confirm(_) => {
                 self.pending_close = Some(PendingClose::Quit);
                 cx.notify();
@@ -63,6 +69,9 @@ impl SlateApp {
         // before the dirty check.
         self.commit_block_edit(window, cx);
         if self.document.is_none() || !self.is_dirty(cx) {
+            // Issue #253 (M1): the native close proceeds — flush the
+            // session before the window goes away (ADR-02).
+            self.save_session();
             return true;
         }
         self.pending_close = Some(PendingClose::Quit);
@@ -105,7 +114,12 @@ impl SlateApp {
     ) {
         match pending {
             PendingClose::SwitchTo(path) => self.open_file(path, window, cx),
-            PendingClose::Quit => cx.quit(),
+            PendingClose::Quit => {
+                // Issue #253 (M1): the dialog-driven quit flushes the
+                // session too (ADR-02 final flush).
+                self.save_session();
+                cx.quit();
+            }
             // Issue #113: Close File and the workspace switch resolve
             // through the same dialog. Issue #142: the folder switch
             // destroys the document — `switch_folder_now` closes it

@@ -5,6 +5,7 @@
 use super::*;
 use crate::link_routing::{self, LinkTarget};
 use crate::markdown_render::ReadingWidth;
+use crate::session::SessionState;
 use crate::{CancelMenu, ModeRaw, ModeRendered, ModeSplit};
 use gpui_component::Theme;
 
@@ -532,6 +533,10 @@ impl SlateApp {
             pv.base_dir = image_base_dir;
             cx.notify();
         });
+        // Issue #253 (M1): a successfully opened document becomes the
+        // latest session (the read-error early return above never gets
+        // here, so a failed open does not clobber the saved session).
+        self.save_session();
         cx.notify();
     }
 
@@ -563,7 +568,32 @@ impl SlateApp {
             pv.base_dir = None;
             cx.notify();
         });
+        // Issue #253 (M1): `CloseFile` clears `open_file` while the
+        // workspace root stays — the eager save records both (ADR-02).
+        self.save_session();
         cx.notify();
+    }
+
+    /// Issue #253 (M1, DESIGN §Mutation & Quit Persistence): snapshot
+    /// the five session fields from the current app state and persist
+    /// them best-effort to `<config_dir>/session.toml` (ADR-02 eager
+    /// save). An unresolvable config dir is a no-op; a failed save is
+    /// ignored — it must never block a UI interaction. The `expanded`
+    /// set is sorted so repeated saves produce a deterministic file.
+    pub(crate) fn save_session(&self) {
+        let Some(dir) = recent::config_dir() else {
+            return;
+        };
+        let mut expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        expanded.sort();
+        let state = SessionState {
+            workspace_root: self.workspace_root.clone(),
+            open_file: self.document.as_ref().map(|doc| doc.path.clone()),
+            expanded,
+            mode: self.mode,
+            explorer_collapsed: self.explorer_collapsed,
+        };
+        let _ = state.save(&dir);
     }
 
     /// Write the buffer to disk; `Ok(())` clears the dirty flag.
