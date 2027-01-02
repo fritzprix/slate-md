@@ -54,6 +54,7 @@ mod blocks;
 mod code;
 mod inlines;
 mod palette;
+mod vlist;
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +63,7 @@ pub(crate) use blocks::*;
 pub(crate) use code::*;
 pub(crate) use inlines::*;
 pub(crate) use palette::*;
+pub(crate) use vlist::*;
 
 /// Issue #64: the link-click dispatcher handed to the render layer —
 /// one resolved destination, plus the window/app handles the dispatch
@@ -78,6 +80,18 @@ pub type LinkDispatcher = Arc<dyn Fn(String, &mut Window, &mut App)>;
 pub struct AnchorStore {
     /// The scrollable container's handle (`track_scroll`-tracked).
     pub handle: ScrollHandle,
+    /// Issue #258: the virtualized list state this store's pane renders
+    /// through (`Some` once the pane hosts a [`List`]); heading scrolls
+    /// go through it so a `#fragment` can reach a heading the list is
+    /// not rendering this frame. `None` keeps the legacy
+    /// `ScrollHandle`/`ScrollAnchor` path. Interior-mutable because the
+    /// store is shared behind an `Arc` with the per-frame render
+    /// closures; each pane binds its (stable) list state once per frame.
+    pub list: RefCell<Option<ListState>>,
+    /// Issue #258: heading anchor id → top-level block index, rebuilt
+    /// every frame by [`Self::rebuild_heading_map`] from the full block
+    /// tree — independent of what the list happens to render.
+    pub heading_items: RefCell<HashMap<String, usize>>,
     /// Anchor id → this frame's anchor; re-registered every frame.
     pub anchors: RefCell<HashMap<String, ScrollAnchor>>,
     /// Per-frame heading-id dedup state (first `intro` → `intro`,
@@ -89,6 +103,8 @@ impl AnchorStore {
     pub fn new(handle: ScrollHandle) -> Self {
         Self {
             handle,
+            list: RefCell::new(None),
+            heading_items: RefCell::new(HashMap::new()),
             anchors: RefCell::new(HashMap::new()),
             ids: RefCell::new(AnchorIds::new()),
         }
@@ -101,12 +117,36 @@ impl AnchorStore {
     pub fn reset_frame(&self) {
         self.ids.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
+        self.heading_items.borrow_mut().clear();
+    }
+
+    /// Issue #258: rebuild the heading id → top-level block index map
+    /// from the full block tree. Callers invoke this once per frame,
+    /// right after [`Self::reset_frame`]; the walk mirrors the heading
+    /// renderer's id-assignment order, so the keys match the ids the
+    /// renderer hands out. The virtualized list's `scroll_to` uses the
+    /// map to reach headings the list is not rendering this frame.
+    pub fn rebuild_heading_map(&self, blocks: &[Block]) {
+        *self.heading_items.borrow_mut() = vlist::heading_item_map(blocks);
     }
 
     /// Scroll to the heading with anchor `id`, if it rendered this
     /// frame; a missing id (a fragment the document does not have)
     /// does nothing (issue #64).
     pub fn scroll_to(&self, id: &str, window: &mut Window, cx: &mut App) {
+        // Issue #258: list-backed panes scroll through the list state —
+        // the map reaches headings the list is not rendering this frame
+        // (size hints place unmeasured items), and the pending scroll
+        // applies on the list's next layout.
+        if let Some(list) = self.list.borrow().as_ref()
+            && let Some(&ix) = self.heading_items.borrow().get(id)
+        {
+            list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
         if let Some(anchor) = self.anchors.borrow().get(id) {
             anchor.scroll_to(window, cx);
         }
@@ -116,12 +156,12 @@ impl AnchorStore {
 /// Builds the scrollable rendered-preview pane for `blocks`.
 ///
 /// The pane is a vertically scrolling surface holding the centered,
-/// measure-capped [`column`] (mockup option A). Callers own the parse
+/// measure-capped column (mockup option A). Callers own the parse
 /// cache; this function is a pure function of
 /// `(blocks, palette, typo, diagrams, surfaces, theme)`.
-/// Full Rendered uses this standalone pane for an empty document and
-/// the per-block edit rows otherwise (issue #10); Split Edit hosts
-/// [`column`] inside its own scroll-synced surface (issue #8).
+/// Full Rendered uses this standalone pane for an empty document (no
+/// blocks means no list to virtualize — issue #258 kept the simple
+/// surface for that case).
 pub fn preview(
     blocks: &[Block],
     palette: &Palette,
@@ -143,9 +183,76 @@ pub fn preview(
         .flex()
         .flex_col()
         .items_center();
-    root.child(column(
-        blocks, palette, typo, width, diagrams, surfaces, on_link, store, cx,
-    ))
+    // Issue #258: the old shared `column()` builder moved its body here
+    // (the Split Edit and Full Rendered panes now virtualize through
+    // [`column_list`]); an empty document renders the bare column.
+    begin_render();
+    let mono = mono_font_family(cx, typo);
+    let heading_font = heading_font_family(cx, typo);
+    let ctx = Ctx {
+        pal: palette,
+        mono: &mono,
+        typo,
+        heading_font: &heading_font,
+        width,
+        diagrams,
+        surfaces,
+        tight: false,
+        on_link: on_link.clone(),
+        store,
+    };
+
+    let mut column = measure_column(palette, typo, width, cx);
+    for block in blocks {
+        column = column.child(block_element(block, &ctx));
+    }
+    root.child(column.into_any_element())
+}
+
+/// Issue #258: the virtualized measure-capped column — a [`List`]
+/// inside the div carrying the same identity, debug selector, width
+/// cap and body typography the old eager [`measure_column`] had, so
+/// headless layout probes (`md-column`) and the theme ladder keep
+/// working while only the viewport's blocks are laid out per frame.
+/// `render_item` renders one top-level block per index;
+/// [`begin_render`] runs here, once per frame, before the list is
+/// handed to the window.
+pub fn column_list(
+    state: ListState,
+    palette: &Palette,
+    typo: &ResolvedTypography,
+    width: ReadingWidth,
+    cx: &App,
+    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+) -> AnyElement {
+    begin_render();
+    let list = list(state, render_item).w_full().flex_1();
+    let mut column = div()
+        .id("md-column")
+        // Issue #95: headless layout tests read this column's bounds via
+        // `VisualTestContext::debug_bounds`; a no-op outside test builds.
+        .debug_selector(|| "md-column".to_string())
+        .w_full()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .text_color(rgb(palette.ink))
+        // Issue #146: the theme's resolved body size × line-height
+        // multiplier, applied to every item through style inheritance.
+        .text_size(px(typo.body_size_px))
+        .line_height(px(body_line_height_px(typo)));
+    // Issue #97: the preset's pixel cap; `Full` (cap `None`) keeps the
+    // bare `.w_full()` above.
+    if let Some(cap) = width.cap() {
+        column = column.max_w(px(cap));
+    }
+    // Issue #146: the theme's body font where installed, else the
+    // built-in serif probe; when neither is available inherit the app's
+    // UI font (never name a missing family: gpui panics on it).
+    if let Some(family) = body_font_family(cx, typo) {
+        column = column.font_family(family);
+    }
+    column.child(list).into_any_element()
 }
 
 /// Reset per-frame code-block and link ids. Call once before rendering
@@ -157,7 +264,9 @@ pub fn begin_render() {
 }
 
 /// Empty measure-capped column with the confirmed body typography.
-/// Full Rendered (issue #10) fills this with per-block edit rows.
+/// The virtualized Full Rendered / Split Edit columns carry the same
+/// identity and styling through [`column_list`] (issue #258); this
+/// builder serves the bare (empty-document) [`preview`] surface.
 /// Issue #97: the cap follows the `ReadingWidth` preset — `Full`
 /// leaves it off so the column fills the pane inside the padding.
 /// Issue #146: the body size / line height and the body font family
@@ -231,48 +340,7 @@ pub fn render_block(
     block_element(block, &ctx)
 }
 
-/// The rendered document column: full-width up to the active
-/// [`ReadingWidth`] preset's cap (mockup option A — G3: a cap, not a
-/// fixed width, so narrow panes cannot clip it) with the confirmed
-/// body typography (issue #146: the theme's resolved `[typography]` —
-/// probed body font, scaled size and leading, theme ink; the built-in
-/// defaults reproduce the mockup's probed serif 16px / 1.85 body).
-/// Exposed so the Split Edit pane (issue #8) can host the same column
-/// inside its scroll-synced surface. Pure function of
-/// `(blocks, palette, typo, width, diagrams, surfaces, theme)`.
-pub fn column(
-    blocks: &[Block],
-    palette: &Palette,
-    typo: &ResolvedTypography,
-    width: ReadingWidth,
-    diagrams: &Diagrams,
-    surfaces: &Surfaces,
-    on_link: &LinkDispatcher,
-    store: &AnchorStore,
-    cx: &App,
-) -> AnyElement {
-    // Code-block scroll containers need unique element ids within the
-    // frame; a per-render counter keeps them stable across frames for an
-    // unchanged document (the render order is deterministic).
-    begin_render();
-    let mono = mono_font_family(cx, typo);
-    let heading_font = heading_font_family(cx, typo);
-    let ctx = Ctx {
-        pal: palette,
-        mono: &mono,
-        typo,
-        heading_font: &heading_font,
-        width,
-        diagrams,
-        surfaces,
-        tight: false,
-        on_link: on_link.clone(),
-        store,
-    };
-
-    let mut column = measure_column(palette, typo, width, cx);
-    for block in blocks {
-        column = column.child(block_element(block, &ctx));
-    }
-    column.into_any_element()
-}
+// Issue #258: the eager whole-document `column()` builder this module
+// used to expose is gone — both preview panes render through
+// [`column_list`] (a [`List`] that lays out only the viewport), and
+// the empty-document [`preview`] surface inlines the old body.

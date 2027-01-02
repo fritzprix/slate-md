@@ -357,8 +357,11 @@ pub struct SlateApp {
     /// platform config directory.
     recent: recent::RecentFolders,
     /// Issue #64: heading anchor store for the Full Rendered pane —
-    /// wraps the `ScrollHandle` `#md-preview` tracks.
-    rendered_store: markdown_render::AnchorStore,
+    /// wraps the `ScrollHandle` `#md-preview` tracks. Issue #258: the
+    /// store is shared with the per-frame virtualized-row render
+    /// closure (a `List` item renderer must be `'static`), hence the
+    /// `Arc`.
+    rendered_store: Arc<markdown_render::AnchorStore>,
     /// Issue #64: a `#fragment` awaiting its heading, queued together
     /// with the target document's path — set when a local file link
     /// with a fragment is clicked, consumed (scroll + clear) in

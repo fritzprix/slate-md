@@ -279,8 +279,11 @@ fn set_variant_keeps_selected_user_theme(cx: &mut TestAppContext) {
 // ── Issue #146: theme typography wiring ──────────────────────────────
 
 /// Issue #146: a `schema = 2` theme's `[typography]` rescales the
-/// rendered column immediately. `NoopTextSystem` lays text out at a
-/// size-proportional advance, so the column height tracks the body
+/// rendered column immediately. Issue #258 virtualized the column —
+/// its height is now the viewport — so the probe reads the measured
+/// height of the first paragraph (block 1; block 0 is a heading on
+/// the fixed size ladder). `NoopTextSystem` lays text out at a
+/// size-proportional advance, so a paragraph's height tracks the body
 /// size × line height on every platform while the font families (all
 /// reported missing under the noop text system) cannot interfere.
 /// Switching back to the built-in — and to a `schema = 2` theme
@@ -296,13 +299,26 @@ fn typography_theme_rescales_the_preview_column(cx: &mut TestAppContext) {
     );
     open_file(&app, cx, &file);
     draw_frame(&app, cx);
-    let base = f32::from(
-        cx.debug_bounds("md-column")
-            .expect("column probed")
-            .size
-            .height,
+    // Issue #258: the measured height of the first paragraph item —
+    // the virtualized column's stand-in for the old content-height
+    // probe.
+    let paragraph_height = |app: &Entity<SlateApp>, cx: &mut VisualTestContext| -> f32 {
+        cx.update(|_, app_cx| {
+            app.update(app_cx, |shell, shell_cx| {
+                shell.preview_view.update(shell_cx, |pv, _| {
+                    pv.preview_list
+                        .bounds_for_item(1)
+                        .map(|b| f32::from(b.size.height))
+                        .unwrap_or(0.0)
+                })
+            })
+        })
+    };
+    let base = paragraph_height(&app, cx);
+    assert!(
+        base > 0.0,
+        "the built-in paragraph must have height: {base}"
     );
-    assert!(base > 0.0, "the built-in column must have height: {base}");
 
     // The production apply contract (repaint_theme): slot swap,
     // `Theme::change` refresh, editor overlay, notify.
@@ -324,26 +340,16 @@ fn typography_theme_rescales_the_preview_column(cx: &mut TestAppContext) {
     .expect("valid schema-2 theme");
     apply(&app, cx, Some(big));
     draw_frame(&app, cx);
-    let scaled = f32::from(
-        cx.debug_bounds("md-column")
-            .expect("column probed")
-            .size
-            .height,
-    );
+    let scaled = paragraph_height(&app, cx);
     assert!(
         scaled > base * 1.2,
-        "the column must grow with body_size_px/line_height: {base} -> {scaled}"
+        "the paragraph must grow with body_size_px/line_height: {base} -> {scaled}"
     );
 
     // Back to the built-in: the identical built-in layout.
     apply(&app, cx, None);
     draw_frame(&app, cx);
-    let restored = f32::from(
-        cx.debug_bounds("md-column")
-            .expect("column probed")
-            .size
-            .height,
-    );
+    let restored = paragraph_height(&app, cx);
     assert!(
         (restored - base).abs() < 0.5,
         "omitting [typography] must restore the built-in layout: {base} -> {restored}"
@@ -354,12 +360,7 @@ fn typography_theme_rescales_the_preview_column(cx: &mut TestAppContext) {
         .expect("valid schema-2 theme");
     apply(&app, cx, Some(plain));
     draw_frame(&app, cx);
-    let plain_height = f32::from(
-        cx.debug_bounds("md-column")
-            .expect("column probed")
-            .size
-            .height,
-    );
+    let plain_height = paragraph_height(&app, cx);
     assert!(
         (plain_height - base).abs() < 0.5,
         "a theme without [typography] must render the built-in layout: {base} -> {plain_height}"

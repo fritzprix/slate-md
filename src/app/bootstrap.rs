@@ -200,7 +200,7 @@ impl SlateApp {
                 Some(dir) => recent::RecentFolders::load(&dir),
                 None => recent::RecentFolders::default(),
             },
-            rendered_store: markdown_render::AnchorStore::new(ScrollHandle::new()),
+            rendered_store: Arc::new(markdown_render::AnchorStore::new(ScrollHandle::new())),
             pending_fragment: None,
             pending_line: None,
             explorer_search: None,

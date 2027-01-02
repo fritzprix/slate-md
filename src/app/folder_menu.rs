@@ -429,6 +429,10 @@ impl SlateApp {
                             .and_then(|doc| doc.path.parent().map(Path::to_path_buf));
                         self.preview_view.update(cx, |pv, _| {
                             pv.base_dir = image_base_dir;
+                            // Issue #258: the document's identity is
+                            // its path — a rename swaps it (the preview
+                            // lists reset; the unchanged text re-parses).
+                            pv.doc_path = Some(new_path.clone());
                         });
                         cx.notify();
                     }
@@ -762,6 +766,8 @@ impl SlateApp {
             self.selected_folder = Some(parent.to_path_buf());
         }
         let image_base_dir = path.parent().map(Path::to_path_buf);
+        // Issue #258: captured before `path` moves into the `Document`.
+        let doc_path = Some(path.clone());
         self.document = Some(Document::open(path, document.saved_text));
         self.editor_state.update(cx, |state, state_cx| {
             state.set_value(document.live_text, window, state_cx);
@@ -770,6 +776,7 @@ impl SlateApp {
             pv.last_edit_at = None;
             pv.parse_now = true;
             pv.base_dir = image_base_dir;
+            pv.doc_path = doc_path;
             cx.notify();
         });
     }
