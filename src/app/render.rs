@@ -121,6 +121,9 @@ impl SlateApp {
     /// before collapsing.
     pub(crate) fn toggle_explorer(&mut self, cx: &mut Context<Self>) {
         self.explorer_collapsed = !self.explorer_collapsed;
+        // Issue #254 (M2, REQ-004): the sidebar collapse flag is
+        // session state — persist eagerly (ADR-02).
+        self.save_session();
         cx.notify();
     }
 
